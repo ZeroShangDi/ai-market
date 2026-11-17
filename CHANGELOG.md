@@ -4,6 +4,7 @@
 
 ## [未发布]
 
+- 手机 uni-app 编译器由 5.24 升级到 5.26，与 HBuilderX 自定义基座 SDK 对齐，消除运行时的编译器版本不匹配提示；同步对齐 `@dcloudio/uni-uts-v1` 并更新 npm/pnpm 锁文件，尚未用 HBuilderX 真机复测。
 - 将 `codex-mobile-bridge` 作为独立 git 子仓库移入 `servers/`，内容不提交（`.gitignore` 排除），仅保留本地引用；同步修正 `servers/README` 的 voice 状态。
 - 新增 `servers/agent-link`：TypeScript npm 包，提供二维码配对、token、双向消息/长轮询、审批与问题接口，以及给宿主的 `/api/host/*` 控制面。
 - 手机端提交当前 Agent 消息/会话、扫码配对、Prompt 弹层、语音与桌宠实现，以及迁入应用内的 `shared/mobile`、`resources` 素材。
