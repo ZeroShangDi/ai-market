@@ -56,3 +56,6 @@ unpackage/
 /_reference/
 /_trash/
 /docs/_references/
+
+# 本地子仓库（独立 git，不提交内容）
+/servers/codex-mobile-bridge/
