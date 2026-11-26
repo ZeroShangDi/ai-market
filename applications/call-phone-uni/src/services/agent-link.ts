@@ -7,10 +7,18 @@ const STORAGE_KEY = 'agent-link.bindings.v1';
 export interface PairPayload {
   version: string;
   baseUrl: string;
+  /** 外网地址；局域网不通时使用 */
+  altBaseUrl?: string;
   code: string;
   secret: string;
   name: string;
   icon: string;
+}
+
+export interface PairAgent {
+  id: string;
+  name: string;
+  icon?: string;
 }
 
 export interface AgentLinkBinding {
@@ -18,6 +26,7 @@ export interface AgentLinkBinding {
   name: string;
   icon: string;
   baseUrl: string;
+  altBaseUrl?: string;
   token: string;
   pairedAt: number;
   lastMessage?: string;
@@ -46,6 +55,13 @@ export interface PromptAnswer {
   custom?: string;
 }
 
+export interface AgentAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+}
+
 export interface RemoteMessage {
   id: string;
   seq: number;
@@ -53,13 +69,16 @@ export interface RemoteMessage {
   text: string;
   at: number;
   read: boolean;
-  type?: 'text' | 'approval' | 'approval-result' | 'question' | 'question-result';
+  type?: 'text' | 'image' | 'audio' | 'file' | 'approval' | 'approval-result' | 'question' | 'question-result';
   approvalId?: string;
   requestId?: string;
   title?: string;
   reason?: string;
   status?: string;
   questions?: PromptQuestion[];
+  attachments?: AgentAttachment[];
+  /** 宿主回复的路由来源，旧服务端没有该字段 */
+  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string };
 }
 
 interface MessagePage {
@@ -113,6 +132,7 @@ export function parsePairPayload(raw: string): PairPayload | null {
   return {
     version: params.v || '1',
     baseUrl,
+    ...(params.alt && /^https?:\/\//i.test(params.alt) ? { altBaseUrl: normalizeBase(params.alt) } : {}),
     code,
     secret,
     name: params.name || params.n || 'Agent',
@@ -153,7 +173,16 @@ export function loadBindings(): AgentLinkBinding[] {
   try {
     const raw = uni.getStorageSync(STORAGE_KEY);
     if (!Array.isArray(raw)) return [];
-    return raw.filter((item) => item && item.agentId && item.baseUrl && item.token);
+    const seen = new Set<string>();
+    const rows: AgentLinkBinding[] = [];
+    for (const item of raw) {
+      if (!item || !item.agentId || !item.baseUrl || !item.token) continue;
+      const key = `${item.baseUrl}#${item.agentId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(item);
+    }
+    return rows;
   } catch {
     return [];
   }
@@ -168,7 +197,10 @@ export function findBinding(agentId: string): AgentLinkBinding | undefined {
 }
 
 export function upsertBinding(binding: AgentLinkBinding) {
-  const list = loadBindings().filter((item) => item.baseUrl !== binding.baseUrl);
+  // 同一台桌面可承载多个 Agent：只替换同 Agent 同地址的旧记录，不覆盖其他好友。
+  const list = loadBindings().filter(
+    (item) => !(item.baseUrl === binding.baseUrl && item.agentId === binding.agentId)
+  );
   list.unshift(binding);
   saveBindings(list);
 }
@@ -185,15 +217,65 @@ export function removeBinding(agentId: string) {
 export async function claimPair(
   payload: PairPayload,
   deviceName: string
-): Promise<{ token: string; agent: { id: string; name: string; icon?: string } }> {
+): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string }> {
   return request(`${payload.baseUrl}/api/pair/claim`, {
     method: 'POST',
     data: { code: payload.code, secret: payload.secret, deviceName }
   });
 }
 
+export type BindingProbe = 'online' | 'offline' | 'invalid';
+
+/** 轻量探测配对是否仍然有效；invalid 表示桌面端已解绑，需要重新扫码。 */
+/** 优先局域网，失败再试外网；401 直接返回，不切通道。 */
+function bindingBases(binding: AgentLinkBinding): string[] {
+  const list = [normalizeBase(binding.baseUrl)];
+  const alt = normalizeBase(binding.altBaseUrl || '');
+  if (alt && !list.includes(alt)) list.push(alt);
+  return list;
+}
+
+async function bindingRequest<T>(
+  binding: AgentLinkBinding,
+  path: string,
+  options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number } = {}
+): Promise<T> {
+  let last: unknown;
+  for (const base of bindingBases(binding)) {
+    try {
+      return await request<T>(`${base}${path}`, { ...options, token: binding.token });
+    } catch (error) {
+      last = error;
+      if (error instanceof AgentLinkError && error.status === 401) throw error;
+    }
+  }
+  throw last instanceof Error ? last : new AgentLinkError('NETWORK_ERROR');
+}
+
+export interface LinkStatus {
+  agents?: PairAgent[];
+  altBaseUrl?: string;
+  desktop?: { name?: string };
+  device?: { name?: string; pairedAt?: number } | null;
+}
+
+/** 读取这台桌面的 Agent 列表；用于自动长出新增好友、同步改名换头像。 */
+export async function fetchLinkStatus(binding: AgentLinkBinding): Promise<LinkStatus> {
+  return bindingRequest<LinkStatus>(binding, '/api/link/status', { timeout: 6000 });
+}
+
+export async function probeBinding(binding: AgentLinkBinding): Promise<BindingProbe> {
+  try {
+    await bindingRequest(binding, '/api/link/status', { timeout: 6000 });
+    return 'online';
+  } catch (error) {
+    if (error instanceof AgentLinkError && error.status === 401) return 'invalid';
+    return 'offline';
+  }
+}
+
 export async function fetchMessages(binding: AgentLinkBinding, after = 0): Promise<MessagePage> {
-  return request(`${binding.baseUrl}/api/messages?after=${after}`, { token: binding.token });
+  return bindingRequest(binding, `/api/messages?after=${after}&agent=${encodeURIComponent(binding.agentId)}`);
 }
 
 /** 长轮询等 Agent 回复；timeout 是服务端等待窗口（毫秒），客户端超时略大一些。 */
@@ -202,8 +284,7 @@ export async function waitMessages(
   after: number,
   timeout = 20000
 ): Promise<MessagePage> {
-  return request(`${binding.baseUrl}/api/messages/wait?after=${after}&timeout=${timeout}`, {
-    token: binding.token,
+  return bindingRequest(binding, `/api/messages/wait?after=${after}&agent=${encodeURIComponent(binding.agentId)}&timeout=${timeout}`, {
     timeout: timeout + 8000
   });
 }
@@ -211,13 +292,115 @@ export async function waitMessages(
 export async function sendMessage(
   binding: AgentLinkBinding,
   text: string,
-  clientId: string
+  clientId: string,
+  options: { attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file' } = {}
 ): Promise<{ id: string; seq: number }> {
-  return request(`${binding.baseUrl}/api/messages`, {
+  return bindingRequest(binding, '/api/messages', {
     method: 'POST',
-    token: binding.token,
-    data: { text, clientId }
+    data: {
+      agent: binding.agentId,
+      text,
+      clientId,
+      type: options.type || (options.attachments?.length ? 'file' : 'text'),
+      attachments: options.attachments || []
+    }
   });
+}
+
+function readBase64(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // #ifdef H5
+    fetch(path)
+      .then((response) => response.blob())
+      .then((blob) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').replace(/^data:[^;]+;base64,/, ''));
+        reader.onerror = () => reject(new AgentLinkError('FILE_READ_FAILED'));
+        reader.readAsDataURL(blob);
+      })
+      .catch(() => reject(new AgentLinkError('FILE_READ_FAILED')));
+    // #endif
+    // #ifdef APP-PLUS
+    const plus = (window as any).plus;
+    if (plus?.io) {
+      plus.io.resolveLocalFileSystemURL(path, (entry: any) => {
+        entry.file((file: any) => {
+          const reader = new plus.io.FileReader();
+          reader.onloadend = (event: any) => {
+            const value = String(event?.target?.result || reader.result || '');
+            resolve(value.replace(/^data:[^;]+;base64,/, ''));
+          };
+          reader.onerror = () => reject(new AgentLinkError('FILE_READ_FAILED'));
+          reader.readAsDataURL(file);
+        }, () => reject(new AgentLinkError('FILE_READ_FAILED')));
+      }, () => reject(new AgentLinkError('FILE_READ_FAILED')));
+      return;
+    }
+    // #endif
+
+    // #ifndef H5
+    try {
+      const fs = uni.getFileSystemManager();
+      fs.readFile({
+        filePath: path,
+        encoding: 'base64',
+        success: (result: any) => resolve(String(result.data || '').replace(/^data:[^;]+;base64,/, '')),
+        fail: () => reject(new AgentLinkError('FILE_READ_FAILED'))
+      });
+    } catch {
+      reject(new AgentLinkError('FILE_READ_FAILED'));
+    }
+    // #endif
+  });
+}
+
+export function fileUrl(binding: AgentLinkBinding, id: string): string {
+  return `${binding.baseUrl}/api/files/${id}?token=${encodeURIComponent(binding.token)}`;
+}
+
+export async function uploadAttachment(
+  binding: AgentLinkBinding,
+  path: string,
+  name: string,
+  mime: string
+): Promise<AgentAttachment> {
+  // #ifdef APP-PLUS
+  return new Promise<AgentAttachment>((resolve, reject) => {
+    uni.uploadFile({
+      url: `${binding.baseUrl}/api/files`,
+      filePath: path,
+      name: 'file',
+      timeout: 60000,
+      header: { Authorization: `Bearer ${binding.token}` },
+      success(response) {
+        try {
+          const body = JSON.parse(String(response.data || '{}'));
+          if (response.statusCode >= 200 && response.statusCode < 300 && body.file) resolve(body.file as AgentAttachment);
+          else reject(new AgentLinkError(body.error || `HTTP_${response.statusCode}`, response.statusCode));
+        } catch {
+          reject(new AgentLinkError('UPLOAD_INVALID_RESPONSE', response.statusCode));
+        }
+      },
+      fail(error) {
+        reject(new AgentLinkError(error.errMsg || 'UPLOAD_FAILED'));
+      }
+    });
+  });
+  // #endif
+
+  const data = await readBase64(path);
+  const result = await bindingRequest<{ file: AgentAttachment }>(binding, '/api/files/base64', {
+    method: 'POST',
+    timeout: 60000,
+    data: { name, mime, data }
+  });
+  return result.file;
+}
+
+export async function requestVoiceSession(
+  binding: AgentLinkBinding
+): Promise<{ ticket: string; url: string }> {
+  return bindingRequest(binding, '/api/voice/session', { method: 'POST', data: {} });
 }
 
 export async function decideApproval(
@@ -225,9 +408,8 @@ export async function decideApproval(
   approvalId: string,
   decision: 'allow' | 'deny'
 ): Promise<void> {
-  await request(`${binding.baseUrl}/api/approvals/decision`, {
+  await bindingRequest(binding, '/api/approvals/decision', {
     method: 'POST',
-    token: binding.token,
     data: { id: approvalId, decision }
   });
 }
@@ -237,9 +419,8 @@ export async function answerQuestion(
   requestId: string,
   answers: PromptAnswer[]
 ): Promise<void> {
-  await request(`${binding.baseUrl}/api/questions/answer`, {
+  await bindingRequest(binding, '/api/questions/answer', {
     method: 'POST',
-    token: binding.token,
     data: { id: requestId, answers }
   });
 }

@@ -4,6 +4,51 @@
 
 ## [未发布]
 
+- 桌面端 Workbench 重做为 Agent、人设、设置三页：Agent 卡片显示安装/接入/连接状态，支持改名换头像、应用内扫码弹窗、工作目录与连接器详情、底部诊断条；人设页支持八个基础状态映射与音色试听；设置页覆盖工作目录、模型、语音、CMB 与内外网地址。
+- `agent-link` 改为一条链路承载多个 Agent：消息按 `agent` 隔离，新增宿主 Agent 注册表、配对刷新与解除接口；配对 payload 支持外网备用地址，并持久化实例 ID 供外网自检。
+- `agent-hub` 支持 `HUB_AGENTS` 多 Agent 注册表，按消息归属路由到各自后端；CMB 适配器按 `entry` 复用同一套实现。
+- 角色档案与手机渲染包拆分：名字、形象、音色、人设只写入本机角色档案，不改手机素材；内置铃兰两套形象与八状态映射。
+- 手机配对解析外网备用地址，局域网请求失败时自动切换。
+- 手机端同一桌面的多个 Agent 自动成为多个好友，新增 Agent 无需重新扫码；消息与轮询按 Agent 过滤，互不串台。
+- 桌面端开机启动开关写入系统登录项。
+- 以上为桌面端与接口实现，尚未真机验证配对、语音与 CMB 实连；可安装连接器包仍待完成。
+- 手机聊天页新增回答来源标记：助手气泡下方以浅灰小图标和文字显示「直连 LLM」或「桌面 Agent」，会话顶部轻量显示自动路由及最近一条回答的来源；旧消息没有来源字段时不显示。
+- `agent-hub` 回复时携带实际使用的路由与后端（直接 LLM、DSH 等），`agent-link` 持久化来源并随消息返回手机；路由降级回 LLM 时不会误标为桌面 Agent。
+- 手机 Agent 会话列表与聊天页改为真实连接状态：列表在前台每 10 秒探测一次，聊天页结合长轮询与 10 秒心跳更新；初始显示「连接中」，断连显示「离线」，不再固定显示在线。
+- 手机端 Agent 文案由「远程 Agent」「桌面 Agent」统一为「本地 Agent」，避免被误解为云端服务；配对入口与断连提示同步调整。
+- 聊天页移除语音/视频通话入口和菜单项，避免与外部通话页冲突及误触；「更多」改为自绘底部弹层，「解绑设备」使用红色文字和解绑图标，并保留二次确认弹窗。
+- 优化聊天页键盘与底部面板切换时的滚动位置：仅在用户原本停留底部时自动吸底，阅读历史消息时不再被强制拉回；新消息到达也不打断上滑阅读。
+- `servers/agent-link` 新增手机侧轻量状态接口 `/api/link/status`，用于校验配对是否有效与探测在线状态。
+- 修复本地离线图标构建脚本输出到错误目录的问题，并登记「解绑」图标。
+
+- 通话暂时切回已有全屏 voice surface 做音频验证，绕开 1×1 InlineVoice WebView；确认音频后再恢复微信风格通话层。
+- InlineVoice Android 音频 WebView 从 1×1 改为 16×16 透明可见窗口，避免部分 WebView 将隐藏媒体面视为不可见而不建立音频输出。
+- Workbench 未设置 `VOICE_PUBLIC_URL` 时自动从 Tailscale DNS 推导语音地址，并使用持久证书路径；修复拨号页“语音服务未配置”。
+- 语音通话补回 VADProcessor，修复本地 ASR 初始化误要求 API Key；接通时播报“你好，我在。”用于确认 TTS 输出链路。
+- 修复本地 ASR 初始化：local-qwen/local-whisper 不再要求 VOICE_STT_API_KEY/URL；语音 pipeline 补回 VADProcessor，分段 STT 能收到说话边界，通话不再只有 WebRTC 连接。
+- 语音路由改为只改变回复形态，不再强制 target=agent；修复 DSH 持久会话首次等待时误取旧 assistant 消息的问题；手机轮询不再过滤 audio/image。
+- DSH 原生 sessionId 持久化到 `~/.ai-market/agent-hub/dsh-session.json`，重启复用并调用 connector `open` 聚焦会话；角色/语音约束改由 agent-workspace/AGENTS.md 一次加载，不再逐条拼进用户消息。
+- hub 增加 persona/speech skill：语音输入自动注入口语化约束，TTS 前清理 Markdown/列表/链接并截短；文字消息共用 persona，不启用 speech。
+- DSH 后端改为 CMB 安装的 native host connector（`/mobile`），复用原生会话；不再用 `dsh --profile headless` 作为主路径。真实天气查询通过。
+- 新增 DSH headless AgentAdapter；`target=agent` 的搜索/任务/媒体统一走 DSH，真实联网查天气已通过。文字 direct 仍走轻量 LLM。
+- voice 去掉 LLM：ASR 通过 `hub /api/voice/turn` 统一路由，再由 voice TTS 播报；本地 Whisper ASR + Qwen3-TTS 放入 `servers/voice/.models`，不再指向 voice-center。
+- 新增 hub `/api/voice/turn`、`/tts` 语音回复；路由拆成程序路由与文字意图路由两层。
+- 修复 App 底部 TabBar 高亮错位：根因是 `requestAnimationFrame` 在 App 运行时不存在，mounted 直接抛错；改为可用时 rAF、否则 setTimeout。
+- App 图片/语音改走 `uni.uploadFile` multipart，服务端支持 multipart；语音发送后气泡改用远程 URL，可重播。
+- Workbench 固定 agent-link 端口/数据目录，配对不再因重启失效；新增模型配置页并校验完整配置；hub 游标在 agent-link 重置时自动归零。
+- 修复 App 图片/语音附件读取：Android 改用 `plus.io.FileReader` 读 base64，避免 `uni.getFileSystemManager` 在 App 不可用导致发送失败；发出的 H5 语音不再立即 revoke blob，可点击重播。
+- H5 语音消息真实回归：MediaRecorder 按住录音 2 秒 → 上传 → audio 消息 → hub 回执；修复 H5 误走 uni.getRecorderManager 的问题。
+- H5 通话页用 Playwright 假麦克风实测接通（页面计时 00:04）；voice 增加 CORS、连接状态 watcher 和 30 秒失联清理，浏览器关闭后会话数从 1 回到 0。
+- 用 Playwright + 假麦克风验证 H5 通话页：换 ticket、跨源 offer、WebRTC 建立成功，页面进入 00:04 计时；浏览器关闭后 voice 侧会话清理仍待调。
+- H5 通话页接入真实 WebRTC：/api/voice/session 换 ticket、跨源 /offer、本地音频播放；App 端保持 portable-voice HTTPS 路径。
+- CMB adapter 增加 `CMB_ENTRY`（desktop/deepseek/claude），可把控制器切到 DSH；本地 CMB 识别到多个 Harness 实例，启用仍被上游拒绝。
+- agent-hub 抽出 `DialogueBackend` 边界（echo / LLM / CMB），`ChatService` 只负责消息信封；H5 语音消息增加 MediaRecorder 分支，Workbench 可托管 voice。
+- H5 图片消息端到端验证通过：聊天页动态文件选择 → 附件上传 → agent-link → hub 回执 → 图片气泡展示；修复远程会话误拦图片/文件入口。
+- 完成 H5 手机端到端文字回归：聊天页经 agent-link → agent-hub echo 成功往返；Workbench Electron 实际启动并托管本地服务。
+- agent-hub 新增 CMB AgentAdapter（cookie/CSRF/Origin，建会话/发送/轮询），支持 `HUB_AGENT=cmb`；手机录音与通话前请求麦克风权限。
+- `servers/voice` 增加 HTTPS WebRTC 页面、TLS 配置和 `/api/voice/session` 代理链路；手机通话页改为真实请求 ticket 并通过 `portable-voice` 打开，不再使用 1.5 秒假连接。
+- 新增 `applications/workbench` Electron 壳（托盘/窗口/状态页，自动拉起 agent-link 与 agent-hub）与 `servers/agent-hub` 控制面骨架（任务 API、AgentAdapter 契约、agent-link 客户端、文字/图片/语音/文件消息处理）。
+- `servers/agent-link` 增加附件上传/下载与 `image`/`audio`/`file` 消息类型；手机聊天支持远程图片、录音、文件发送与展示。
 - 新增 `servers/voice`：从 voice-center 抽出独立语音媒体服务，只保留 `/health`、`/session`（host token 换 ticket）、`/offer`（WebRTC）与音频管线；去掉会话历史、SSE、LLM 代理、Control、触发器、插件和页面。
 - 手机 uni-app 编译器由 5.24 升级到 5.26，与 HBuilderX 自定义基座 SDK 对齐，消除运行时的编译器版本不匹配提示；同步对齐 `@dcloudio/uni-uts-v1` 并更新 npm/pnpm 锁文件，尚未用 HBuilderX 真机复测。
 - 将 `codex-mobile-bridge` 作为独立 git 子仓库移入 `servers/`，内容不提交（`.gitignore` 排除），仅保留本地引用；同步修正 `servers/README` 的 voice 状态。

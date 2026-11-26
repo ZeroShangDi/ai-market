@@ -1,4 +1,5 @@
 import http from 'node:http';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -6,11 +7,49 @@ import { PhoneStore } from './store.js';
 import { PairingSessions } from './pairing.js';
 import { qrSvg } from './qr.js';
 import { renderPairPage } from './page.js';
-import type { PairingDecision, PhoneLink, PhoneLinkOptions, PromptAnswer, PromptQuestion, StoredMessage } from './types.js';
+import { FileStore } from './files.js';
+import type { AgentDescriptor, Attachment, PairingDecision, PhoneLink, PhoneLinkOptions, PromptAnswer, PromptQuestion, ReplySource, StoredMessage } from './types.js';
+
+function normalizeAgents(input: AgentDescriptor[] | undefined, fallbackName = 'dsh', fallbackIcon = 'dsh'): AgentDescriptor[] {
+  const rows: AgentDescriptor[] = [];
+  for (const item of input || []) {
+    const id = String(item?.id || '').trim().slice(0, 40);
+    if (!id || rows.some((row) => row.id === id)) continue;
+    rows.push({
+      id,
+      name: String(item.name || id).trim().slice(0, 40) || id,
+      icon: String(item.icon || id).slice(0, 200),
+      ...(item.kind ? { kind: String(item.kind).slice(0, 20) } : {}),
+      state: item.state === 'stopped' || item.state === 'error' ? item.state : 'ready',
+      ...(item.detail ? { detail: String(item.detail).slice(0, 200) } : {})
+    });
+  }
+  if (rows.length) return rows;
+  return [{ id: 'dsh', name: fallbackName, icon: fallbackIcon, state: 'ready' }];
+}
+
+function loadInstance(dataDir: string): string {
+  const file = path.join(dataDir, 'instance.json');
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { instance?: unknown };
+    if (raw?.instance) return String(raw.instance);
+  } catch {
+    // 首次启动或文件缺失，下面生成
+  }
+  const instance = randomUUID();
+  try {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify({ instance }), { mode: 0o600 });
+  } catch {
+    // 实例 ID 只用于外网自检，写不进去不阻塞启动
+  }
+  return instance;
+}
 
 const MAX_BODY = 64 * 1024;
 const WAIT_MAX_MS = 25000;
 const MAX_TEXT = 4000;
+const MAX_FILE = 25 * 1024 * 1024;
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
@@ -56,6 +95,60 @@ function readBody(req: http.IncomingMessage): Promise<any> {
   });
 }
 
+function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('FILE_TOO_LARGE'), { code: 'FILE_TOO_LARGE' }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function readJsonLarge(req: http.IncomingMessage, limit: number): Promise<any> {
+  return readRaw(req, limit).then((buffer) => JSON.parse(buffer.toString('utf8'))).catch((error) => {
+    if (error.code) throw error;
+    throw Object.assign(new Error('INVALID_JSON'), { code: 'INVALID_JSON' });
+  });
+}
+
+function parseMultipart(buffer: Buffer, contentType: string): { buffer: Buffer; name: string; mime: string } | null {
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+  const boundary = match?.[1] || match?.[2]?.trim();
+  if (!boundary) return null;
+  const delimiter = Buffer.from(`--${boundary}`);
+  let cursor = buffer.indexOf(delimiter);
+  while (cursor >= 0) {
+    const headerStart = cursor + delimiter.length + 2;
+    const headerEnd = buffer.indexOf(Buffer.from('\r\n\r\n'), headerStart);
+    if (headerEnd < 0) return null;
+    const headers = buffer.subarray(headerStart, headerEnd).toString('utf8');
+    const next = buffer.indexOf(delimiter, headerEnd + 4);
+    if (next < 0) return null;
+    let end = next;
+    if (buffer[end - 2] === 13 && buffer[end - 1] === 10) end -= 2;
+    if (/filename=/i.test(headers)) {
+      const nameMatch = /filename="([^"]*)"/i.exec(headers) || /filename=([^;\r\n]+)/i.exec(headers);
+      const mimeMatch = /content-type:\s*([^\r\n]+)/i.exec(headers);
+      return {
+        buffer: buffer.subarray(headerEnd + 4, end),
+        name: decodeURIComponent(nameMatch?.[1] || 'file'),
+        mime: mimeMatch?.[1]?.trim() || 'application/octet-stream'
+      };
+    }
+    cursor = next;
+  }
+  return null;
+}
+
 /** 选一个局域网 IPv4；没有则退回 127.0.0.1（仅本机可见）。 */
 export function lanAddress() {
   const candidates = [];
@@ -82,16 +175,42 @@ function safeEqual(a: unknown, b: unknown): boolean {
 export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   const {
     dataDir,
+    desktopName = 'AI Market Workbench',
+    agents: providedAgents,
     agentName = 'dsh',
     agentIcon = 'dsh',
+    publicUrl = '',
     port = 34120,
     host = '0.0.0.0',
     onMessage = async () => {},
     log = () => {},
-    hostToken: providedHostToken
+    hostToken: providedHostToken,
+    voiceUrl = '',
+    voiceHostToken = ''
   } = options;
   const hostToken = providedHostToken || randomBytes(24).toString('base64url');
+  const instance = loadInstance(dataDir);
   const store = new PhoneStore(path.join(dataDir, 'phone-link.json')).load();
+  store.ensureAgents(normalizeAgents(undefined, agentName, agentIcon));
+  let agents = providedAgents && providedAgents.length
+    ? store.setAgents(normalizeAgents(providedAgents, agentName, agentIcon))
+    : store.agents();
+  const altBase = publicUrl && /^https?:\/\//i.test(publicUrl) ? publicUrl.replace(/\/+$/, '') : '';
+
+  function defaultAgent(): string {
+    return agents[0]?.id || 'dsh';
+  }
+
+  function resolveAgent(raw: unknown): string {
+    const id = String(raw || '').trim().slice(0, 40);
+    return agents.some((item) => item.id === id) ? id : defaultAgent();
+  }
+
+  function agentQuery(url: URL): string | undefined {
+    const raw = url.searchParams.get('agent');
+    return raw ? resolveAgent(raw) : undefined;
+  }
+  const files = new FileStore(path.join(dataDir, 'files')).load();
   const sessions = new PairingSessions();
   const pageKey = randomBytes(16).toString('hex');
   const waiters = new Set<{ after: number; res: http.ServerResponse; timer: NodeJS.Timeout }>();
@@ -104,12 +223,50 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   let baseUrl = '';
   let session = sessions.create();
 
+  function fileType(mime: string): 'image' | 'audio' | 'file' {
+    if (mime.startsWith('image/')) return 'image';
+    if (mime.startsWith('audio/') || mime.startsWith('video/')) return 'audio';
+    return 'file';
+  }
+
+  /** 宿主回传的路由来源只保留约定的短字段，避免任意对象写入消息存储。 */
+  function replySource(input: unknown): ReplySource | undefined {
+    if (!input || typeof input !== 'object') return undefined;
+    const value = input as Record<string, unknown>;
+    const target = value.target === 'agent' ? 'agent' : value.target === 'direct' ? 'direct' : undefined;
+    if (!target) return undefined;
+    const backend = typeof value.backend === 'string' ? value.backend.slice(0, 40) : '';
+    const reason = typeof value.reason === 'string' ? value.reason.slice(0, 80) : '';
+    return { target, ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
+  }
+
+  function resolveAttachments(input: unknown): Attachment[] {
+    if (!Array.isArray(input)) return [];
+    const result: Attachment[] = [];
+    for (const item of input) {
+      const id = typeof item === 'string' ? item : (item && typeof item === 'object' && 'id' in item ? String((item as { id: unknown }).id) : '');
+      const file = files.get(id);
+      if (!file) throw Object.assign(new Error('ATTACHMENT_NOT_FOUND'), { code: 'ATTACHMENT_NOT_FOUND' });
+      result.push(file);
+    }
+    return result;
+  }
+
   function auth(req: http.IncomingMessage) {
     const header = String(req.headers.authorization || '');
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
     const pairing = store.pairing();
     if (!token || !pairing) return null;
     return safeEqual(sessions.verify(token), pairing.tokenHash) ? pairing : null;
+  }
+
+  function fileAuth(req: http.IncomingMessage, url: URL) {
+    const pairing = auth(req);
+    if (pairing) return pairing;
+    const token = url.searchParams.get('token') || '';
+    const current = store.pairing();
+    if (!token || !current) return null;
+    return safeEqual(sessions.verify(token), current.tokenHash) ? current : null;
   }
 
   function cursor(): number {
@@ -152,7 +309,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       code: active?.code || null,
       expiresAt: active?.expiresAt || null,
       baseUrl,
-      agent: { name: agentName, icon: agentIcon }
+      ...(altBase ? { altBaseUrl: altBase } : {}),
+      instance,
+      desktop: { name: desktopName },
+      agents,
+      agent: { name: agents[0]?.name || agentName, icon: agents[0]?.icon || agentIcon }
     };
   }
 
@@ -162,8 +323,9 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       v: '1',
       c: session.code,
       s: session.secret,
-      n: agentName,
-      i: agentIcon
+      n: desktopName,
+      i: agents[0]?.icon || agentIcon,
+      ...(altBase ? { alt: altBase } : {})
     });
     return `${baseUrl}/p?${params.toString()}`;
   }
@@ -214,12 +376,20 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return json(res, 200, { ok: true, agent: agentName, paired: Boolean(store.pairing()) });
+      return json(res, 200, {
+        ok: true,
+        service: 'agent-link',
+        instance,
+        desktop: desktopName,
+        agents: agents.map((item) => item.id),
+        agent: agents[0]?.name || agentName,
+        paired: Boolean(store.pairing())
+      });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/pair/status') {
       if (url.searchParams.get('key') !== pageKey) return json(res, 403, { ok: false, error: 'FORBIDDEN' });
-      return json(res, 200, await pairStatus());
+      return json(res, 200, { ...(await pairStatus()), cursor: cursor() });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/pair/new') {
@@ -250,8 +420,114 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 200, {
         ok: true,
         token: result.token,
-        agent: { id: result.pairing.id, name: agentName, icon: agentIcon },
+        desktop: { name: desktopName },
+        agents,
+        instance,
+        ...(altBase ? { altBaseUrl: altBase } : {}),
+        agent: { id: result.pairing.id, name: agents[0]?.name || agentName, icon: agents[0]?.icon || agentIcon },
         baseUrl
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/files') {
+      const pairing = auth(req);
+      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      try {
+        const contentType = String(req.headers['content-type'] || '');
+        let buffer: Buffer;
+        let name = String(req.headers['x-file-name'] || 'file');
+        let mime = String(req.headers['x-file-type'] || 'application/octet-stream');
+        if (contentType.startsWith('multipart/form-data')) {
+          const raw = await readRaw(req, MAX_FILE + 1024 * 1024);
+          const parsed = parseMultipart(raw, contentType);
+          if (!parsed) return json(res, 400, { ok: false, error: 'INVALID_MULTIPART' });
+          buffer = parsed.buffer;
+          name = parsed.name;
+          mime = parsed.mime;
+        } else {
+          buffer = await readRaw(req, MAX_FILE);
+        }
+        if (!buffer.length) return json(res, 400, { ok: false, error: 'EMPTY_FILE' });
+        const file = files.save(buffer, decodeURIComponent(name), mime);
+        log('info', `收到文件 ${file.name} (${file.size}B)`);
+        return json(res, 201, { ok: true, file });
+      } catch (error: any) {
+        return json(res, error.code === 'FILE_TOO_LARGE' ? 413 : 400, { ok: false, error: error.code || 'INVALID_FILE' });
+      }
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/files/base64') {
+      const pairing = auth(req);
+      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      try {
+        const body = await readJsonLarge(req, 40 * 1024 * 1024);
+        const data = typeof body.data === 'string' ? body.data.replace(/^data:[^;]+;base64,/, '') : '';
+        const buffer = Buffer.from(data, 'base64');
+        if (!buffer.length) return json(res, 400, { ok: false, error: 'EMPTY_FILE' });
+        if (buffer.length > MAX_FILE) return json(res, 413, { ok: false, error: 'FILE_TOO_LARGE' });
+        const file = files.save(buffer, body.name || 'file', body.mime || 'application/octet-stream');
+        return json(res, 201, { ok: true, file });
+      } catch (error: any) {
+        return json(res, 400, { ok: false, error: error.code || 'INVALID_FILE' });
+      }
+    }
+
+    const fileMatch = url.pathname.match(/^\/api\/files\/([0-9a-f-]{36})$/);
+    if (req.method === 'GET' && fileMatch) {
+      const pairing = fileAuth(req, url);
+      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const file = files.get(fileMatch[1]);
+      const filePath = files.pathOf(fileMatch[1]);
+      if (!file || !filePath) return json(res, 404, { ok: false, error: 'NOT_FOUND' });
+      res.writeHead(200, {
+        'Content-Type': file.mime,
+        'Content-Length': file.size,
+        'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*'
+      });
+      fs.createReadStream(filePath).pipe(res);
+      return undefined;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/host/files') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      try {
+        const buffer = await readRaw(req, MAX_FILE);
+        if (!buffer.length) return json(res, 400, { ok: false, error: 'EMPTY_FILE' });
+        const name = decodeURIComponent(String(req.headers['x-file-name'] || 'file'));
+        const mime = String(req.headers['x-file-type'] || 'application/octet-stream');
+        const file = files.save(buffer, name, mime);
+        return json(res, 201, { ok: true, file });
+      } catch (error: any) {
+        return json(res, error.code === 'FILE_TOO_LARGE' ? 413 : 400, { ok: false, error: error.code || 'INVALID_FILE' });
+      }
+    }
+
+    const hostFileMatch = url.pathname.match(/^\/api\/host\/files\/([0-9a-f-]{36})$/);
+    if (req.method === 'GET' && hostFileMatch) {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const file = files.get(hostFileMatch[1]);
+      const filePath = files.pathOf(hostFileMatch[1]);
+      if (!file || !filePath) return json(res, 404, { ok: false, error: 'NOT_FOUND' });
+      res.writeHead(200, {
+        'Content-Type': file.mime,
+        'Content-Length': file.size,
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+        'Cache-Control': 'no-store'
+      });
+      fs.createReadStream(filePath).pipe(res);
+      return undefined;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/link/status') {
+      const pairing = auth(req);
+      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      return json(res, 200, {
+        ok: true,
+        ...(await pairStatus()),
+        device: { name: pairing.name, pairedAt: pairing.pairedAt },
+        cursor: cursor()
       });
     }
 
@@ -259,7 +535,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const pairing = auth(req);
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const after = Number(url.searchParams.get('after') || 0);
-      return json(res, 200, { messages: store.after(after), cursor: cursor() });
+      return json(res, 200, { messages: store.after(after, agentQuery(url)), cursor: cursor() });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/messages/wait') {
@@ -267,7 +543,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const after = Number(url.searchParams.get('after') || 0);
       const timeout = Math.min(WAIT_MAX_MS, Math.max(1000, Number(url.searchParams.get('timeout') || 20000)));
-      const rows = store.after(after).filter((m) => m.direction === 'out');
+      const agent = agentQuery(url);
+      const rows = store.after(after, agent).filter((m) => m.direction === 'out');
       if (rows.length) return json(res, 200, { messages: rows, cursor: cursor() });
       const waiter = { after, res, timer: null };
       waiter.timer = setTimeout(() => {
@@ -286,14 +563,38 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       const text = typeof body.text === 'string' ? body.text.trim() : '';
-      if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
+      let attachments: Attachment[] = [];
+      try { attachments = resolveAttachments(body.attachments); }
+      catch { return json(res, 400, { ok: false, error: 'ATTACHMENT_NOT_FOUND' }); }
+      if (!text && !attachments.length) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
       if (text.length > MAX_TEXT) return json(res, 413, { ok: false, error: 'TEXT_TOO_LONG' });
-      const message = store.append({ direction: 'in', text, clientId: body.clientId || null });
+      const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
+      const agent = resolveAgent(body.agent);
+      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent });
       log('info', `收到手机消息 #${message.seq}`);
       flushHostWaiters();
       json(res, 200, { ok: true, id: message.id, seq: message.seq });
       Promise.resolve(onMessage({ ...message, device: pairing.name })).catch((error) => log('error', `消息处理失败：${error.message}`));
       return undefined;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/voice/session') {
+      const pairing = auth(req);
+      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      if (!voiceUrl || !voiceHostToken) return json(res, 503, { ok: false, error: 'VOICE_NOT_CONFIGURED' });
+      try {
+        const response = await fetch(`${voiceUrl.replace(/\/$/, '')}/session`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${voiceHostToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tenant: '0', user: '0', device: '0' })
+        });
+        const body = await response.json() as { ticket?: string };
+        if (!response.ok || !body.ticket) throw new Error(`voice ${response.status}`);
+        return json(res, 200, { ok: true, ticket: body.ticket, url: `${voiceUrl.replace(/\/$/, '')}/?ticket=${encodeURIComponent(body.ticket)}` });
+      } catch (error: any) {
+        log('warn', `语音会话失败：${error.message}`);
+        return json(res, 502, { ok: false, error: 'VOICE_UNAVAILABLE' });
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/approvals/decision') {
@@ -314,7 +615,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
 
     if (req.method === 'GET' && url.pathname === '/api/host/status') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
-      return json(res, 200, await pairStatus());
+      return json(res, 200, { ...(await pairStatus()), cursor: cursor() });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/host/inbox') {
@@ -335,13 +636,47 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return undefined;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/host/pair') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      session = sessions.create();
+      return json(res, 200, {
+        ok: true,
+        code: session.code,
+        expiresAt: session.expiresAt,
+        payload: pairPayload(),
+        qr: qrSvg(pairPayload(), { scale: 8, ecl: 'L' }),
+        ...(altBase ? { altBaseUrl: altBase } : {})
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/host/unpair') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      store.clearPairing();
+      session = sessions.create();
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/host/agents') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const body = await readBody(req);
+      agents = store.setAgents(normalizeAgents(Array.isArray(body.agents) ? body.agents : [], agentName, agentIcon));
+      log('info', `Agent 列表更新：${agents.map((item) => item.id).join(', ')}`);
+      return json(res, 200, { ok: true, agents });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/host/send') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       const text = typeof body.text === 'string' ? body.text.trim() : '';
-      if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
+      let attachments: Attachment[] = [];
+      try { attachments = resolveAttachments(body.attachments); }
+      catch { return json(res, 400, { ok: false, error: 'ATTACHMENT_NOT_FOUND' }); }
+      if (!text && !attachments.length) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
       if (!store.pairing()) return json(res, 409, { ok: false, error: 'NO_PAIRED_PHONE' });
-      const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT) });
+      const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
+      const source = replySource(body.source);
+      const agent = resolveAgent(body.agent);
+      const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}) });
       flushWaiters();
       return json(res, 200, { ok: true, id: message.id, seq: message.seq });
     }
@@ -352,7 +687,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const decision = await requestApproval({
         title: body.title,
         reason: body.reason,
-        timeoutMs: body.timeoutMs
+        timeoutMs: body.timeoutMs,
+        agent: resolveAgent(body.agent)
       });
       return json(res, 200, { ok: true, decision });
     }
@@ -363,7 +699,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const result = await requestQuestion({
         title: body.title,
         questions: body.questions,
-        timeoutMs: body.timeoutMs
+        timeoutMs: body.timeoutMs,
+        agent: resolveAgent(body.agent)
       });
       return json(res, 200, { ok: true, result });
     }
@@ -379,7 +716,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   /** 向手机发一个审批弹窗，等待 allow / deny；超时按 deny 处理。 */
-  function requestApproval({ title = '需要批准的操作', reason = '', timeoutMs = 120000 }: { title?: string; reason?: string; timeoutMs?: number } = {}): Promise<PairingDecision> {
+  function requestApproval({ title = '需要批准的操作', reason = '', timeoutMs = 120000, agent }: { title?: string; reason?: string; timeoutMs?: number; agent?: string } = {}): Promise<PairingDecision> {
+    const target = resolveAgent(agent);
     if (!store.pairing()) {
       return Promise.reject(Object.assign(new Error('NO_PAIRED_PHONE'), { code: 'NO_PAIRED_PHONE' }));
     }
@@ -400,7 +738,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
           type: 'approval-result',
           approvalId: id,
           status: 'expired',
-          text: '审批超时，已交回桌面端'
+          text: '审批超时，已交回桌面端',
+          agent: target
         });
         flushWaiters();
         finish('deny');
@@ -413,13 +752,15 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         status: 'pending',
         title: String(title).slice(0, 80),
         reason: summary,
-        text: String(title).slice(0, 80)
+        text: String(title).slice(0, 80),
+        agent: target
       });
       flushWaiters();
     });
   }
 
-  function requestQuestion({ questions: list = [], timeoutMs = 120000, title = '需要你确认' }: { questions?: PromptQuestion[]; timeoutMs?: number; title?: string } = {}) {
+  function requestQuestion({ questions: list = [], timeoutMs = 120000, title = '需要你确认', agent }: { questions?: PromptQuestion[]; timeoutMs?: number; title?: string; agent?: string } = {}) {
+    const target = resolveAgent(agent);
     if (!store.pairing()) {
       return Promise.reject(Object.assign(new Error('NO_PAIRED_PHONE'), { code: 'NO_PAIRED_PHONE' }));
     }
@@ -437,7 +778,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       };
       const timer = setTimeout(() => {
         if (!questions.has(id)) return;
-        store.append({ direction: 'out', type: 'question-result', requestId: id, status: 'expired', text: '问题已超时' });
+        store.append({ direction: 'out', type: 'question-result', requestId: id, status: 'expired', text: '问题已超时', agent: target });
         flushWaiters();
         finish(null);
       }, Math.max(10000, Number(timeoutMs) || 120000));
@@ -449,7 +790,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         status: 'pending',
         title: String(title).slice(0, 80),
         questions: list,
-        text: String(title).slice(0, 80)
+        text: String(title).slice(0, 80),
+        agent: target
       });
       flushWaiters();
     });
@@ -509,6 +851,10 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return {
         port: actualPort,
         baseUrl,
+        ...(altBase ? { altBaseUrl: altBase } : {}),
+        instance,
+        desktop: { name: desktopName },
+        agents,
         localUrl: `http://127.0.0.1:${actualPort}/pair?key=${pageKey}`,
         code: session.code,
         expiresAt: session.expiresAt,
@@ -539,9 +885,12 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     },
 
     /** Agent → 手机：入队并唤醒长轮询。 */
-    send(text) {
+    send(text, attachments = [], agent) {
       if (!store.pairing()) throw Object.assign(new Error('NO_PAIRED_PHONE'), { code: 'NO_PAIRED_PHONE' });
-      const message = store.append({ direction: 'out', text: String(text).slice(0, MAX_TEXT) });
+      const resolved = resolveAttachments(attachments);
+      const type = resolved[0] ? fileType(resolved[0].mime) : 'text';
+      const agentId = resolveAgent(agent);
+      const message = store.append({ direction: 'out', text: String(text).slice(0, MAX_TEXT), type, attachments: resolved, agent: agentId });
       flushWaiters();
       return message;
     },
@@ -555,10 +904,18 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     requestQuestion,
     answerQuestion,
 
-    messagesAfter(seq) {
-      return store.after(Number(seq) || 0);
+    messagesAfter(seq, agent) {
+      return store.after(Number(seq) || 0, agent);
     },
 
+    setAgents(list) {
+      agents = store.setAgents(normalizeAgents(list, agentName, agentIcon));
+      return agents;
+    },
+
+    agents() { return agents; },
+
+    get instance() { return instance; },
     get baseUrl() { return baseUrl; },
     get pageUrl() { return `http://127.0.0.1:${actualPort}/pair?key=${pageKey}`; }
   };

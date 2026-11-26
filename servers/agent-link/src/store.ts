@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { MessageDirection, StoredMessage, StoreData } from './types.js';
+import type { AgentDescriptor, MessageDirection, StoredMessage, StoreData } from './types.js';
 
 const MAX_MESSAGES = 500;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -20,7 +20,7 @@ export class PhoneStore {
 
   constructor(file: string) {
     this.file = file;
-    this.data = { version: 1, pairing: null, messages: [], nextSeq: 1 };
+    this.data = { version: 2, pairing: null, agents: [], messages: [], nextSeq: 1 };
   }
 
   load(): this {
@@ -87,8 +87,33 @@ export class PhoneStore {
     return message;
   }
 
-  after(seq: number): StoredMessage[] {
-    return this.data.messages.filter((m) => m.seq > seq);
+  agents(): AgentDescriptor[] {
+    return this.data.agents;
+  }
+
+  setAgents(agents: AgentDescriptor[]): AgentDescriptor[] {
+    this.data.agents = agents;
+    this.save();
+    return this.data.agents;
+  }
+
+  /** 旧数据没有 agent 字段时归入默认 Agent。 */
+  ensureAgents(agents: AgentDescriptor[]): AgentDescriptor[] {
+    if (!this.data.agents.length) this.data.agents = agents;
+    const fallback = this.data.agents[0]?.id;
+    if (fallback) {
+      for (const message of this.data.messages) {
+        if (!message.agent) message.agent = fallback;
+      }
+    }
+    this.data.version = 2;
+    this.save();
+    return this.data.agents;
+  }
+
+  after(seq: number, agent?: string): StoredMessage[] {
+    const rows = this.data.messages.filter((m) => m.seq > seq);
+    return agent ? rows.filter((m) => m.agent === agent) : rows;
   }
 
   markRead(ids: string[]): boolean {

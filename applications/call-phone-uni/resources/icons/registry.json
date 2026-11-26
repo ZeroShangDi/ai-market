@@ -24,6 +24,7 @@
     "settings": { "source": "ri:settings-3-line", "label": "设置" },
     "notification": { "source": "ri:notification-3-line", "label": "通知" },
     "close": { "source": "ri:close-line", "label": "关闭" },
+    "unbind": { "source": "ri:link-unlink", "label": "解绑" },
     "add": { "source": "ri:add-line", "label": "添加" },
     "update": { "source": "ri:upload-2-line", "label": "更新" },
     "arrow-down": { "source": "ri:download-2-line", "label": "下载" },

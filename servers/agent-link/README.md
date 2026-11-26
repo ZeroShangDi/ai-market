@@ -66,6 +66,7 @@ link.send('收到，我在。');
 | GET | `/pair?key=` | 页面 key | 配对页 |
 | GET | `/p?c=&s=&n=&i=` | 无 | 扫码落地页 |
 | GET | `/api/health` | 无 | 存活与配对状态 |
+| GET | `/api/link/status` | Bearer | 手机轻量探测配对与在线状态 |
 | GET | `/api/pair/status?key=` | 页面 key | 配对状态 |
 | POST | `/api/pair/new` | 页面 key | 刷新二维码 |
 | POST | `/api/pair/revoke` | 页面 key | 解绑并刷新 |
@@ -79,4 +80,4 @@ link.send('收到，我在。');
 
 ## 测试
 
-`npm test` 使用 vitest，覆盖消息/长轮询、审批与问题接口、页面 key 与解绑。
+`npm test` 使用 vitest，覆盖消息/长轮询、审批与问题接口、页面 key、状态探测与解绑。

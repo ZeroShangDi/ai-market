@@ -5,6 +5,7 @@ import android.app.Application
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.graphics.Color
 import android.view.ViewGroup
 
 /** Reuses the existing audio browser while the host page owns visible call controls. */
@@ -45,7 +46,14 @@ object InlineVoice {
                     if (event == "error" || event == "closed") { if (event == "error") send(event); close() }
                     else send(event)
                 }
-                activity.addContentView(browser!!.view, ViewGroup.LayoutParams(1, 1))
+                browser!!.view.setBackgroundColor(Color.TRANSPARENT)
+                // A 1x1 WebView can be treated as an invisible media surface by some
+                // Android builds and never receives an audio sink. Keep the engine
+                // non-interactive but give it a real (though imperceptible) window.
+                browser!!.view.alpha = 0.01f
+                browser!!.view.isClickable = false
+                browser!!.view.isFocusable = false
+                activity.addContentView(browser!!.view, ViewGroup.LayoutParams(16, 16))
             } catch (_: Exception) { send("error"); release?.invoke() }
         }
     }

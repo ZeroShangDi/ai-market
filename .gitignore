@@ -59,3 +59,7 @@ unpackage/
 
 # 本地子仓库（独立 git，不提交内容）
 /servers/codex-mobile-bridge/
+
+servers/voice/.env
+
+servers/voice/.models

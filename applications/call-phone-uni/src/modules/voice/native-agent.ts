@@ -1,0 +1,14 @@
+import * as native from '@/uni_modules/portable-voice';
+
+/** Open the portable voice WebView for an agent call URL and forward native events. */
+export function openVoice(url: string, callback: (event: string) => void) {
+  native.openVoice(url, callback);
+}
+
+export function openInlineVoice(url: string, callback: (event: string) => void) {
+  native.openInlineVoice(url, callback);
+}
+
+export function closeVoice() {
+  native.closeVoice();
+}

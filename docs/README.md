@@ -16,6 +16,7 @@ _trash/           待删备份，忽略提交
 ### 架构
 
 - [当前仓库架构](architecture/overview.md)
+- [全景架构图（HTML）](architecture/panorama.html)
 
 ### 模块
 
@@ -27,6 +28,8 @@ _trash/           待删备份，忽略提交
 - [多应用入口边界](issues/multi-app-entry-boundaries-issue.md)
 - [实时语音与桌宠](issues/pet-realtime-voice-issue.md)
 - [Work 对话页体验](issues/work-conversation-experience.md)
+- [桌面端 Workbench v2](issues/desktop-workbench-v2.md)
+- [桌面端 Workbench v2 验收报告](issues/desktop-workbench-v2-acceptance.md)
 - [外部应用打开文件异常](issues/work-external-file-open-bug.md)
 
 ### 发布

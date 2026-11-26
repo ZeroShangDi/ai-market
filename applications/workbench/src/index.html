@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Market Workbench</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="rail">
+      <div class="brand">
+        <span class="brand-mark"></span>
+        <div class="brand-text"><b>AI Market</b><span>Workbench</span></div>
+      </div>
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-page="agents">
+          <span class="nav-icon">◎</span><span>Agent</span>
+        </button>
+        <button class="nav-item" data-page="characters">
+          <span class="nav-icon">◍</span><span>人设</span>
+        </button>
+        <button class="nav-item" data-page="settings">
+          <span class="nav-icon">⚙</span><span>设置</span>
+        </button>
+      </nav>
+      <div class="rail-foot">
+        <div class="rail-status"><span class="dot" id="rail-dot"></span><span id="rail-state">检测中</span></div>
+        <div class="rail-version" id="rail-version">Workbench</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar" id="topbar"></header>
+      <div class="service-strip" id="service-strip" hidden></div>
+      <div class="pages" id="pages"></div>
+      <footer class="diagbar" id="diagbar"></footer>
+    </main>
+  </div>
+
+  <div class="modal" id="qr-modal" hidden>
+    <div class="modal-card qr-card">
+      <button class="icon-btn close" id="qr-close">✕</button>
+      <h2>连接手机</h2>
+      <p class="muted">在手机 App「Agent 消息 → + → 扫码连接」里扫描。电脑和手机在同一 Wi-Fi 时走局域网，否则走外网地址。</p>
+      <div class="qr-frame"><div id="qr-svg" class="qr-svg"></div></div>
+      <div class="qr-code"><span>配对码</span><b id="qr-code">------</b><span class="qr-timer" id="qr-timer"></span></div>
+      <div class="qr-actions">
+        <button class="btn ghost" id="qr-copy">复制链接</button>
+        <button class="btn ghost" id="qr-refresh">换一个码</button>
+      </div>
+      <p class="hint" id="qr-hint"></p>
+    </div>
+  </div>
+
+  <div class="drawer" id="agent-drawer" hidden>
+    <div class="drawer-mask" data-close="drawer"></div>
+    <div class="drawer-card" id="drawer-body"></div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="renderer.js"></script>
+</body>
+</html>

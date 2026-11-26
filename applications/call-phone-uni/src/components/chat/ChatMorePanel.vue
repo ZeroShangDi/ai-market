@@ -15,8 +15,6 @@ import ChatIcon from './ChatIcon.vue';
 const items = [
   { key: 'album', label: '相册', icon: 'image' },
   { key: 'camera', label: '拍摄', icon: 'camera' },
-  { key: 'video-call', label: '视频通话', icon: 'video' },
-  { key: 'voice-call', label: '语音通话', icon: 'phone' },
   { key: 'file', label: '文件', icon: 'file' },
   { key: 'location', label: '位置', icon: 'location' }
 ];
@@ -26,7 +24,7 @@ defineEmits<{ (event: 'action', key: string): void }>();
 
 <style scoped lang="scss">
 .more-panel {
-  height: calc(232px + env(safe-area-inset-bottom));
+  height: calc(128px + env(safe-area-inset-bottom));
   background: #fff;
   border-top: 1px solid #eef1f6;
   padding: 18px 10px 0;

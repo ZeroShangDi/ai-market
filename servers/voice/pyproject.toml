@@ -6,7 +6,11 @@ dependencies = [
   "pipecat-ai[webrtc,silero,openai]==1.12.0",
   "fastapi>=0.115,<1",
   "uvicorn>=0.34,<1",
-  "httpx>=0.28,<1"
+  "httpx>=0.28,<1",
+  "numpy>=2,<3",
+  "soundfile>=0.13,<1",
+  "mlx-whisper>=0.4,<1",
+  "mlx-audio>=0.4,<1"
 ]
 
 [project.scripts]

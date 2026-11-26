@@ -90,8 +90,17 @@ onMounted(() => {
   const settle = () => {
     indicatorIndex.value = activeIndex.value;
   };
-  // 页面切换后 WebView 可能暂时不派发 rAF，补一个兜底，避免高亮停在旧标签。
-  requestAnimationFrame(() => requestAnimationFrame(settle));
+  // App 端没有 requestAnimationFrame；不能再直接调用，否则 mounted 直接抛错，
+  // 高亮会停在跳转前的标签上。
+  const schedule = (callback: () => void) => {
+    try {
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(callback);
+      else setTimeout(callback, 16);
+    } catch {
+      setTimeout(callback, 16);
+    }
+  };
+  schedule(() => schedule(settle));
   settleTimer = setTimeout(settle, 400);
 });
 

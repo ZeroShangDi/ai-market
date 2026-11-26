@@ -1,0 +1,180 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface IncomingAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+}
+
+export interface IncomingMessage {
+  id: string;
+  seq: number;
+  direction: 'in' | 'out';
+  text: string;
+  type?: 'text' | 'image' | 'audio' | 'file' | string;
+  attachments?: IncomingAttachment[];
+  clientId?: string | null;
+  at: number;
+  source?: ReplySource;
+  device?: string;
+  agent?: string;
+}
+
+export interface ReplySource {
+  target: 'direct' | 'agent';
+  backend?: string;
+  reason?: string;
+}
+
+interface ClientOptions {
+  baseUrl: string;
+  hostToken: string;
+  cursorFile: string;
+  onMessage: (message: IncomingMessage) => Promise<void> | void;
+  log?: (level: 'info' | 'warn' | 'error', message: string) => void;
+}
+
+/** Host side of agent-link. Polls the inbox, keeps a durable cursor, sends replies. */
+export class AgentLinkClient {
+  readonly baseUrl: string;
+  private readonly hostToken: string;
+  private readonly cursorFile: string;
+  private readonly onMessage: (message: IncomingMessage) => Promise<void> | void;
+  private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
+  private cursor = 0;
+  private running = false;
+  private stopped = false;
+  private loop: Promise<void> | null = null;
+
+  constructor(options: ClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/$/, '');
+    this.hostToken = options.hostToken;
+    this.cursorFile = options.cursorFile;
+    this.onMessage = options.onMessage;
+    this.log = options.log || (() => {});
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.cursorFile, 'utf8')) as { cursor?: unknown };
+      this.cursor = Number(raw.cursor) || 0;
+    } catch {
+      this.cursor = 0;
+    }
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.stopped = false;
+    this.loop = this.run();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.loop?.catch(() => {});
+    this.running = false;
+  }
+
+  private saveCursor(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.cursorFile), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(this.cursorFile, JSON.stringify({ cursor: this.cursor }), { mode: 0o600 });
+    } catch (error) {
+      this.log('warn', `cursor save failed: ${(error as Error).message}`);
+    }
+  }
+
+  private async run(): Promise<void> {
+    try {
+      const status = await fetch(`${this.baseUrl}/api/host/status`, { headers: { Authorization: `Bearer ${this.hostToken}` } });
+      if (status.ok) {
+        const body = await status.json() as { cursor?: number };
+        if (typeof body.cursor === 'number' && this.cursor > body.cursor) {
+          this.cursor = 0;
+          this.saveCursor();
+        }
+      }
+    } catch {
+      // Inbox polling below will report the real connection error.
+    }
+    while (!this.stopped) {
+      try {
+        const response = await fetch(`${this.baseUrl}/api/host/inbox?after=${this.cursor}&timeout=20000`, {
+          headers: { Authorization: `Bearer ${this.hostToken}` }
+        });
+        if (!response.ok) throw new Error(`inbox ${response.status}`);
+        const body = await response.json() as { messages?: IncomingMessage[]; cursor?: number };
+        for (const message of body.messages || []) {
+          try {
+            await this.onMessage(message);
+          } catch (error) {
+            this.log('error', `message handler failed: ${(error as Error).message}`);
+          }
+        }
+        this.cursor = Math.max(this.cursor, Number(body.cursor) || 0);
+        this.saveCursor();
+      } catch (error) {
+        if (!this.stopped) {
+          this.log('warn', `agent-link poll failed: ${(error as Error).message}`);
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
+    }
+  }
+
+  /** 同步这台桌面可接入的 Agent 列表；手机下一次轮询即可看到。 */
+  async setAgents(agents: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>): Promise<void> {
+    const response = await fetch(`${this.baseUrl}/api/host/agents`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.hostToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ agents })
+    });
+    if (!response.ok) throw new Error(`setAgents failed ${response.status}`);
+  }
+
+  async send(text: string, attachments: string[] = [], source?: ReplySource, agent?: string): Promise<void> {
+    const response = await fetch(`${this.baseUrl}/api/host/send`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.hostToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ text, attachments, ...(source ? { source } : {}), ...(agent ? { agent } : {}) })
+    });
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`send failed ${response.status}: ${body.slice(0, 200)}`);
+    }
+  }
+
+  async upload(buffer: Buffer, name: string, mime: string): Promise<IncomingAttachment> {
+    const response = await fetch(`${this.baseUrl}/api/host/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.hostToken}`,
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(name),
+        'X-File-Type': mime
+      },
+      body: buffer
+    });
+    if (!response.ok) throw new Error(`upload failed ${response.status}`);
+    const body = await response.json() as { file: IncomingAttachment };
+    return body.file;
+  }
+
+  async download(id: string): Promise<{ buffer: Buffer; mime: string; name: string }> {
+    const response = await fetch(`${this.baseUrl}/api/host/files/${id}`, {
+      headers: { Authorization: `Bearer ${this.hostToken}` }
+    });
+    if (!response.ok) throw new Error(`download failed ${response.status}`);
+    return {
+      buffer: Buffer.from(await response.arrayBuffer()),
+      mime: response.headers.get('content-type') || 'application/octet-stream',
+      name: 'file'
+    };
+  }
+}

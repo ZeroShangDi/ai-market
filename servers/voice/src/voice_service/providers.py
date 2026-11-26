@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 from collections.abc import AsyncGenerator
 
@@ -13,6 +14,7 @@ from pipecat.services.settings import TTSSettings, STTSettings
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.utils.time import time_now_iso8601
 from pipecat.services.openai.stt import OpenAISTTService, OpenAIRealtimeSTTService
+import numpy as np
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transcriptions.language import Language
 
@@ -44,11 +46,68 @@ class VoiceLLMService(OpenAILLMService):
         self.supports_developer_role = urlsplit(kwargs.get('base_url', '')).hostname != 'api.deepseek.com'
 
 
+class LocalWhisperSTT(SegmentedSTTService):
+    """Local MLX Whisper; model files live under servers/voice/.models."""
+
+    def __init__(self):
+        self.model_path = required("VOICE_STT_MODEL")
+        self.model = None
+        super().__init__(sample_rate=16000, settings=STTSettings(model="whisper-small", language=Language.ZH))
+
+    async def run_stt(self, audio: bytes):
+        import mlx_whisper
+        try:
+            samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+            result = await asyncio.to_thread(
+                mlx_whisper.transcribe,
+                samples,
+                path_or_hf_repo=self.model_path,
+                language="zh",
+                verbose=False,
+            )
+            text = str(result.get("text", "")).strip()
+            if text:
+                yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), finalized=True)
+        except Exception as error:
+            logging.getLogger(__name__).warning("local_asr_failed error_type=%s", type(error).__name__)
+            yield ErrorFrame("语音识别失败，请再说一次")
+
+
+class LocalQwenASR(SegmentedSTTService):
+    """Local MLX Qwen3-ASR; model files live under servers/voice/.models."""
+
+    def __init__(self):
+        self.model_path = required("VOICE_STT_MODEL")
+        self.model = None
+        super().__init__(sample_rate=16000, settings=STTSettings(model="qwen3-asr", language=Language.ZH))
+
+    async def run_stt(self, audio: bytes):
+        import numpy as np
+        try:
+            if self.model is None:
+                from mlx_audio.stt.utils import load_model
+                self.model = await asyncio.to_thread(load_model, self.model_path)
+            samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+            result = await asyncio.to_thread(
+                self.model.generate, samples, language="Chinese", max_tokens=512, verbose=False
+            )
+            text = str(getattr(result, "text", "")).strip()
+            if text:
+                yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), finalized=True)
+        except Exception as error:
+            logging.getLogger(__name__).warning("local_asr_failed error_type=%s", type(error).__name__)
+            yield ErrorFrame("语音识别失败，请再说一次")
+
+
 def create_stt():
     mode = os.environ.get("VOICE_STT_PROTOCOL", "openai-http")
-    options = dict(api_key=required("VOICE_STT_API_KEY"), base_url=required("VOICE_STT_URL"))
+    if mode == "local-whisper":
+        return LocalWhisperSTT()
+    if mode == "local-qwen":
+        return LocalQwenASR()
     if mode == "qwen-mlx-http":
         return MlxASRService()
+    options = dict(api_key=required("VOICE_STT_API_KEY"), base_url=required("VOICE_STT_URL"))
     if mode == "openai-realtime":
         return OpenAIRealtimeSTTService(**options, settings=OpenAIRealtimeSTTService.Settings(
             model=required("VOICE_STT_MODEL"), language=Language.ZH))
@@ -104,15 +163,67 @@ class StreamingPCMService(TTSService):
     Sentence aggregation and interruption cancellation belong to Pipecat.
     """
     def __init__(self, voice: str | None = None):
-        self.url = required("VOICE_TTS_URL").rstrip("/") + "/audio/speech"
-        self.key = required("VOICE_TTS_API_KEY")
-        self.model = required("VOICE_TTS_MODEL")
         self.voice = voice or os.environ.get("VOICE_TTS_VOICE", "default")
+        self.local_model = None
+        self.local_reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO", "")
+        self.local_reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT", "")
+        if os.environ.get("VOICE_TTS_BACKEND") == "local-qwen":
+            from mlx_audio.tts.utils import load_model
+            self.local_model = load_model(Path(required("VOICE_TTS_MODEL_PATH")))
+            self.model = "qwen3-tts"
+            self.url = ""
+            self.key = ""
+        else:
+            self.url = required("VOICE_TTS_URL").rstrip("/") + "/audio/speech"
+            self.key = required("VOICE_TTS_API_KEY")
+            self.model = required("VOICE_TTS_MODEL")
+        logging.getLogger(__name__).info("tts_service_ready backend=%s model=%s", "local" if self.local_model is not None else "http", self.model)
         super().__init__(sample_rate=int(os.environ.get("VOICE_TTS_SAMPLE_RATE", "24000")),
                          settings=TTSSettings(model=self.model, voice=self.voice, language=Language.ZH))
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        open('/tmp/voice-debug.log','a').write('tts_run chars='+str(len(text))+'\n')
+        logging.getLogger(__name__).info("tts_run chars=%d", len(text))
         yield TTSStartedFrame(context_id=context_id)
+        if self.local_model is not None:
+            logging.getLogger(__name__).info("local_tts_start chars=%d", len(text))
+            try:
+                for segment in speech_segments(text):
+                    open('/tmp/voice-debug.log','a').write('tts_before_generate\n')
+                    results = self.local_model.generate(
+                        text=segment,
+                        ref_audio=self.local_reference,
+                        ref_text=self.local_reference_text,
+                        lang_code="chinese",
+                        stream=True,
+                        verbose=False,
+                        temperature=0.7,
+                        top_p=0.9,
+                        repetition_penalty=1.1,
+                        max_tokens=768,
+                    )
+                    try:
+                        open('/tmp/voice-debug.log','a').write('tts_generator_created\n')
+                        for result in results:
+                            samples = np.asarray(result.audio).reshape(-1)
+                            if not np.isfinite(samples).all():
+                                continue
+                            pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+                            if pcm:
+                                energy=float(np.max(np.abs(samples)))
+                                open('/tmp/voice-debug.log','a').write('tts_chunk bytes='+str(len(pcm))+' max='+str(round(energy,4))+'\n')
+                                logging.getLogger(__name__).info("local_tts_chunk bytes=%d", len(pcm))
+                                yield TTSAudioRawFrame(pcm, self.sample_rate, 1, context_id=context_id)
+                    finally:
+                        open('/tmp/voice-debug.log','a').write('tts_generator_done\n')
+                        results.close()
+            except Exception as error:
+                open('/tmp/voice-debug.log','a').write('tts_failed '+repr(error)+'\n')
+                logging.getLogger(__name__).warning("local_tts_failed error_type=%s", type(error).__name__)
+                yield ErrorFrame("语音合成失败，可以继续对话")
+            finally:
+                yield TTSStoppedFrame(context_id=context_id)
+            return
         try:
             # Bound the whole utterance, including an upstream that keeps sending bad audio.
             async with asyncio.timeout(90), httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5),
@@ -151,3 +262,46 @@ class StreamingPCMService(TTSService):
             yield ErrorFrame("语音合成失败，可以继续对话")
         finally:
             yield TTSStoppedFrame(context_id=context_id)
+
+_local_tts_model = None
+
+
+def synthesize_local_wav(text: str) -> bytes:
+    """Standalone TTS for chat replies; voice calls use StreamingPCMService."""
+    global _local_tts_model
+    import io
+    import wave
+    import numpy as np
+    from mlx_audio.tts.utils import load_model
+    if _local_tts_model is None:
+        _local_tts_model = load_model(Path(required("VOICE_TTS_MODEL_PATH")))
+    reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO", "")
+    reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT", "")
+    chunks = []
+    results = _local_tts_model.generate(
+        text=text,
+        ref_audio=reference,
+        ref_text=reference_text,
+        lang_code="chinese",
+        stream=True,
+        verbose=False,
+        temperature=0.7,
+        top_p=0.9,
+        repetition_penalty=1.1,
+        max_tokens=768,
+    )
+    try:
+        for result in results:
+            samples = np.asarray(result.audio).reshape(-1)
+            if np.isfinite(samples).all():
+                chunks.append((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())
+    finally:
+        results.close()
+    pcm = b"".join(chunks)
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(pcm)
+    return output.getvalue()

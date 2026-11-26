@@ -1,0 +1,297 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import type { ModelSettings } from './settings';
+
+export interface PairInfo {
+  qr: string;
+  payload: string;
+  code: string;
+  expiresAt: number;
+  altBaseUrl?: string;
+  instance?: string;
+}
+
+export interface ServiceState {
+  status: 'not-started' | 'starting' | 'running' | 'missing' | 'error';
+  endpoint?: string;
+  pairUrl?: string;
+  detail?: string;
+  pair?: PairInfo;
+  agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+  paired?: boolean;
+  device?: { name: string; pairedAt: number } | null;
+}
+
+export interface LinkHandle {
+  state: ServiceState;
+  token: string;
+  ready: Promise<void>;
+  stop(): void;
+}
+
+export interface HubHandle {
+  state: ServiceState;
+  token: string;
+  stop(): void;
+}
+
+function exists(file: string): boolean {
+  return fs.existsSync(file);
+}
+
+function firstLine(text: string): string {
+  const lines = text.split(/\r?\n/).map((item) => item.replace(/\u001b\[[0-9;]*m/g, '').trim()).filter(Boolean);
+  const hit = lines.find((line) => /EADDRINUSE|EPERM|Error:|error:|不可用|超时|failed/i.test(line));
+  return (hit || lines[0] || '').slice(0, 180);
+}
+
+function readEnvFile(file: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  try {
+    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+      const match = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
+      if (match) result[match[1]] = match[2].trim().replace(/^["']|["']$/g, '');
+    }
+  } catch {
+    // optional local provider config
+  }
+  return result;
+}
+
+export function startAgentLink(
+  repoRoot: string,
+  voice?: { url?: string; token?: string },
+  options: {
+    dataDir?: string;
+    port?: number;
+    publicUrl?: string;
+    desktopName?: string;
+    agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+  } = {}
+): LinkHandle {
+  const entry = path.join(repoRoot, 'servers', 'agent-link', 'bin', 'agent-link.js');
+  const token = randomBytes(24).toString('base64url');
+  let child: ChildProcess | undefined;
+  let resolveReady!: () => void;
+  const handle: LinkHandle = {
+    state: { status: 'not-started' },
+    token,
+    ready: new Promise<void>((resolve) => { resolveReady = resolve; }),
+    stop() { child?.kill('SIGTERM'); }
+  };
+
+  if (!exists(entry) || !exists(path.join(repoRoot, 'servers', 'agent-link', 'dist', 'index.js'))) {
+    handle.state = { status: 'missing', detail: 'agent-link 尚未构建' };
+    resolveReady();
+    return handle;
+  }
+
+  const voiceArgs: string[] = [];
+  const voiceUrl = voice?.url || process.env.VOICE_PUBLIC_URL || '';
+  const voiceToken = voice?.token || process.env.VOICE_HOST_TOKEN || '';
+  if (voiceUrl && voiceToken) voiceArgs.push('--voice-url', voiceUrl, '--voice-host-token', voiceToken);
+  const linkPort = options.port || 34120;
+  const dataArgs = options.dataDir ? ['--data-dir', options.dataDir] : [];
+  const agentArgs = options.agents ? ['--agents', JSON.stringify(options.agents)] : [];
+  const publicArgs = options.publicUrl ? ['--public-url', options.publicUrl] : [];
+  const nameArgs = options.desktopName ? ['--desktop-name', options.desktopName] : [];
+  child = spawn(process.execPath, [entry, '--port', String(linkPort), '--host-token', token, ...dataArgs, ...agentArgs, ...publicArgs, ...nameArgs, ...voiceArgs], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  handle.state = { status: 'starting' };
+  const lines = readline.createInterface({ input: child.stdout! });
+  lines.on('line', (line) => {
+    const pair = line.match(/配对页:\s*(http:\/\/\S+)/);
+    if (pair) handle.state.pairUrl = pair[1];
+    const base = line.match(/局域网地址:\s*(http:\/\/\S+)/);
+    if (base) {
+      handle.state = { ...handle.state, status: 'running', endpoint: base[1] };
+      clearTimeout(startupTimer);
+      resolveReady();
+    }
+    const info = line.match(/^info:\s*(\{.*\})$/);
+    if (info) {
+      try {
+        const value = JSON.parse(info[1]) as {
+          baseUrl?: string; altBaseUrl?: string; instance?: string; code?: string;
+          expiresAt?: number; payload?: string; qr?: string;
+          agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+          paired?: boolean;
+          device?: { name: string; pairedAt: number } | null;
+        };
+        handle.state = {
+          ...handle.state,
+          status: 'running',
+          endpoint: value.baseUrl || handle.state.endpoint,
+          pair: value.qr && value.payload && value.code
+            ? {
+                qr: value.qr,
+                payload: value.payload,
+                code: value.code,
+                expiresAt: Number(value.expiresAt) || 0,
+                ...(value.altBaseUrl ? { altBaseUrl: value.altBaseUrl } : {}),
+                ...(value.instance ? { instance: value.instance } : {})
+              }
+            : handle.state.pair,
+          agents: value.agents || handle.state.agents,
+          paired: Boolean(value.paired),
+          device: value.device || null
+        };
+        clearTimeout(startupTimer);
+        resolveReady();
+      } catch {
+        // 旧版 agent-link 不打印 info，按端点就绪即可
+      }
+    }
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    handle.state = { status: 'error', detail: firstLine(chunk.toString('utf8')) };
+  });
+  const startupTimer = setTimeout(() => {
+    if (handle.state.status !== 'running') {
+      handle.state = { status: 'error', detail: handle.state.detail || 'agent-link 启动超时' };
+      resolveReady();
+    }
+  }, 12000);
+  child.on('error', (error) => {
+    clearTimeout(startupTimer);
+    handle.state = { status: 'error', detail: error.message };
+    resolveReady();
+  });
+  child.on('exit', (code) => {
+    clearTimeout(startupTimer);
+    if (handle.state.status !== 'error') handle.state = { status: 'error', detail: `agent-link 退出：${code ?? 'signal'}` };
+    resolveReady();
+  });
+  return handle;
+}
+
+
+export interface VoiceHandle {
+  state: ServiceState;
+  token: string;
+  stop(): void;
+}
+
+export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string } = {}): VoiceHandle {
+  const python = process.env.VOICE_PYTHON || path.join(repoRoot, 'servers', 'voice', '.venv', 'bin', 'python');
+  const token = randomBytes(24).toString('base64url');
+  let child: ChildProcess | undefined;
+  const handle: VoiceHandle = { state: { status: 'not-started' }, token, stop() { child?.kill('SIGTERM'); } };
+  if (!exists(python)) {
+    handle.state = { status: 'missing', detail: 'servers/voice/.venv 未安装' };
+    return handle;
+  }
+  const cert = process.env.VOICE_TLS_CERT || path.join(repoRoot, 'servers', 'voice', '.local', 'cert.pem');
+  const key = process.env.VOICE_TLS_KEY || path.join(repoRoot, 'servers', 'voice', '.local', 'key.pem');
+  const providerEnv = readEnvFile(process.env.VOICE_ENV_FILE || path.join(repoRoot, 'servers', 'voice', '.env'));
+  child = spawn(python, ['-m', 'voice_service.server'], {
+    cwd: path.join(repoRoot, 'servers', 'voice'),
+    env: {
+      ...providerEnv,
+      ...process.env,
+      PYTHONPATH: path.join(repoRoot, 'servers', 'voice', 'src'),
+      VOICE_TICKET_SECRET: process.env.VOICE_TICKET_SECRET || randomBytes(32).toString('hex'),
+      VOICE_HOST_TOKEN: token,
+      VOICE_BIND_HOST: '0.0.0.0',
+      VOICE_PORT: process.env.VOICE_PORT || '48093',
+      ...(options.hubUrl && options.hubToken ? { VOICE_HUB_URL: options.hubUrl, VOICE_HUB_TOKEN: options.hubToken } : {}),
+      ...(exists(cert) && exists(key) ? { VOICE_TLS_CERT: cert, VOICE_TLS_KEY: key } : {})
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  handle.state = { status: 'starting' };
+  child.stdout?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    if (text.includes('Uvicorn running') || text.includes('Application startup complete')) {
+      handle.state = { status: 'running', endpoint: `port ${process.env.VOICE_PORT || '48093'}` };
+    }
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    try { fs.appendFileSync('/tmp/ai-market-voice.log', text); } catch { /* best effort */ }
+    if (/Uvicorn running|Application startup complete/.test(text)) {
+      handle.state = { status: 'running', endpoint: `port ${process.env.VOICE_PORT || '48093'}` };
+    }
+  });
+  child.on('exit', (code) => {
+    if (handle.state.status === 'running') handle.state = { status: 'error', detail: `voice 退出：${code ?? 'signal'}` };
+  });
+  return handle;
+}
+
+export function startHub(
+  repoRoot: string,
+  link?: LinkHandle,
+  model?: ModelSettings,
+  voice?: { url?: string; token?: string },
+  options: {
+    port?: number;
+    token?: string;
+    agents?: unknown[];
+    desktopName?: string;
+    cmb?: { baseUrl?: string; cookie?: string; csrf?: string; project?: string };
+  } = {}
+): HubHandle {
+  const entry = path.join(repoRoot, 'servers', 'agent-hub', 'dist', 'index.js');
+  const token = options.token || randomBytes(24).toString('base64url');
+  let child: ChildProcess | undefined;
+  const handle: HubHandle = {
+    state: { status: 'not-started' },
+    token,
+    stop() { child?.kill('SIGTERM'); }
+  };
+
+  if (!exists(entry)) {
+    handle.state = { status: 'missing', detail: 'agent-hub 尚未构建' };
+    return handle;
+  }
+
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (link?.state.status === 'running' && link.state.endpoint) {
+    env.AGENT_LINK_URL = link.state.endpoint;
+    env.AGENT_LINK_HOST_TOKEN = link.token;
+  }
+  if (voice?.url && voice.token) {
+    env.VOICE_SERVICE_URL = voice.url;
+    env.VOICE_HOST_TOKEN = voice.token;
+  }
+  if (model?.url && model?.key && model?.model) {
+    env.HUB_LLM_URL = model.url;
+    env.HUB_LLM_API_KEY = model.key;
+    env.HUB_LLM_MODEL = model.model;
+  }
+  if (options.agents) env.HUB_AGENTS = JSON.stringify(options.agents);
+  if (options.desktopName) env.HUB_DESKTOP_NAME = options.desktopName;
+  if (options.cmb?.baseUrl) env.CMB_BASE_URL = options.cmb.baseUrl;
+  if (options.cmb?.cookie) env.CMB_COOKIE = options.cmb.cookie;
+  if (options.cmb?.csrf) env.CMB_CSRF = options.cmb.csrf;
+  if (options.cmb?.project) env.CMB_PROJECT = options.cmb.project;
+
+  child = spawn(process.execPath, [entry, '--port', String(options.port || 0), '--host-token', token], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  handle.state = { status: 'starting' };
+  let buffer = '';
+  const timer = setTimeout(() => {
+    if (handle.state.status === 'starting') handle.state = { status: 'error', detail: 'agent-hub 启动超时' };
+  }, 10000);
+  child.stdout?.on('data', (chunk: Buffer) => {
+    buffer += chunk.toString('utf8');
+    const match = buffer.match(/agent-hub listening on (http:\/\/[^\s]+)/);
+    if (match) {
+      clearTimeout(timer);
+      handle.state = { status: 'running', endpoint: match[1] };
+    }
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = firstLine(chunk.toString('utf8'));
+    if (text) handle.state = { status: 'error', detail: text };
+  });
+  child.on('exit', (code) => {
+    if (handle.state.status === 'running') handle.state = { status: 'error', detail: `agent-hub 退出：${code ?? 'signal'}` };
+  });
+  return handle;
+}

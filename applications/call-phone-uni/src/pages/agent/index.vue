@@ -55,40 +55,129 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { onShow } from '@dcloudio/uni-app';
+import { onHide, onShow, onUnload } from '@dcloudio/uni-app';
 import MobileHeader from '@/components/MobileHeader.vue';
 import TabBar from '@/components/TabBar.vue';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
 import { friendlyTime } from '@/components/chat/format';
-import { statusText, type AgentConversation } from '@/types/chat';
+import { statusText, type AgentConversation, type AgentStatus } from '@/types/chat';
 import {
   AgentLinkError,
   claimPair,
+  fetchLinkStatus,
   loadBindings,
   pairErrorText,
   parsePairPayload,
+  probeBinding,
+  updateBinding,
   upsertBinding,
   type AgentLinkBinding
 } from '@/services/agent-link';
 
+const STATUS_INTERVAL = 10000;
 const query = ref('');
 
 const bindings = ref<AgentLinkBinding[]>(loadBindings());
+const statuses = ref<Record<string, AgentStatus>>({});
+let statusTimer: ReturnType<typeof setInterval> | undefined;
+let statusBusy = false;
+let pageVisible = false;
 
 onShow(() => {
+  pageVisible = true;
   bindings.value = loadBindings();
+  for (const binding of bindings.value) {
+    if (!statuses.value[binding.agentId]) statuses.value[binding.agentId] = 'checking';
+  }
+  void refreshStatuses();
+  if (!statusTimer) statusTimer = setInterval(() => void refreshStatuses(), STATUS_INTERVAL);
 });
+
+onHide(() => {
+  pageVisible = false;
+  clearInterval(statusTimer);
+  statusTimer = undefined;
+});
+
+onUnload(() => {
+  pageVisible = false;
+  clearInterval(statusTimer);
+  statusTimer = undefined;
+});
+
+async function refreshStatuses() {
+  if (statusBusy || !pageVisible || !bindings.value.length) return;
+  statusBusy = true;
+  const targets = bindings.value;
+  try {
+    const results = await Promise.all(
+      targets.map(async (binding) => ({ agentId: binding.agentId, state: await probeBinding(binding) }))
+    );
+    if (!pageVisible) return;
+    const next = { ...statuses.value };
+    for (const { agentId, state } of results) next[agentId] = state === 'online' ? 'online' : 'offline';
+    statuses.value = next;
+    await syncAgents(targets);
+  } catch {
+    /* 本轮探测失败时保留上一次状态，等待下一轮。 */
+  } finally {
+    statusBusy = false;
+  }
+}
+
+/** 同一台桌面只查询一次；新增 Agent 自动补成好友，改名换头像同步过来。 */
+async function syncAgents(targets: AgentLinkBinding[]) {
+  const seen = new Set<string>();
+  let changed = false;
+  for (const source of targets) {
+    if (seen.has(source.baseUrl)) continue;
+    seen.add(source.baseUrl);
+    try {
+      const status = await fetchLinkStatus(source);
+      for (const agent of status.agents || []) {
+        const existing = loadBindings().find(
+          (item) => item.agentId === agent.id && item.baseUrl === source.baseUrl
+        );
+        if (!existing) {
+          upsertBinding({
+            ...source,
+            agentId: agent.id,
+            name: agent.name || agent.id,
+            icon: agent.icon || '',
+            token: source.token,
+            pairedAt: source.pairedAt,
+            lastMessage: '已连接，点击开始聊天',
+            lastAt: Date.now()
+          });
+          changed = true;
+        } else if (existing.name !== agent.name || existing.icon !== (agent.icon || '')) {
+          updateBinding(existing.agentId, { name: agent.name || existing.name, icon: agent.icon || existing.icon });
+          changed = true;
+        }
+      }
+    } catch {
+      // 单台桌面同步失败不影响其他连接
+    }
+  }
+  if (changed) bindings.value = loadBindings();
+}
+
+function avatarOf(icon: string): string {
+  if (!icon) return '';
+  if (icon === 'dsh') return '/static/agent-icons/dsh.png';
+  return /^(data:image\/|https?:\/\/)/.test(icon) ? icon : '';
+}
 
 const conversations = computed<AgentConversation[]>(() =>
   bindings.value.map((binding) => ({
     id: `remote-${binding.agentId}`,
     name: binding.name,
     color: '#e8eeff',
-    avatar: binding.icon === 'dsh' ? '/static/agent-icons/dsh.png' : '',
-    typeLabel: '远程 Agent',
-    status: 'online' as const,
+    avatar: avatarOf(binding.icon || ''),
+    typeLabel: '本地 Agent',
+    status: statuses.value[binding.agentId] || 'checking',
     lastMessage: binding.lastMessage || '已连接，点击开始聊天',
     time: binding.lastAt || binding.pairedAt,
     unread: binding.unread || 0,
@@ -123,7 +212,7 @@ function openChat(item: AgentConversation) {
 
 function addAgent() {
   uni.showActionSheet({
-    itemList: ['扫码连接桌面 Agent', '粘贴配对链接'],
+    itemList: ['扫码连接本地 Agent', '粘贴配对链接'],
     success: ({ tapIndex }) => {
       if (tapIndex === 0) scanAgent();
       if (tapIndex === 1) pastePairLink();
@@ -177,19 +266,32 @@ async function pairAgent(raw: string) {
     uni.showLoading({ title: '正在连接…', mask: true });
     const deviceName = uni.getSystemInfoSync().deviceModel || '手机';
     const claimed = await claimPair(payload, deviceName);
-    upsertBinding({
-      agentId: claimed.agent.id,
-      name: claimed.agent.name || payload.name,
-      icon: claimed.agent.icon || payload.icon,
-      baseUrl: payload.baseUrl,
-      token: claimed.token,
-      pairedAt: Date.now(),
-      lastMessage: '已连接，点击开始聊天',
-      lastAt: Date.now()
-    });
+    const agents = claimed.agents?.length ? claimed.agents : [claimed.agent];
+    const altBaseUrl = claimed.altBaseUrl || payload.altBaseUrl;
+    const now = Date.now();
+    for (const agent of agents) {
+      upsertBinding({
+        agentId: agent.id,
+        name: agent.name || payload.name,
+        icon: agent.icon || payload.icon,
+        baseUrl: payload.baseUrl,
+        ...(altBaseUrl ? { altBaseUrl } : {}),
+        token: claimed.token,
+        pairedAt: now,
+        lastMessage: '已连接，点击开始聊天',
+        lastAt: now
+      });
+    }
     bindings.value = loadBindings();
+    const nextStatus = { ...statuses.value };
+    for (const agent of agents) nextStatus[agent.id] = 'checking';
+    statuses.value = nextStatus;
+    void refreshStatuses();
     uni.hideLoading();
-    uni.showToast({ title: `已连接 ${claimed.agent.name || payload.name}`, icon: 'none' });
+    uni.showToast({
+      title: agents.length > 1 ? `已连接 ${agents.length} 个 Agent` : `已连接 ${agents[0]?.name || payload.name}`,
+      icon: 'none'
+    });
   } catch (error) {
     uni.hideLoading();
     const message = error instanceof AgentLinkError

@@ -18,6 +18,8 @@
       <view class="ring r1" /><view class="ring r2" /><view class="ring r3" />
     </view>
 
+    <view v-if="transcript" class="transcript"><text>{{ transcript }}</text></view>
+
     <view class="bottom">
       <view v-if="!incoming" class="controls">
         <view class="ctrl" @tap="muted = !muted">
@@ -59,6 +61,9 @@ import { computed, onUnmounted, ref } from 'vue';
 import { onLoad } from '@dcloudio/uni-app';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
+import { closeVoice, openInlineVoice } from '@/modules/voice/native-agent';
+import { AgentLinkError, findBinding, requestVoiceSession } from '@/services/agent-link';
+import { requestRuntimePermissions } from '@/modules/device-readiness';
 
 const peerName = ref('研究 Agent');
 const incoming = ref(false);
@@ -66,49 +71,143 @@ const connected = ref(false);
 const muted = ref(false);
 const speaker = ref(true);
 const seconds = ref(0);
+const errorText = ref('');
+const transcript = ref('');
 
-let connectTimer: ReturnType<typeof setTimeout> | undefined;
 let tickTimer: ReturnType<typeof setInterval> | undefined;
+let h5pc: RTCPeerConnection | undefined;
+let h5stream: MediaStream | undefined;
+let h5audio: HTMLAudioElement | undefined;
 
 const statusLabel = computed(() => {
+  if (errorText.value) return errorText.value;
   if (connected.value) return clock(seconds.value);
   return incoming.value ? '邀请你语音通话…' : '正在呼叫…';
 });
 
-onLoad((options = {}) => {
+onLoad(async (options = {}) => {
   if (options.name) peerName.value = decodeURIComponent(options.name);
   incoming.value = options.mode === 'incoming';
-  if (!incoming.value) {
-    // TODO: 接入 RTC 后改为进房成功后置为已连接，这里仅驱动 UI 演示。
-    connectTimer = setTimeout(connect, 1500);
+  if (incoming.value) {
+    // Incoming calls require a signaling channel, which is not part of M1 yet.
+    errorText.value = '当前版本不支持接听来电';
+    return;
+  }
+  const binding = options.agentId ? findBinding(options.agentId) : undefined;
+  if (!binding) {
+    errorText.value = '未找到配对的 Agent';
+    return;
+  }
+  try {
+    await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
+    const session = await requestVoiceSession(binding);
+
+    // #ifdef H5
+    await startH5Call(session.url);
+    // #endif
+
+    // #ifndef H5
+    openInlineVoice(session.url, (event) => {
+      if (event.startsWith('{')) {
+        try {
+          const payload = JSON.parse(event) as { type?: string; text?: string; role?: string };
+          if (payload.type === 'transcript' && payload.text) transcript.value = payload.text;
+          return;
+        } catch {
+          // fall through to connection events
+        }
+      }
+      if (event === 'connected' || event === 'opened') {
+        markConnected();
+        return;
+      }
+      if (event === 'closed') {
+        hangup(false);
+        return;
+      }
+      if (event === 'error') {
+        errorText.value = '语音连接失败，请检查 HTTPS 和麦克风权限';
+        closeVoice();
+      }
+    });
+    // #endif
+  } catch (error) {
+    errorText.value = error instanceof AgentLinkError && error.status === 503 ? '语音服务未配置' : '语音连接失败';
   }
 });
 
 onUnmounted(() => {
-  clearTimeout(connectTimer);
   clearInterval(tickTimer);
+  closeH5Call();
+  closeVoice();
 });
 
-function connect() {
+function markConnected() {
   connected.value = true;
-  tickTimer = setInterval(() => {
-    seconds.value += 1;
-  }, 1000);
+  errorText.value = '';
+  if (!tickTimer) tickTimer = setInterval(() => { seconds.value += 1; }, 1000);
+}
+
+async function startH5Call(url: string) {
+  try {
+    const base = new URL(url).origin;
+    const ticket = new URL(url).searchParams.get('ticket') || '';
+    if (!ticket) throw new Error('missing ticket');
+    h5stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    h5pc = new RTCPeerConnection({ iceServers: [] });
+    h5stream.getTracks().forEach((track) => h5pc!.addTrack(track, h5stream!));
+    h5audio = new Audio();
+    h5audio.autoplay = true;
+    h5pc.ontrack = (event) => {
+      if (h5audio) {
+        h5audio.srcObject = event.streams[0];
+        void h5audio.play().catch(() => {});
+      }
+    };
+    const offer = await h5pc.createOffer();
+    await h5pc.setLocalDescription(offer);
+    const response = await fetch(`${base}/offer`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'offer', sdp: h5pc.localDescription?.sdp || '' })
+    });
+    if (!response.ok) throw new Error(`offer ${response.status}`);
+    await h5pc.setRemoteDescription(await response.json());
+    markConnected();
+  } catch {
+    errorText.value = '语音连接失败，请检查麦克风权限';
+    closeH5Call();
+  }
+}
+
+function closeH5Call() {
+  h5stream?.getTracks().forEach((track) => track.stop());
+  h5stream = undefined;
+  h5pc?.close();
+  h5pc = undefined;
+  if (h5audio) {
+    h5audio.pause();
+    h5audio.srcObject = null;
+  }
+  h5audio = undefined;
 }
 
 function accept() {
   incoming.value = false;
-  connect();
+  errorText.value = '当前版本不支持接听来电';
 }
 
 function reject() {
   hangup();
 }
 
-function hangup() {
-  clearTimeout(connectTimer);
+function hangup(goBack = true) {
   clearInterval(tickTimer);
-  uni.navigateBack({ fail: () => uni.reLaunch({ url: '/pages/agent/index' }) });
+  tickTimer = undefined;
+  connected.value = false;
+  closeH5Call();
+  closeVoice();
+  if (goBack) uni.navigateBack({ fail: () => uni.reLaunch({ url: '/pages/agent/index' }) });
 }
 </script>
 
@@ -256,5 +355,16 @@ function hangup() {
 .ctrl-label {
   font-size: 11px;
   color: rgba(255, 255, 255, 0.72);
+}
+.transcript {
+  position: relative;
+  z-index: 2;
+  margin: -6px 30px 18px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 14px;
+  line-height: 1.5;
+  max-height: 70px;
+  overflow: hidden;
 }
 </style>

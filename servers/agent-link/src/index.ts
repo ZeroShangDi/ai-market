@@ -2,7 +2,7 @@ export { createPhoneServer, lanAddress } from './server.js';
 export { PhoneStore } from './store.js';
 export { PairingSessions } from './pairing.js';
 export { qrSvg } from './qr.js';
-export type { PhoneLink, PhoneLinkOptions, StoredMessage } from './types.js';
+export type { AgentDescriptor, PairStatus, PhoneLink, PhoneLinkOptions, StoredMessage } from './types.js';
 
 import { createPhoneServer } from './server.js';
 

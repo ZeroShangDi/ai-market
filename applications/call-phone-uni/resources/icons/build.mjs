@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const iconRoot = path.dirname(fileURLToPath(import.meta.url));
-export const projectRoot = path.resolve(iconRoot, '../..');
+export const appRoot = path.resolve(iconRoot, '../..');
 
 export function safeSvg(svg) {
   if (!/<svg\b/i.test(svg) || !/<\/svg>/i.test(svg)) throw new Error('图标必须是完整 SVG');
@@ -52,7 +52,7 @@ function sourceFiles(root) {
   });
 }
 
-export function buildIcons({ root = iconRoot, output = path.join(projectRoot, 'apps/call-phone-uni/src/modules/icons/generated.ts'), sourceRoot = path.join(projectRoot, 'apps/call-phone-uni/src'), imageOutput = path.join(projectRoot, 'apps/call-phone-uni/src/static/app-icons/generated') } = {}) {
+export function buildIcons({ root = iconRoot, output = path.join(appRoot, 'src/modules/icons/generated.ts'), sourceRoot = path.join(appRoot, 'src'), imageOutput = path.join(appRoot, 'src/static/app-icons/generated') } = {}) {
   const registry = JSON.parse(fs.readFileSync(path.join(root, 'registry.json'), 'utf8'));
   const entries = { ...registry.icons };
   if (!entries[registry.fallback]) throw new Error('必须注册回退图标');

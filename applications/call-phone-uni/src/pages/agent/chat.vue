@@ -14,14 +14,19 @@
             <view class="peer-meta">
               <view class="dot" :class="peer.status" />
               <text>{{ peer.typeLabel }} · {{ statusText(peer.status) }}</text>
+              <view class="route-pill">
+                <ChatIcon
+                  :name="latestOrigin ? (latestOrigin.target === 'agent' ? 'desktop' : 'sparkle') : 'route'"
+                  :size="10"
+                  :color="'#98a2b3'"
+                />
+                <text>{{ routeLabel }}</text>
+              </view>
             </view>
           </view>
         </view>
 
         <view class="actions">
-          <view class="action" role="button" aria-label="语音通话" @tap="startCall('voice')">
-            <AppIcon name="phone" :size="18" color="#1a1f2e" />
-          </view>
           <view class="action" role="button" aria-label="更多" @tap="openMenu">
             <ChatIcon name="more" :size="20" color="#1a1f2e" />
           </view>
@@ -35,7 +40,10 @@
       :scroll-into-view="anchor"
       :scroll-with-animation="true"
       :show-scrollbar="false"
+      :lower-threshold="48"
       @tap="closePanels"
+      @scroll="onMessagesScroll"
+      @scrolltolower="onScrollToLower"
     >
       <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`">
         <ChatMessage
@@ -98,6 +106,16 @@
     </view>
 
     <ChatVoiceOverlay :visible="recording" :seconds="recordSeconds" />
+
+    <view v-if="menuVisible" class="menu-mask" @tap="closeMenu">
+      <view class="menu-sheet" @tap.stop>
+        <view class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
+          <AppIcon name="unbind" :size="20" color="#d92d20" />
+          <text>解绑设备</text>
+        </view>
+        <view class="menu-cancel" role="button" @tap="closeMenu">取消</view>
+      </view>
+    </view>
   </view>
 </template>
 
@@ -112,25 +130,30 @@ import ChatEmojiPanel from '@/components/chat/ChatEmojiPanel.vue';
 import ChatMorePanel from '@/components/chat/ChatMorePanel.vue';
 import ChatVoiceOverlay from '@/components/chat/ChatVoiceOverlay.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
-import { statusText, type AgentStatus, type ChatMessage as ChatMessageItem } from '@/types/chat';
+import { requestRuntimePermissions } from '@/modules/device-readiness';
+import { originText, statusText, type AgentStatus, type ChatMessage as ChatMessageItem, type MessageOrigin } from '@/types/chat';
 import {
+  fileUrl,
+  uploadAttachment,
   AgentLinkError,
   fetchMessages,
   findBinding,
+  probeBinding,
   removeBinding,
   sendMessage,
   unbindAgent,
   updateBinding,
   waitMessages,
-  type AgentLinkBinding
+  type AgentLinkBinding,
+  type RemoteMessage
 } from '@/services/agent-link';
 
 const peer = ref({
   id: '1',
   name: '研究 Agent',
   color: '#5b7cfa',
-  typeLabel: '桌面 Agent',
-  status: 'online' as AgentStatus,
+  typeLabel: '本地 Agent',
+  status: 'checking' as AgentStatus,
   avatar: ''
 });
 
@@ -143,9 +166,17 @@ const anchor = ref('');
 const recording = ref(false);
 const recordSeconds = ref(0);
 const holding = ref(false);
+const menuVisible = ref(false);
+
+const STATUS_INTERVAL = 10000;
+const BOTTOM_SLACK = 48;
 
 let recordTimer: ReturnType<typeof setInterval> | undefined;
 let remoteTimer: ReturnType<typeof setTimeout> | undefined;
+let statusTimer: ReturnType<typeof setInterval> | undefined;
+let bottomTimer: ReturnType<typeof setTimeout> | undefined;
+let statusBusy = false;
+let menuBusy = false;
 let remoteAfter = 0;
 let remoteVisible = false;
 let remotePolling = false;
@@ -153,17 +184,50 @@ let remoteReady = false;
 let startY = 0;
 let recordCancelled = false;
 let uid = 1000;
+let recorder: UniApp.RecorderManager | undefined;
+let recorderHooked = false;
+let audioPlayer: UniApp.InnerAudioContext | undefined;
+const blobUrls = new Set<string>();
+let h5Recorder: MediaRecorder | undefined;
+let h5Stream: MediaStream | undefined;
+let h5Chunks: Blob[] = [];
 let keyboardHandler: ((result: { height: number }) => void) | undefined;
 let keyboardTimer: ReturnType<typeof setTimeout> | undefined;
+let keyboardChanging = false;
+let scrollViewHeight = 0;
+let scrollHeight = 0;
+let currentScrollTop = 0;
+let stickToBottom = true;
 
 const canSend = computed(() => draft.value.trim().length > 0);
 
+const latestOrigin = computed<MessageOrigin | undefined>(() => {
+  for (let index = messages.value.length - 1; index >= 0; index -= 1) {
+    const message = messages.value[index];
+    if (message.side === 'other' && message.origin) return message.origin;
+  }
+  return undefined;
+});
+
+const routeLabel = computed(() => {
+  const origin = latestOrigin.value;
+  return origin ? `最近：${originText(origin)}` : '自动路由';
+});
+
+
 onLoad((options = {}) => {
   keyboardHandler = (result) => {
-    if (result.height <= 0) return;
-    keepLatestVisible();
+    keyboardChanging = true;
+    clearTimeout(keyboardTimer);
+    keyboardTimer = setTimeout(() => {
+      keyboardChanging = false;
+      measureMessagesView();
+    }, 300);
+    measureMessagesView();
+    if (result.height > 0 && stickToBottom) scrollToBottom(80);
   };
   (uni as any).onKeyboardHeightChange?.(keyboardHandler);
+  setTimeout(measureMessagesView, 120);
 
   if (options.remote === '1') {
     const binding = findBinding(options.agentId || '');
@@ -177,9 +241,9 @@ onLoad((options = {}) => {
       id: binding.agentId,
       name: binding.name,
       color: binding.icon === 'dsh' ? '#e8eeff' : '#294fdb',
-      typeLabel: '远程 Agent',
-      status: 'online',
-      avatar: binding.icon === 'dsh' ? '/static/agent-icons/dsh.png' : ''
+      typeLabel: '本地 Agent',
+      status: 'checking',
+      avatar: binding.icon === 'dsh' ? '/static/agent-icons/dsh.png' : /^(data:image\/|https?:\/\/)/.test(binding.icon || '') ? binding.icon : ''
     };
     void loadRemote();
     return;
@@ -189,29 +253,86 @@ onLoad((options = {}) => {
 });
 
 onShow(() => {
-  if (remote.value) startRemotePolling();
+  if (!remote.value) return;
+  startRemotePolling();
+  startStatusPolling();
 });
 
 onHide(() => {
   stopRemotePolling();
+  stopStatusPolling();
 });
 
 onUnmounted(() => {
   if (keyboardHandler) (uni as any).offKeyboardHeightChange?.(keyboardHandler);
   clearTimeout(keyboardTimer);
+  clearTimeout(bottomTimer);
   stopRecordTimer();
   stopRemotePolling();
+  stopStatusPolling();
+  blobUrls.forEach((url) => URL.revokeObjectURL(url));
+  blobUrls.clear();
 });
 
-function toChatMessages(rows: { id: string; direction: 'in' | 'out'; text: string; at: number }[]): ChatMessageItem[] {
-  return rows.map((row) => ({
-    id: row.id,
-    type: 'text',
-    side: row.direction === 'in' ? 'me' : 'other',
-    text: row.text,
-    time: row.at,
-    read: true
-  }));
+function startStatusPolling() {
+  stopStatusPolling();
+  void refreshStatus();
+  statusTimer = setInterval(() => void refreshStatus(), STATUS_INTERVAL);
+}
+
+function stopStatusPolling() {
+  clearInterval(statusTimer);
+  statusTimer = undefined;
+}
+
+async function refreshStatus() {
+  const binding = remote.value;
+  if (!binding || statusBusy) return;
+  statusBusy = true;
+  try {
+    const state = await probeBinding(binding);
+    if (remote.value?.agentId !== binding.agentId) return;
+    peer.value.status = state === 'online' ? 'online' : 'offline';
+  } catch {
+    /* 保留上一次状态，等待下一轮心跳。 */
+  } finally {
+    statusBusy = false;
+  }
+}
+
+function isChatRow(row: RemoteMessage) {
+  return !row.type || row.type === 'text' || row.type === 'image' || row.type === 'audio' || row.type === 'file';
+}
+
+function toOrigin(row: RemoteMessage): MessageOrigin | undefined {
+  if (row.direction !== 'out' || !row.source) return undefined;
+  const target = row.source.target === 'agent' ? 'agent' : row.source.target === 'direct' ? 'direct' : undefined;
+  if (!target) return undefined;
+  return { target, backend: row.source.backend, reason: row.source.reason };
+}
+
+function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatMessageItem[] {
+  return rows.map((row) => {
+    const attachment = row.attachments?.[0];
+    const origin = toOrigin(row);
+    const base = {
+      id: row.id,
+      side: row.direction === 'in' ? 'me' : 'other',
+      time: row.at,
+      read: true,
+      ...(origin ? { origin } : {})
+    } as ChatMessageItem;
+    if (row.type === 'image' && attachment) {
+      return { ...base, type: 'image', src: fileUrl(binding, attachment.id) };
+    }
+    if (row.type === 'audio' && attachment) {
+      return { ...base, type: 'voice', src: fileUrl(binding, attachment.id), duration: 1 };
+    }
+    if (row.type === 'file' && attachment) {
+      return { ...base, type: 'file', src: fileUrl(binding, attachment.id), name: attachment.name, size: attachment.size };
+    }
+    return { ...base, type: 'text', text: row.text };
+  });
 }
 
 async function loadRemote() {
@@ -221,14 +342,15 @@ async function loadRemote() {
     const page = await fetchMessages(binding, 0);
     remoteAfter = page.cursor || 0;
     remoteReady = true;
+    peer.value.status = 'online';
     const allRows = page.messages || [];
-    const rows = allRows.filter((item) => !item.type || item.type === 'text');
+    const rows = allRows.filter(isChatRow);
     if (rows.length) {
-      messages.value = [{ id: 'remote-time', type: 'time', time: rows[0].at }, ...toChatMessages(rows)];
+      messages.value = [{ id: 'remote-time', type: 'time', time: rows[0].at }, ...toChatMessages(rows, binding)];
       const last = rows[rows.length - 1];
       updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at, unread: 0 });
     } else {
-      messages.value = [{ id: 'remote-system', type: 'system', text: '已连接到桌面 Agent，可以开始聊天了', time: Date.now() }];
+      messages.value = [{ id: 'remote-system', type: 'system', text: '已连接到本地 Agent，可以开始聊天了', time: Date.now() }];
     }
     scrollToBottom(120);
     startRemotePolling();
@@ -236,7 +358,7 @@ async function loadRemote() {
     peer.value.status = 'offline';
     const message = error instanceof AgentLinkError ? `连接失败：${error.code}` : '连接失败';
     uni.showToast({ title: message, icon: 'none' });
-    messages.value = [{ id: 'remote-system', type: 'system', text: '暂时连不上桌面 Agent，请确认同一 Wi-Fi 后重进', time: Date.now() }];
+    messages.value = [{ id: 'remote-system', type: 'system', text: '暂时连不上本地 Agent，请确认同一 Wi-Fi 后重进', time: Date.now() }];
   }
 }
 
@@ -264,15 +386,13 @@ async function pollRemote() {
     const incoming = page.messages || [];
     const known = new Set(messages.value.map((item) => item.id));
     const rows = incoming.filter(
-      (item) => item.direction === 'out' && (!item.type || item.type === 'text') && !known.has(item.id)
+      (item) => item.direction === 'out' && !known.has(item.id)
     );
     if (rows.length) {
-      for (const row of rows) {
-        messages.value.push({ id: row.id, type: 'text', side: 'other', text: row.text, time: row.at });
-      }
+      for (const message of toChatMessages(rows, binding)) messages.value.push(message);
       const last = rows[rows.length - 1];
       updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at });
-      scrollToBottom();
+      if (stickToBottom) scrollToBottom();
     }
   } catch (error) {
     if (!remoteVisible) return;
@@ -281,7 +401,7 @@ async function pollRemote() {
       stopRemotePolling();
       uni.showModal({
         title: '配对已失效',
-        content: '请返回列表重新扫码连接桌面 Agent。',
+        content: '请返回列表重新扫码连接本地 Agent。',
         showCancel: false,
         success: () => uni.navigateBack()
       });
@@ -296,17 +416,44 @@ async function pollRemote() {
 
 
 function scrollToBottom(delay = 60) {
+  stickToBottom = true;
+  clearTimeout(bottomTimer);
   anchor.value = '';
-  setTimeout(() => {
+  bottomTimer = setTimeout(() => {
     anchor.value = 'msg-bottom';
   }, delay);
 }
 
-// 键盘或底部面板改变可用高度后，让最后一条消息保持在可视区域。
-function keepLatestVisible() {
-  clearTimeout(keyboardTimer);
-  scrollToBottom(120);
-  keyboardTimer = setTimeout(() => scrollToBottom(0), 360);
+function measureMessagesView() {
+  uni.createSelectorQuery()
+    .select('.messages')
+    .boundingClientRect((rect: any) => {
+      if (rect && typeof rect.height === 'number' && rect.height > 0) scrollViewHeight = rect.height;
+    })
+    .exec();
+}
+
+function onMessagesScroll(event: any) {
+  const detail = event?.detail || {};
+  if (typeof detail.scrollHeight === 'number' && detail.scrollHeight > 0) scrollHeight = detail.scrollHeight;
+  const top = Number(detail.scrollTop);
+  if (Number.isFinite(top)) currentScrollTop = top;
+  // 键盘/面板改变高度时系统会收紧滚动位置，这不是用户主动上滑，不能因此取消吸底。
+  if (keyboardChanging) return;
+  if (scrollViewHeight && scrollHeight) {
+    stickToBottom = scrollHeight - currentScrollTop - scrollViewHeight <= BOTTOM_SLACK;
+  } else if (Number(detail.deltaY) < 0) {
+    stickToBottom = false;
+  }
+}
+
+function onScrollToLower() {
+  if (!keyboardChanging) stickToBottom = true;
+}
+
+// 键盘或底部面板改变可用高度后，只在用户原本停留于底部时继续吸底。
+function keepLatestVisible(force = false) {
+  if (force || stickToBottom) scrollToBottom(120);
 }
 
 function onInputFocus() {
@@ -315,8 +462,10 @@ function onInputFocus() {
 }
 
 function pushMessage(payload: Omit<ChatMessageItem, 'id' | 'time'>) {
-  messages.value.push({ id: `m${uid++}`, time: Date.now(), ...payload });
+  const item = { id: `m${uid++}`, time: Date.now(), ...payload } as ChatMessageItem;
+  messages.value.push(item);
   scrollToBottom();
+  return item;
 }
 
 async function sendText() {
@@ -355,15 +504,17 @@ function deleteEmoji() {
 }
 
 function toggleVoice() {
+  const wasAtBottom = stickToBottom;
   voiceMode.value = !voiceMode.value;
   panel.value = '';
-  keepLatestVisible();
+  keepLatestVisible(wasAtBottom);
 }
 
 function togglePanel(name: string) {
+  const wasAtBottom = stickToBottom;
   panel.value = panel.value === name ? '' : name;
   if (panel.value) voiceMode.value = false;
-  keepLatestVisible();
+  keepLatestVisible(wasAtBottom);
 }
 
 function closePanels() {
@@ -387,11 +538,104 @@ function stopRecordTimer() {
   }
 }
 
+function getRecorder(): UniApp.RecorderManager | undefined {
+  try {
+    recorder ||= uni.getRecorderManager();
+    if (recorder && !recorderHooked) {
+      recorder.onStop((result) => {
+        stopRecordTimer();
+        if (recordCancelled) return;
+        const path = result.tempFilePath;
+        if (!path) return;
+        void sendVoice(path, Math.max(1, recordSeconds.value));
+      });
+      recorder.onError(() => {
+        stopRecordTimer();
+        recording.value = false;
+        holding.value = false;
+        uni.showToast({ title: '录音失败，请检查麦克风权限', icon: 'none' });
+      });
+      recorderHooked = true;
+    }
+    return recorder;
+  } catch {
+    return undefined;
+  }
+}
+
 function onHoldStart(event: any) {
   holding.value = true;
   recording.value = true;
   startY = event.touches?.[0]?.clientY || 0;
+  recordCancelled = false;
   startRecordTimer();
+
+  // #ifdef H5
+  void beginRecording(null as unknown as UniApp.RecorderManager);
+  return;
+  // #endif
+
+  // #ifndef H5
+  const manager = getRecorder();
+  if (!manager) {
+    holding.value = false;
+    recording.value = false;
+    stopRecordTimer();
+    uni.showToast({ title: '当前设备不支持录音', icon: 'none' });
+    return;
+  }
+  void beginRecording(manager!);
+  // #endif
+}
+
+async function beginRecording(manager: UniApp.RecorderManager) {
+  // #ifdef H5
+  await beginH5Recording();
+  return;
+  // #endif
+
+  // #ifndef H5
+  try {
+    await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
+  } catch {
+    holding.value = false;
+    recording.value = false;
+    stopRecordTimer();
+    uni.showToast({ title: '需要麦克风权限才能录音', icon: 'none' });
+    return;
+  }
+  if (!holding.value) return;
+  manager.start({ duration: 60000, format: 'mp3', sampleRate: 16000, numberOfChannels: 1 });
+  // #endif
+}
+
+async function beginH5Recording() {
+  try {
+    h5Stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    h5Chunks = [];
+    h5Recorder = new MediaRecorder(h5Stream);
+    h5Recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) h5Chunks.push(event.data);
+    };
+    h5Recorder.onstop = () => {
+      const duration = Math.max(1, recordSeconds.value);
+      const chunks = [...h5Chunks];
+      h5Chunks = [];
+      h5Stream?.getTracks().forEach((track) => track.stop());
+      h5Stream = undefined;
+      h5Recorder = undefined;
+      if (recordCancelled || !chunks.length) return;
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'audio/webm' }));
+      blobUrls.add(url);
+      void sendVoice(url, duration, 'audio/webm');
+    };
+    h5Recorder.start();
+  } catch {
+    holding.value = false;
+    recording.value = false;
+    stopRecordTimer();
+    uni.showToast({ title: '需要麦克风权限才能录音', icon: 'none' });
+  }
 }
 
 function onHoldMove(event: any) {
@@ -410,23 +654,17 @@ function onHoldEnd() {
   holding.value = false;
   recording.value = false;
   stopRecordTimer();
-  if (!wasHolding || recordCancelled) return;
-  if (remote.value) {
-    uni.showToast({ title: '远程 Agent 暂只支持文字', icon: 'none' });
+  if (!wasHolding) return;
+  if (h5Recorder && h5Recorder.state === 'recording') {
+    h5Recorder.stop();
     return;
   }
-  const duration = Math.max(1, recordSeconds.value);
-  // TODO: 接入 uni.getRecorderManager()，把录音临时文件地址写入 message.src。
-  pushMessage({ type: 'voice', side: 'me', duration, read: true });
+  const manager = getRecorder();
+  if (manager) manager.stop();
+  if (recordCancelled) return;
 }
 
 function onMoreAction(key: string) {
-  if (key === 'voice-call') return startCall('voice');
-  if (remote.value && key !== 'video-call') {
-    uni.showToast({ title: '远程 Agent 暂只支持文字', icon: 'none' });
-    return;
-  }
-  if (key === 'video-call') return startCall('video');
   if (key === 'album') return pickImage('album');
   if (key === 'camera') return pickImage('camera');
   if (key === 'file') return pickFile();
@@ -434,18 +672,47 @@ function onMoreAction(key: string) {
 }
 
 function pickImage(source: 'album' | 'camera') {
+  // #ifdef H5
+  pickH5Image();
+  // #endif
+
+  // #ifndef H5
   uni.chooseImage({
     count: 1,
     sizeType: ['compressed'],
     sourceType: [source],
     success: (result) => {
       const path = result.tempFilePaths?.[0];
-      if (path) {
-        pushMessage({ type: 'image', side: 'me', src: path, read: true });
-        panel.value = '';
-      }
+      if (!path) return;
+      pushMessage({ type: 'image', side: 'me', src: path, read: true });
+      panel.value = '';
+      void sendRemoteAttachment(path, 'image', 'image.jpg', 'image/jpeg');
     }
   });
+  // #endif
+}
+
+function pickH5Image() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.style.display = 'none';
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const path = String(reader.result || '');
+      if (!path) return;
+      pushMessage({ type: 'image', side: 'me', src: path, read: true });
+      panel.value = '';
+      void sendRemoteAttachment(path, 'image', file.name || 'image.jpg', file.type || 'image/jpeg');
+    };
+    reader.readAsDataURL(file);
+  }, { once: true });
+  document.body.appendChild(input);
+  input.click();
 }
 
 function pickFile() {
@@ -455,14 +722,10 @@ function pickFile() {
     success: (result: any) => {
       const file = result.tempFiles?.[0];
       if (!file) return;
-      pushMessage({
-        type: 'file',
-        side: 'me',
-        name: file.name || '未命名文件',
-        size: file.size || 0,
-        read: true
-      });
+      const path = file.path || file.tempFilePath;
+      pushMessage({ type: 'file', side: 'me', name: file.name || '未命名文件', size: file.size || 0, src: path, read: true });
       panel.value = '';
+      if (path) void sendRemoteAttachment(path, 'file', file.name || 'file', file.type || 'application/octet-stream');
     }
   });
   // #endif
@@ -471,49 +734,75 @@ function pickFile() {
   // #endif
 }
 
-function startCall(type: 'voice' | 'video') {
-  const params = [
-    `name=${encodeURIComponent(peer.value.name)}`,
-    `color=${encodeURIComponent(peer.value.color)}`,
-    'mode=outgoing'
-  ].join('&');
-  uni.navigateTo({ url: `/pages/call/${type}?${params}` });
+async function sendRemoteAttachment(path: string, type: 'image' | 'audio' | 'file', name: string, mime: string) {
+  const binding = remote.value;
+  if (!binding) return;
+  try {
+    const attachment = await uploadAttachment(binding, path, name, mime);
+    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type });
+    remoteAfter = Math.max(remoteAfter, result.seq || 0);
+    updateBinding(binding.agentId, { lastMessage: type === 'image' ? '[图片]' : type === 'audio' ? '[语音]' : `[文件] ${name}`, lastAt: Date.now() });
+  } catch {
+    uni.showToast({ title: '附件发送失败，请检查连接', icon: 'none' });
+  }
+}
+
+async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
+  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: true });
+  const binding = remote.value;
+  if (!binding) return;
+  try {
+    const attachment = await uploadAttachment(binding, path, mime === 'audio/webm' ? 'voice.webm' : 'voice.mp3', mime);
+    local.src = fileUrl(binding, attachment.id);
+    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio' });
+    remoteAfter = Math.max(remoteAfter, result.seq || 0);
+    updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() });
+  } catch {
+    uni.showToast({ title: '语音发送失败，请检查连接', icon: 'none' });
+  }
+
 }
 
 function openMenu() {
-  const itemList = remote.value
-    ? ['语音通话', '视频通话', '解绑设备']
-    : ['语音通话', '视频通话', '查看 Agent 资料'];
-  uni.showActionSheet({
-    itemList,
-    success: ({ tapIndex }) => {
-      if (tapIndex === 0) startCall('voice');
-      if (tapIndex === 1) startCall('video');
-      if (tapIndex === 2) {
-        if (remote.value) void unbindRemote();
-        else uni.showToast({ title: '资料页待接入', icon: 'none' });
-      }
-    }
-  });
+  if (!remote.value) {
+    uni.showToast({ title: '资料页待接入', icon: 'none' });
+    return;
+  }
+  panel.value = '';
+  (uni as any).hideKeyboard?.();
+  menuVisible.value = true;
+}
+
+function closeMenu() {
+  menuVisible.value = false;
 }
 
 async function unbindRemote() {
   const binding = remote.value;
-  if (!binding) return;
+  if (!binding || menuBusy) return;
+  menuVisible.value = false;
   uni.showModal({
     title: '解绑设备',
-    content: `解绑 ${binding.name} 后，需要重新扫码才能继续聊天。`,
+    content: '解绑后需要重新扫码才能继续聊天，本机聊天记录会保留。',
     confirmText: '解绑',
+    cancelText: '取消',
     confirmColor: '#d92d20',
     success: async (result) => {
-      if (!result.confirm) return;
+      if (!result.confirm || menuBusy) return;
+      menuBusy = true;
+      uni.showLoading({ title: '正在解绑…', mask: true });
       try {
         await unbindAgent(binding);
       } catch {
         /* 桌面端可能已先解绑，本地仍然清理 */
       }
       removeBinding(binding.agentId);
-      uni.navigateBack();
+      uni.hideLoading();
+      menuBusy = false;
+      uni.showToast({ title: '已解绑', icon: 'none' });
+      setTimeout(back, 300);
     }
   });
 }
@@ -539,7 +828,11 @@ function previewImage(message: ChatMessageItem) {
 }
 
 function playVoice(message: ChatMessageItem) {
-  uni.showToast({ title: `播放 ${message.duration}" 语音（待接入）`, icon: 'none' });
+  if (!message.src) return;
+  audioPlayer?.stop();
+  audioPlayer = uni.createInnerAudioContext();
+  audioPlayer.src = message.src;
+  audioPlayer.play();
 }
 
 function playVideo() {
@@ -547,7 +840,14 @@ function playVideo() {
 }
 
 function openFile(message: ChatMessageItem) {
-  uni.showToast({ title: `打开 ${message.name}（待接入）`, icon: 'none' });
+  if (!message.src) return;
+  uni.downloadFile({
+    url: message.src,
+    success: (result) => {
+      if (result.statusCode !== 200) return;
+      uni.openDocument({ filePath: result.tempFilePath, showMenu: true });
+    }
+  });
 }
 
 function back() {
@@ -616,8 +916,20 @@ function back() {
   display: flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  overflow: hidden;
   font-size: 11px;
   color: #8b95a8;
+}
+.route-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #98a2b3;
+  font-size: 10px;
+  line-height: 14px;
+  white-space: nowrap;
 }
 .dot {
   width: 6px;
@@ -627,6 +939,9 @@ function back() {
 }
 .dot.online {
   background: #12b76a;
+}
+.dot.checking {
+  background: #98a2b3;
 }
 .dot.busy {
   background: #f79009;
@@ -733,5 +1048,45 @@ function back() {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+.menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background: rgba(15, 23, 42, 0.42);
+}
+.menu-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 16px calc(14px + env(safe-area-inset-bottom));
+  border-radius: 18px 18px 0 0;
+  background: #fff;
+}
+.menu-danger {
+  height: 52px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #fef3f2;
+  color: #d92d20;
+  font-size: 15px;
+  font-weight: 500;
+}
+.menu-danger:active {
+  background: #fee4e2;
+}
+.menu-cancel {
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #475467;
+  font-size: 15px;
 }
 </style>

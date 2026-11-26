@@ -53,6 +53,54 @@ describe('agent-link', () => {
     });
     expect(sent.status).toBe(200);
     expect(link.messagesAfter(0).filter((m) => m.direction === 'in')).toHaveLength(1);
+
+    const hostSent = await fetch(`${started.baseUrl}/api/host/send`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '来自桌面 Agent', source: { target: 'agent', backend: 'dsh', reason: 'search' } })
+    });
+    expect(hostSent.status).toBe(200);
+    const afterReply = await (await fetch(`${started.baseUrl}/api/messages?after=0`, { headers: headers() })).json();
+    const reply = afterReply.messages.find((m: { text: string }) => m.text === '来自桌面 Agent');
+    expect(reply.source).toEqual({ target: 'agent', backend: 'dsh', reason: 'search' });
+  });
+
+
+  it('图片上传后可随消息发送，宿主可读取附件', async () => {
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const upload = await fetch(`${started.baseUrl}/api/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent('测试图片.png'),
+        'X-File-Type': 'image/png'
+      },
+      body: bytes
+    });
+    expect(upload.status).toBe(201);
+    const { file } = await upload.json() as { file: { id: string; name: string; mime: string } };
+    expect(file.mime).toBe('image/png');
+
+    const sent = await fetch(`${started.baseUrl}/api/messages`, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ attachments: [file.id], clientId: 'img-1' })
+    });
+    expect(sent.status).toBe(200);
+
+    const hostInbox = await (await fetch(`${started.baseUrl}/api/host/inbox?after=0`, {
+      headers: { Authorization: `Bearer ${started.hostToken}` }
+    })).json();
+    const message = hostInbox.messages.find((m: { clientId?: string }) => m.clientId === 'img-1');
+    expect(message.type).toBe('image');
+    expect(message.attachments[0].name).toBe('测试图片.png');
+
+    const download = await fetch(`${started.baseUrl}/api/host/files/${file.id}`, {
+      headers: { Authorization: `Bearer ${started.hostToken}` }
+    });
+    expect(download.status).toBe(200);
+    expect(Buffer.from(await download.arrayBuffer()).equals(bytes)).toBe(true);
   });
 
   it('审批与问题都能通过接口完成', async () => {
@@ -91,7 +139,101 @@ describe('agent-link', () => {
     const page = await fetch(started.localUrl);
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('<svg');
+    const linked = await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() });
+    expect(linked.status).toBe(200);
+    expect((await linked.json() as { agent: { name: string } }).agent.name).toBe('dsh');
     expect((await fetch(`${started.baseUrl}/api/unbind`, { method: 'POST', headers: headers() })).status).toBe(200);
+    expect((await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() })).status).toBe(401);
     expect((await fetch(`${started.baseUrl}/api/messages?after=0`, { headers: headers() })).status).toBe(401);
+  });
+});
+
+describe('agent-link 多 Agent（一条链路）', () => {
+  let dataDir: string;
+  let link: PhoneLink;
+  let started: Awaited<ReturnType<PhoneLink['start']>>;
+  let token: string;
+
+  const hostHeaders = () => ({ Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' });
+
+  beforeEach(async () => {
+    dataDir = tempDir();
+    link = createPhoneLink({
+      dataDir,
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'https://home.example.com',
+      desktopName: '书房 Mac',
+      agents: [
+        { id: 'dsh', name: 'DSH', icon: 'dsh', kind: 'dsh' },
+        { id: 'codex', name: 'Codex', icon: 'codex', kind: 'cmb' }
+      ]
+    });
+    started = await link.start();
+    const payload = new URL(started.payload);
+    const response = await fetch(`${started.baseUrl}/api/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: payload.searchParams.get('c'), secret: payload.searchParams.get('s'), deviceName: 'phone' })
+    });
+    token = (await response.json()).token;
+  });
+
+  afterEach(async () => {
+    await link.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const headers = () => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
+
+  it('配对一次返回多个 Agent 与外网地址', async () => {
+    const payload = new URL(started.payload);
+    expect(payload.searchParams.get('alt')).toBe('https://home.example.com');
+    const status = await (await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() })).json();
+    expect(status.desktop).toEqual({ name: '书房 Mac' });
+    expect(status.agents.map((item: { id: string }) => item.id)).toEqual(['dsh', 'codex']);
+    expect(status.altBaseUrl).toBe('https://home.example.com');
+    expect(status.instance).toBeTruthy();
+  });
+
+  it('同一连接下消息按 Agent 隔离', async () => {
+    await fetch(`${started.baseUrl}/api/messages`, {
+      method: 'POST', headers: headers(), body: JSON.stringify({ text: '给 codex 的', agent: 'codex' })
+    });
+    const dsh = await (await fetch(`${started.baseUrl}/api/messages?after=0&agent=dsh`, { headers: headers() })).json();
+    const codex = await (await fetch(`${started.baseUrl}/api/messages?after=0&agent=codex`, { headers: headers() })).json();
+    expect(dsh.messages).toHaveLength(0);
+    expect(codex.messages.map((item: { text: string }) => item.text)).toEqual(['给 codex 的']);
+  });
+
+  it('宿主按 agent 回复，手机只在该好友下收到', async () => {
+    await fetch(`${started.baseUrl}/api/host/send`, {
+      method: 'POST', headers: hostHeaders(), body: JSON.stringify({ text: 'codex 回复', agent: 'codex' })
+    });
+    const dsh = await (await fetch(`${started.baseUrl}/api/messages?after=0&agent=dsh`, { headers: headers() })).json();
+    const codex = await (await fetch(`${started.baseUrl}/api/messages?after=0&agent=codex`, { headers: headers() })).json();
+    expect(dsh.messages).toHaveLength(0);
+    expect(codex.messages[0].agent).toBe('codex');
+  });
+
+  it('宿主可更新 Agent 注册表，状态同步到手机', async () => {
+    const updated = await fetch(`${started.baseUrl}/api/host/agents`, {
+      method: 'POST', headers: hostHeaders(),
+      body: JSON.stringify({ agents: [{ id: 'dsh', name: 'DSH 主', icon: 'dsh', state: 'ready' }] })
+    });
+    expect(updated.status).toBe(200);
+    const status = await (await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() })).json();
+    expect(status.agents).toHaveLength(1);
+    expect(status.agents[0].name).toBe('DSH 主');
+  });
+
+  it('实例 ID 持久化，外网自检可确认是同一台机器', async () => {
+    const health = await (await fetch(`${started.baseUrl}/api/health`)).json();
+    const instance = health.instance;
+    expect(instance).toBe(started.instance);
+    await link.stop();
+    link = createPhoneLink({ dataDir, port: 0, host: '127.0.0.1', agents: [{ id: 'dsh', name: 'DSH', icon: 'dsh' }] });
+    const again = await link.start();
+    expect(again.instance).toBe(instance);
   });
 });

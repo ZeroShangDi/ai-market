@@ -1,0 +1,20 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+const api = {
+  info: () => ipcRenderer.invoke('workbench:info'),
+  saveSettings: (value: unknown) => ipcRenderer.invoke('workbench:settings:save', value),
+  updateAgent: (id: string, patch: unknown) => ipcRenderer.invoke('workbench:agent:update', id, patch),
+  characters: () => ipcRenderer.invoke('workbench:characters'),
+  readCharacter: (id: string) => ipcRenderer.invoke('workbench:character:read', id),
+  saveCharacter: (id: string, patch: unknown) => ipcRenderer.invoke('workbench:character:save', id, patch),
+  characterActions: (id: string) => ipcRenderer.invoke('workbench:character:actions', id),
+  refreshPair: () => ipcRenderer.invoke('workbench:pair:refresh'),
+  unpair: () => ipcRenderer.invoke('workbench:pair:unpair'),
+  diagnose: () => ipcRenderer.invoke('workbench:diagnose'),
+  restart: (name: string) => ipcRenderer.invoke('workbench:service:restart', name),
+  connectorPrompt: (agentId: string) => ipcRenderer.invoke('workbench:connector:prompt', agentId),
+  openPath: (target: string) => ipcRenderer.invoke('workbench:open-path', target),
+  openExternal: (url: string) => ipcRenderer.invoke('workbench:open-external', url)
+};
+
+contextBridge.exposeInMainWorld('workbench', api);

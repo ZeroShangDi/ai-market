@@ -2,16 +2,24 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import httpx
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from loguru import logger
 
-from .providers import required
+from .providers import required, synthesize_local_wav
 from .tickets import issue_ticket, verify_ticket
 
 MAX_SESSIONS = 4
+active_workers = set()
 
 
 def create_app():
@@ -29,18 +37,188 @@ def create_app():
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
+        if request.method == "OPTIONS":
+            from fastapi.responses import Response
+            return Response(status_code=204, headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            })
         response = await call_next(request)
         response.headers.update({
             "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
         })
         return response
+
+    @app.get("/")
+    async def index():
+        return FileResponse(Path(__file__).resolve().parent / "web" / "index.html")
+
+    @app.get("/client.js")
+    async def client_script():
+        return FileResponse(Path(__file__).resolve().parent / "web" / "client.js", media_type="application/javascript")
 
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "ai-market-voice", "sessions": len(sessions), "maxSessions": MAX_SESSIONS}
+
+    @app.post("/transcribe")
+    async def transcribe(request: Request):
+        if not host_token or len(host_token) < 16:
+            raise HTTPException(503, "VOICE_HOST_TOKEN is not configured")
+        header = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(header.removeprefix("Bearer ").strip(), host_token):
+            raise HTTPException(401, "Unauthorized")
+        protocol = os.environ.get("VOICE_STT_PROTOCOL", "openai-http")
+        stt_url = os.environ.get("VOICE_STT_URL", "").rstrip("/")
+        stt_key = os.environ.get("VOICE_STT_API_KEY", "")
+        model = os.environ.get("VOICE_STT_MODEL", "")
+        if protocol in ("local-whisper", "local-qwen"):
+            if not model:
+                raise HTTPException(503, "ASR is not configured")
+        elif not stt_url or not stt_key or not model:
+            raise HTTPException(503, "ASR is not configured")
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 25 * 1024 * 1024:
+                raise HTTPException(413, "音频过大")
+        content_type = request.headers.get("Content-Type", "application/octet-stream")
+        audio = bytes(raw)
+        if protocol in ("local-whisper", "local-qwen"):
+            try:
+                import io
+                import numpy as np
+                import av
+                container = av.open(io.BytesIO(audio))
+                stream = container.streams.audio[0]
+                resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+                samples = []
+                for frame in container.decode(stream):
+                    for item in resampler.resample(frame):
+                        samples.append(item.to_ndarray().reshape(-1))
+                container.close()
+                if not samples:
+                    raise ValueError("empty audio")
+                pcm = np.concatenate(samples).astype(np.float32) / 32768.0
+                if protocol == "local-qwen":
+                    from mlx_audio.stt.utils import load_model
+                    model_obj = await asyncio.to_thread(load_model, model)
+                    result = await asyncio.to_thread(model_obj.generate, pcm, language="Chinese", max_tokens=512, verbose=False)
+                    return {"text": str(getattr(result, "text", "")).strip()}
+                import mlx_whisper
+                result = await asyncio.to_thread(
+                    mlx_whisper.transcribe, pcm,
+                    path_or_hf_repo=model,
+                    language="zh", verbose=False,
+                )
+                return {"text": str(result.get("text", "")).strip()}
+            except Exception:
+                raise HTTPException(502, "本地语音识别失败") from None
+        converted = None
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".input", delete=False) as source:
+                    source.write(audio)
+                    source_path = source.name
+                converted = source_path + ".wav"
+                subprocess.run(
+                    [ffmpeg, "-y", "-loglevel", "error", "-i", source_path, "-ar", "16000", "-ac", "1", converted],
+                    check=True, timeout=20,
+                )
+                audio = Path(converted).read_bytes()
+                content_type = "audio/wav"
+                Path(source_path).unlink(missing_ok=True)
+            except Exception:
+                audio = bytes(raw)
+                content_type = request.headers.get("Content-Type", "application/octet-stream")
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                if protocol == "qwen-mlx-http":
+                    response = await client.post(
+                        f"{stt_url}/audio/transcribe",
+                        headers={"Authorization": f"Bearer {stt_key}", "Content-Type": "audio/wav"},
+                        content=audio,
+                    )
+                else:
+                    response = await client.post(
+                        f"{stt_url}/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {stt_key}"},
+                        files={"file": ("voice", audio, content_type)},
+                        data={"model": model},
+                    )
+            if response.status_code >= 400:
+                raise HTTPException(502, "ASR 服务失败")
+            body = response.json()
+            return {"text": str(body.get("text", "")).strip()}
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502, "ASR 服务不可用") from None
+        finally:
+            if converted:
+                try:
+                    Path(converted).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    @app.post("/v1/audio/speech")
+    async def speech_compat(request: Request):
+        # OpenAI-compatible streaming endpoint used by the original voice pipeline.
+        body = await request.json()
+        text = str(body.get("input") or "").strip()
+        if not text:
+            raise HTTPException(400, "input is required")
+        try:
+            wav = await asyncio.to_thread(synthesize_local_wav, text[:1000])
+            # Strip the 44-byte PCM WAV header; the client expects raw s16le mono.
+            pcm = wav[44:]
+            return Response(pcm, media_type="audio/pcm", headers={"Cache-Control": "no-store"})
+        except Exception:
+            raise HTTPException(503, "TTS is not configured") from None
+
+    @app.post("/tts")
+    async def tts(request: Request):
+        if not host_token or len(host_token) < 16:
+            raise HTTPException(503, "VOICE_HOST_TOKEN is not configured")
+        header = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(header.removeprefix("Bearer ").strip(), host_token):
+            raise HTTPException(401, "Unauthorized")
+        body = await request.json()
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "text is required")
+        try:
+            audio = await asyncio.to_thread(synthesize_local_wav, text[:1000])
+            return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+        except Exception:
+            raise HTTPException(503, "TTS is not configured") from None
+
+    @app.post("/speak")
+    async def speak(request: Request):
+        if not host_token or len(host_token) < 16:
+            raise HTTPException(503, "VOICE_HOST_TOKEN is not configured")
+        header = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(header.removeprefix("Bearer ").strip(), host_token):
+            raise HTTPException(401, "Unauthorized")
+        body = await request.json()
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "text is required")
+        for worker in list(active_workers):
+            try:
+                await worker.queue_frame(TTSSpeakFrame(text[:1000]))
+                return {"ok": True, "workers": len(active_workers)}
+            except Exception:
+                continue
+        raise HTTPException(409, "no active call")
 
     @app.post("/session")
     async def create_session(request: Request):
@@ -71,7 +249,16 @@ def create_app():
             raise HTTPException(401, "语音会话凭据已失效，请重新打开") from None
         async with lock:
             if len(sessions) >= MAX_SESSIONS:
-                raise HTTPException(429, "语音会话较多，请稍后重试")
+                for stale_id, (stale_connection, stale_task) in list(sessions.items()):
+                    if not getattr(stale_connection, "is_connected", lambda: True)():
+                        stale_task.cancel()
+                        try:
+                            await stale_connection.disconnect()
+                        except Exception:
+                            pass
+                        sessions.pop(stale_id, None)
+                if len(sessions) >= MAX_SESSIONS:
+                    raise HTTPException(429, "语音会话较多，请稍后重试")
             raw = bytearray()
             async for chunk in request.stream():
                 raw.extend(chunk)
@@ -87,15 +274,21 @@ def create_app():
             # Lazy imports keep health/session/tests independent of the media stack.
             from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
             from pipecat.workers.runner import WorkerRunner
-            from .pipeline import build_pipeline
+            from pipecat.frames.frames import TTSSpeakFrame
+            from .pipeline import build_pipeline, build_transport_only
 
             connection = SmallWebRTCConnection()
             try:
                 await asyncio.wait_for(connection.initialize(sdp=data["sdp"], type="offer"), 15)
-                worker = build_pipeline(connection, identity)
             except Exception:
                 await connection.disconnect()
-                raise HTTPException(503, "语音服务尚未就绪，请稍后重试") from None
+                raise HTTPException(503, "语音连接初始化失败，请稍后重试") from None
+            try:
+                worker = build_pipeline(connection, identity)
+                active_workers.add(worker)
+            except Exception as error:
+                logging.getLogger(__name__).exception("voice_pipeline_unavailable error=%s", error)
+                worker = build_transport_only(connection)
 
             async def run():
                 try:
@@ -107,6 +300,7 @@ def create_app():
                 except Exception:
                     connection.send_app_message({"type": "voice", "state": "error", "message": "语音连接已结束，请重新打开"})
                 finally:
+                    active_workers.discard(worker)
                     try:
                         await worker.cancel()
                     finally:
@@ -117,6 +311,25 @@ def create_app():
 
             task = asyncio.create_task(run())
             sessions[connection.pc_id] = (connection, task)
+
+            async def watch():
+                age = 0
+                while connection.pc_id in sessions:
+                    await asyncio.sleep(3)
+                    age += 3
+                    state = getattr(getattr(connection, "pc", None), "connectionState", None)
+                    connected = getattr(connection, "is_connected", lambda: True)()
+                    if state in ("closed", "failed", "disconnected") or (age >= 30 and not connected):
+                        if not task.done():
+                            task.cancel()
+                        try:
+                            await connection.disconnect()
+                        except Exception:
+                            pass
+                        sessions.pop(connection.pc_id, None)
+                        break
+
+            asyncio.create_task(watch())
             return JSONResponse(connection.get_answer())
 
     @app.on_event("shutdown")
@@ -132,9 +345,18 @@ def create_app():
 def main():
     import uvicorn
 
-    uvicorn.run(
-        create_app(),
-        host=os.environ.get("VOICE_BIND_HOST", "127.0.0.1"),
-        port=int(os.environ.get("VOICE_PORT", "48083")),
-        access_log=False,
-    )
+    options = {
+        "host": os.environ.get("VOICE_BIND_HOST", "127.0.0.1"),
+        "port": int(os.environ.get("VOICE_PORT", "48083")),
+        "access_log": False,
+    }
+    cert = os.environ.get("VOICE_TLS_CERT", "").strip()
+    key = os.environ.get("VOICE_TLS_KEY", "").strip()
+    if cert and key:
+        options["ssl_certfile"] = cert
+        options["ssl_keyfile"] = key
+    uvicorn.run(create_app(), **options)
+
+
+if __name__ == "__main__":
+    main()

@@ -60,6 +60,15 @@
         <view class="file-icon"><ChatIcon name="file" :size="24" color="#fff" /></view>
       </view>
 
+      <view v-if="message.side !== 'me' && message.origin" class="origin-tip" :class="message.origin.target">
+        <ChatIcon
+          :name="message.origin.target === 'agent' ? 'desktop' : 'sparkle'"
+          :size="10"
+          :color="message.origin.target === 'agent' ? '#8fbfae' : '#9aa8d8'"
+        />
+        <text>{{ originText(message.origin) }}</text>
+      </view>
+
       <view v-if="message.side === 'me' && message.read" class="read-tip"><text>已读</text></view>
     </view>
   </view>
@@ -68,7 +77,7 @@
 <script setup lang="ts">
 import ChatAvatar from './ChatAvatar.vue';
 import ChatIcon from './ChatIcon.vue';
-import type { ChatMessage } from '@/types/chat';
+import { originText, type ChatMessage } from '@/types/chat';
 import { chatTime, clock, fileSize } from './format';
 
 withDefaults(
@@ -270,6 +279,16 @@ function voiceWidth(duration: number): string {
   font-size: 10px;
   color: #a7b0c0;
   margin-top: 3px;
+}
+.origin-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 3px;
+  padding: 0 2px;
+  font-size: 10px;
+  line-height: 13px;
+  color: #98a2b3;
 }
 .time-tip {
   text-align: center;

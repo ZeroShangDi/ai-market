@@ -1,0 +1,21 @@
+{
+  "name": "@ai-market/agent-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI Market control plane: tasks, routing, approvals, notifications",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "start": "npm run build && node dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}
