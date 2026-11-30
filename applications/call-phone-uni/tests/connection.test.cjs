@@ -8,8 +8,8 @@ test('deployed unified origin overrides saved local and empty addresses on upgra
  assert.equal(value.baseUrl,'https://mobile.example.com');assert.equal(value.tenantId,'2');
  }
 });
-test('development preserves same-origin and legacy settings, corrupt storage falls back safely',()=>{
- assert.equal(initialConnection(undefined,null,'','1').baseUrl,'');
+test('native defaults to the configured tailnet backend and preserves legacy settings',()=>{
+ assert.equal(initialConnection(undefined,null,'','1').baseUrl,'http://100.87.254.68:48080');
  assert.equal(initialConnection(undefined,null,'https://legacy.example.com','1').baseUrl,'https://legacy.example.com');
  const value=initialConnection('https://mobile.example.com',{baseUrl:'garbage',tenantId:'bad'},'', '1');
  assert.equal(value.baseUrl,'https://mobile.example.com');assert.equal(value.tenantId,'1');

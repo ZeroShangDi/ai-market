@@ -7,7 +7,7 @@
     "dev:h5": "uni",
     "build:h5": "uni build",
     "build:app": "uni build -p app",
-    "pack:android:safe": "node ../../apps/call-phone-uni/scripts/pack-android-release.cjs --safe-cloud-cert --project .",
+    "pack:android:safe": "node scripts/pack-android-release.cjs --safe-cloud-cert --project .",
     "preview:gateway": "vite preview --host 127.0.0.1 --port 5194 --strictPort --outDir dist/build/h5",
     "host": "node host/server.mjs",
     "operator:debug": "node scripts/operator-debug.mjs",

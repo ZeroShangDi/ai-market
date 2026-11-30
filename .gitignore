@@ -1,5 +1,6 @@
 
 # Local environment and credentials
+.android-signing.local.json
 .env
 .env.*
 !.env.example
