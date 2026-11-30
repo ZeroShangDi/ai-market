@@ -14,6 +14,7 @@ export interface AgentEntry extends AgentDescriptor {
   dialogue: DialogueBackend;
   /** 任务/工具后端；纯 LLM 条目为 null */
   agent: DialogueBackend | null;
+  controllerProvider?: string;
   workspace?: string;
   character?: string;
 }
@@ -29,12 +30,28 @@ export class AgentRegistry {
       this.entries.set(entry.id, entry);
       this.order.push(entry.id);
     }
-    if (!this.order.length) throw new Error('AgentRegistry requires at least one agent');
+
   }
 
   get(id?: string): AgentEntry {
-    const key = id && this.entries.has(String(id)) ? String(id) : this.order[0];
-    return this.entries.get(key)!;
+    const key = id || this.order[0];
+    const entry = this.entries.get(key);
+    if (!entry) throw new Error('Agent 已停用或不存在');
+    return entry;
+  }
+
+  replace(list: AgentEntry[]): void {
+    this.entries.clear();
+    this.order.length = 0;
+    for (const entry of list) {
+      this.entries.set(entry.id, entry);
+      this.order.push(entry.id);
+    }
+  }
+
+  setState(id: string, state: 'ready' | 'stopped' | 'error'): void {
+    const entry = this.entries.get(id);
+    if (entry) entry.state = state;
   }
 
   has(id: string): boolean {

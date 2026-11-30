@@ -1,0 +1,108 @@
+diff --git a/bridge/app/service.py b/bridge/app/service.py
+index 8288f81e..a86c4e39 100644
+--- a/bridge/app/service.py
++++ b/bridge/app/service.py
+@@ -218,6 +218,10 @@ class LiveSession:
+             return self.tool_images.get(image_id)
+ 
+ 
++# v13 adds optional history/voice metadata; owner and revision framing is unchanged.
++THREAD_STREAM_VERSIONS = frozenset((11, 13))
++
++
+ class Bridge:
+     def __init__(self, codex_home, data_dir, host="local", alias=None, ipc_path=None, codex_bin=None, goal_rpc=None, owner_goal=None, cli_sessions=None):
+         self.host = host
+@@ -1103,7 +1107,7 @@ class Bridge:
+                 if record is None:
+                     return
+                 try:
+-                    if message.get('version') != 11 or message.get('sourceClientId') != record['owner']:
++                    if message.get('version') not in THREAD_STREAM_VERSIONS or message.get('sourceClientId') != record['owner']:
+                         raise ValueError('Desktop owner changed')
+                     change = params['change']
+                     if type(change.get('revision')) is not int:
+@@ -1770,7 +1774,7 @@ class Bridge:
+             return
+         if message.get("method") != "thread-stream-state-changed":
+             return
+-        if message.get("version") != 11:
++        if message.get("version") not in THREAD_STREAM_VERSIONS:
+             self._disconnected()
+             return
+         params = message.get("params", {})
+diff --git a/tests/test_bridge.py b/tests/test_bridge.py
+index 13be56f0..7813df0c 100644
+--- a/tests/test_bridge.py
++++ b/tests/test_bridge.py
+@@ -51,6 +51,7 @@ class DesktopFixture:
+             self.listener.settimeout(.2)
+         self.state = state()
+         self.revision = 1
++        self.stream_version = 11
+         self.host = "local"
+         self.requests = []
+         self.client = None
+@@ -66,7 +67,7 @@ class DesktopFixture:
+             self.client.sendall(struct.pack('<I', len(data)) + data)
+ 
+     def publish(self, change):
+-        self.send({"type": "broadcast", "sourceClientId": "owner", "method": "thread-stream-state-changed", "version": 11,
++        self.send({"type": "broadcast", "sourceClientId": "owner", "method": "thread-stream-state-changed", "version": self.stream_version,
+                    "params": {"hostId": self.host, "conversationId": THREAD, "change": change}})
+ 
+     def snapshot(self):
+@@ -142,6 +143,35 @@ class IntegrationTests(unittest.TestCase):
+         self.fixture.close()
+         self.temp.cleanup()
+ 
++    def test_v13_snapshot_connects_and_allows_the_same_send_protocol(self):
++        self.fixture.stream_version = 13
++        self.fixture.state['historyMode'] = 'paginated'
++        self.fixture.state['canonicalVoiceHistory'] = None
++        self.assertTrue(self.bridge.view(THREAD)['connected'])
++        self.bridge.send(THREAD, 'v13 test', str(uuid.uuid4()))
++        self.assertTrue(any(request['method'] == 'thread-follower-start-turn' for request in self.fixture.requests))
++        self.assertEqual(self.fixture.requests[-1]['version'], 2)
++
++    def test_unknown_stream_version_still_disconnects(self):
++        self.assertTrue(self.bridge.view(THREAD)['connected'])
++        self.bridge._event({'method': 'thread-stream-state-changed', 'version': 99, 'sourceClientId': 'owner',
++            'params': {'hostId': 'local', 'conversationId': THREAD,
++                       'change': {'type': 'snapshot', 'revision': 90, 'conversationState': state()}}})
++        self.assertFalse(self.bridge.live[THREAD].connected)
++
++    def test_v13_does_not_accept_another_owner_or_a_wrong_revision(self):
++        self.fixture.stream_version = 13
++        self.assertTrue(self.bridge.view(THREAD)['connected'])
++        session = self.bridge.live[THREAD]
++        self.bridge._event({'method': 'thread-stream-state-changed', 'version': 13, 'sourceClientId': 'other-owner',
++            'params': {'hostId': 'local', 'conversationId': THREAD,
++                       'change': {'type': 'snapshot', 'revision': 90, 'conversationState': state()}}})
++        self.assertNotEqual(session.revision, 90)
++        self.bridge._event({'method': 'thread-stream-state-changed', 'version': 13, 'sourceClientId': 'owner',
++            'params': {'hostId': 'local', 'conversationId': THREAD,
++                       'change': {'type': 'patches', 'baseRevision': -1, 'revision': 91, 'patches': []}}})
++        self.assertFalse(session.connected)
++
+     def test_live_read_send_same_thread_and_idempotence(self):
+         view = self.bridge.view(THREAD)
+         self.assertTrue(view['connected'])
+diff --git a/tests/test_desktop_idle.py b/tests/test_desktop_idle.py
+index 18687f8b..c8c84f36 100644
+--- a/tests/test_desktop_idle.py
++++ b/tests/test_desktop_idle.py
+@@ -53,6 +53,13 @@ class DesktopIdle(unittest.TestCase):
+         self.factory = patch('bridge.app.service.DesktopIPC', Follower)
+         self.factory.start(); self.addCleanup(self.factory.stop)
+ 
++    def test_v13_idle_check_keeps_owner_and_busy_guards(self):
++        self.transform_event = lambda message: {**message, 'version': 13}
++        self.bridge.assert_desktop_idle()
++        self.states[('local', 'desktop-only')] = {'id': 'desktop-only', 'threadRuntimeStatus': {'type': 'active'}, 'turns': [], 'requests': []}
++        with self.assertRaises(ValueError):
++            self.bridge.assert_desktop_idle()
++
+     def test_unfollowed_desktop_busy_thread_prevents_shutdown(self):
+         self.states[('local', 'desktop-only')] = {'id': 'desktop-only', 'threadRuntimeStatus': {'type': 'active'}, 'turns': [], 'requests': []}
+         with self.assertRaisesRegex(ValueError, '任务运行'): self.bridge.assert_desktop_idle()

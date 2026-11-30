@@ -1,4 +1,6 @@
 import os from 'node:os';
+import { AgentTestManager } from './agent-tests.js';
+import { ControllerDialogue } from './adapters/controller.js';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createHubServer } from './server.js';
@@ -26,6 +28,7 @@ interface AgentConfig {
   entry?: string;
   workspace?: string;
   character?: string;
+  createRequiresMessage?: boolean;
 }
 
 const host = arg('host', '127.0.0.1');
@@ -74,6 +77,13 @@ function buildConfiguredEntry(config: AgentConfig, fallbackLlm: LlmDialogue | nu
     ...(config.character ? { character: config.character } : {})
   };
   switch (base.kind) {
+    case 'cmb-controller': {
+      const endpoint = process.env.CMB_CONTROLLER_URL || '';
+      const token = process.env.CMB_CONTROLLER_TOKEN || '';
+      if (!endpoint || !token) throw new Error('CMB 控制器未启动');
+      const dialogue = new ControllerDialogue({ endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
+      return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue, agent: dialogue };
+    }
     case 'cmb': {
       const dialogue = cmbDialogue(String(config.entry || 'desktop'));
       if (dialogue) return { ...base, dialogue, agent: dialogue };
@@ -118,12 +128,12 @@ function buildRegistry(): AgentRegistry {
   if (raw.trim()) {
     try {
       const list = JSON.parse(raw) as AgentConfig[];
-      if (Array.isArray(list) && list.length) {
+      if (Array.isArray(list)) {
         const fallbackLlm = llmDialogue();
         const entries = list
           .filter((item) => item && item.id)
           .map((item) => buildConfiguredEntry(item, fallbackLlm));
-        if (entries.length) return new AgentRegistry(entries);
+        return new AgentRegistry(entries);
       }
     } catch (error) {
       console.warn(`HUB_AGENTS 不是合法 JSON：${(error as Error).message}`);
@@ -140,14 +150,31 @@ async function main() {
   const config = llmConfig();
   const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model }) : undefined;
   const chat = new ChatService(registry, transcriber, createRouter(intentLlm));
+  let link: AgentLinkClient | null = null;
   const hub = createHubServer({
+    agentTests: process.env.CMB_CONTROLLER_URL && process.env.CMB_CONTROLLER_TOKEN ? new AgentTestManager({ endpoint: process.env.CMB_CONTROLLER_URL, token: process.env.CMB_CONTROLLER_TOKEN }) : undefined,
     dataDir,
     hostToken,
     host,
     port,
     voiceTurn: (text) => chat.voiceTurn(text),
     routeTurn: (text) => chat.routeText(text),
-    agents: () => registry.list()
+    agents: () => registry.list(),
+    configureAgents: async (configs: AgentConfig[]) => {
+      const entries = configs.map(config => {
+        if (registry.has(config.id)) {
+          const current = registry.get(config.id);
+          if (current.workspace === config.workspace && current.kind === config.kind && current.controllerProvider === config.entry) {
+            current.name = String(config.name || config.id).slice(0, 40);
+            current.icon = String(config.icon || config.id).slice(0, 200);
+            return current;
+          }
+        }
+        return buildConfiguredEntry(config, llmDialogue());
+      });
+      registry.replace(entries);
+      await link?.setAgents(registry.list());
+    }
   });
   const info = await hub.start();
   console.log(`agent-hub listening on ${info.baseUrl}`);
@@ -155,7 +182,6 @@ async function main() {
   console.log(`agents: ${registry.list().map((item) => `${item.name}(${item.id})`).join(', ')}`);
   console.log(`host token: ${hostToken}`);
 
-  let link: AgentLinkClient | null = null;
   if (linkUrl && linkToken) {
     link = new AgentLinkClient({
       baseUrl: linkUrl,
@@ -175,8 +201,33 @@ async function main() {
     console.log('agent-link: disabled (set AGENT_LINK_URL and AGENT_LINK_HOST_TOKEN)');
   }
 
+  let refreshingController = false;
+  async function refreshController() {
+    if (refreshingController || !process.env.CMB_CONTROLLER_URL) return;
+    refreshingController = true;
+    try {
+      const response = await fetch(process.env.CMB_CONTROLLER_URL, {
+        method: 'POST', headers: { Authorization: `Bearer ${process.env.CMB_CONTROLLER_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'clients' }), signal: AbortSignal.timeout(10000)
+      });
+      const value = await response.json() as any;
+      if (!response.ok) throw new Error('控制器不可用');
+      for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) {
+        const provider = registry.get(entry.id).controllerProvider || entry.id;
+        const client = (value.clients || []).find((item: any) => item.id === provider);
+        registry.setState(entry.id, client?.available ? 'ready' : 'stopped');
+      }
+    } catch {
+      for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) registry.setState(entry.id, 'error');
+    } finally { refreshingController = false; }
+    try { await link?.setAgents(registry.list()); } catch { /* Next refresh retries state sync only. */ }
+  }
+  const controllerTimer = setInterval(() => { void refreshController(); }, 10000);
+  void refreshController();
+
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, async () => {
+      clearInterval(controllerTimer);
       await link?.stop();
       await hub.stop();
       process.exit(0);

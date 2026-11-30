@@ -227,6 +227,16 @@ describe('agent-link 多 Agent（一条链路）', () => {
     expect(status.agents[0].name).toBe('DSH 主');
   });
 
+  it('全部停用时保留配对且不补回默认好友', async () => {
+    const updated = await fetch(`${started.baseUrl}/api/host/agents`, {
+      method: 'POST', headers: hostHeaders(), body: JSON.stringify({ agents: [] })
+    });
+    expect(updated.status).toBe(200);
+    const status = await (await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() })).json();
+    expect(status.agents).toEqual([]);
+    expect(status.device).toBeTruthy();
+  });
+
   it('实例 ID 持久化，外网自检可确认是同一台机器', async () => {
     const health = await (await fetch(`${started.baseUrl}/api/health`)).json();
     const instance = health.instance;

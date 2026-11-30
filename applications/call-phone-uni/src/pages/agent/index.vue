@@ -136,7 +136,16 @@ async function syncAgents(targets: AgentLinkBinding[]) {
     seen.add(source.baseUrl);
     try {
       const status = await fetchLinkStatus(source);
-      for (const agent of status.agents || []) {
+      if (!Array.isArray(status.agents)) continue;
+      const enabled = new Set(status.agents.map(agent => agent.id));
+      for (const saved of loadBindings().filter(item => item.baseUrl === source.baseUrl)) {
+        const visible = enabled.has(saved.agentId);
+        if ((saved.hostEnabled !== false) !== visible) {
+          upsertBinding({ ...saved, hostEnabled: visible });
+          changed = true;
+        }
+      }
+      for (const agent of status.agents) {
         const existing = loadBindings().find(
           (item) => item.agentId === agent.id && item.baseUrl === source.baseUrl
         );
@@ -144,6 +153,7 @@ async function syncAgents(targets: AgentLinkBinding[]) {
           upsertBinding({
             ...source,
             agentId: agent.id,
+            hostEnabled: true,
             name: agent.name || agent.id,
             icon: agent.icon || '',
             token: source.token,
@@ -171,7 +181,7 @@ function avatarOf(icon: string): string {
 }
 
 const conversations = computed<AgentConversation[]>(() =>
-  bindings.value.map((binding) => ({
+  bindings.value.filter(binding => binding.hostEnabled !== false).map((binding) => ({
     id: `remote-${binding.agentId}`,
     name: binding.name,
     color: '#e8eeff',

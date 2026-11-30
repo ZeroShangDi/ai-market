@@ -4,12 +4,14 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
 import { startAgentLink, startHub, startVoice, type HubHandle, type LinkHandle, type VoiceHandle } from './services';
 import { loadSettings, publicSettings, saveSettings, type WorkbenchSettings } from './settings';
 import { enabledAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
 import { characterActions, listCharacters, readCharacter, saveCharacter, seedCharacters } from './characters';
-import { connectorPrompt, connectorState } from './plugins';
+import { connectorPrompt } from './plugins';
+import { startController } from './controller';
+let controller: Awaited<ReturnType<typeof startController>> | null = null;
 
 let window: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -20,6 +22,8 @@ let settings: WorkbenchSettings;
 let settingsFile = '';
 let repoRoot = '';
 let starting: Promise<void> | null = null;
+let startFailure = '';
+let currentHubToken = '';
 
 const ROOT = path.resolve(__dirname, '..');
 const ASSETS = path.join(ROOT, 'assets');
@@ -85,9 +89,22 @@ async function startAll(): Promise<void> {
   if (starting) return starting;
   starting = (async () => {
     debug('startAll begin');
+    startFailure = '';
     if (process.env.WORKBENCH_SKIP_SERVICES === '1') return;
     process.env.VOICE_PUBLIC_URL = resolveVoicePublicUrl();
+    controller = await startController(repoRoot, () => {
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:info-changed', info());
+    });
+    try {
+      await controller.call('scan');
+      for (const agent of listAgents(settings).filter(item => item.installed)) {
+        try { await controller.call('enable', agent.entry, { enabled: true }); }
+        catch (error) { controller.setError(error, agent.entry); }
+      }
+    } catch (error) { controller.setError(error); }
+    ensureWorkspaces(settings);
     const hubToken = randomBytes(24).toString('base64url');
+    currentHubToken = hubToken;
     const hubPort = 34200;
     if (settings.voice.enabled && process.env.WORKBENCH_SKIP_VOICE !== '1') {
       voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken });
@@ -119,31 +136,44 @@ async function startAll(): Promise<void> {
         token: hubToken,
         agents: hubAgentConfig(settings),
         desktopName: settings.desktopName,
-        cmb: settings.cmb
+        controller: controller || undefined
       }
     );
     debug('hub spawned');
-  })().catch((error) => { debug('startAll error ' + (error?.stack || error)); throw error; }).finally(() => { starting = null; });
+  })().catch((error) => { startFailure = error?.message || '本地服务启动失败'; debug('startAll error ' + (error?.stack || error)); throw error; }).finally(() => { starting = null; for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:info-changed', info()); });
   return starting;
 }
 
-function stopAll(): void {
-  hub?.stop();
-  link?.stop();
-  voice?.stop();
-  hub = null;
-  link = null;
-  voice = null;
+async function stopAll(): Promise<void> {
+  const handles = [hub, link, voice, controller];
+  hub = null; link = null; voice = null; controller = null;
+  await Promise.allSettled(handles.map(handle => handle?.stop()));
+}
+
+async function syncAgents(): Promise<void> {
+  const endpoint = hub?.state.endpoint || 'http://127.0.0.1:34200';
+  const response = await fetch(`${endpoint}/api/host/agents`, {
+    method: 'POST', headers: { Authorization: `Bearer ${currentHubToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agents: hubAgentConfig(settings) }), signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) throw new Error('同步 Agent 列表失败，请稍后重试');
 }
 
 function agentViews() {
   return listAgents(settings).map((agent) => {
     const runtime = link?.state.agents?.find((item) => item.id === agent.id);
-    const connector = connectorState(repoRoot, agent.id, Boolean(runtime) && link?.state.status === 'running');
+    const snapshot = controller?.snapshot();
+    const client = snapshot?.clients.find(item => item.id === agent.entry);
+    const connected = Boolean(client?.connected && !snapshot?.error);
+    const detail = startFailure || snapshot?.error || snapshot?.errors.get(agent.entry) || client?.reason || '正在检测 CMB 控制器';
     return {
       ...agent,
-      runtime: runtime ? { connected: link?.state.status === 'running', state: 'ready' as const } : null,
-      connector
+      installed: client?.installed ?? agent.installed,
+      connectable: connected,
+      connected, checking: Boolean(client?.checking), running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
+      connectHint: connected ? '' : detail,
+      runtime: runtime ? { connected, state: client?.available ? 'ready' as const : 'error' as const } : null,
+      connector: { installed: Boolean(client?.configured), connected, hostReady: connected, version: null, detail }
     };
   });
 }
@@ -187,6 +217,7 @@ function info() {
     voice: voice?.state ?? { status: 'not-started' },
     settings: publicSettings(settings),
     agents: agentViews(),
+    agentIcons: Object.fromEntries(['dsh', 'codex', 'claude'].map(id => [id, pathToFileURL(path.join(ASSETS, 'agents', id + '.png')).href])),
     characters: listCharacters(repoRoot),
     voiceModels: voiceModels()
   };
@@ -255,7 +286,7 @@ async function unpair() {
 }
 
 async function restart(name: 'link' | 'hub' | 'voice') {
-  stopAll();
+  await stopAll();
   await startAll();
   return { name, ...info() };
 }
@@ -280,16 +311,51 @@ app.whenReady().then(async () => {
   try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
   seedCharacters(repoRoot);
   ensureWorkspaces(settings);
-  await startAll();
+  void startAll().catch(() => { /* Show startup failure in Agent state. */ });
   createWindow();
   createTray();
 
+  async function testRequest(pathname: string, body?: unknown) {
+    if (!hub?.state.endpoint) throw new Error('本地 Agent 服务正在启动，请稍后重试');
+    const response = await fetch(`${hub.state.endpoint}${pathname}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { Authorization: `Bearer ${currentHubToken}`, 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(10000)
+    });
+    const value = await response.json() as any;
+    if (!response.ok) throw new Error(value.error || '读取测试结果失败');
+    return value;
+  }
+  ipcMain.handle('workbench:agent:test:start', (_event, id: string) => {
+    const agent = listAgents(settings).find(item => item.id === id);
+    if (!agent) throw new Error('未知 Agent');
+    return testRequest('/api/host/agent-tests', { agentId: agent.entry, workspace: agent.workspace });
+  });
+  ipcMain.handle('workbench:agent:test:read', (_event, id: string) => {
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('无效测试标识');
+    return testRequest(`/api/host/agent-tests/${id}`);
+  });
   ipcMain.handle('workbench:info', () => info());
+  ipcMain.handle('workbench:agents:refresh', async () => {
+    if (!controller) throw new Error(startFailure || '控制器正在启动');
+    await controller.call('scan');
+    for (const agent of listAgents(settings).filter(item => item.installed)) {
+      try { await controller.call('enable', agent.entry, { enabled: true }); }
+      catch (error) { controller.setError(error, agent.entry); }
+    }
+    ensureWorkspaces(settings);
+    await syncAgents();
+    return info();
+  });
+  ipcMain.handle('workbench:select-directory', async (_event, current: string) => {
+    const result = await dialog.showOpenDialog({ defaultPath: current, properties: ['openDirectory', 'createDirectory'] });
+    return result.canceled ? null : result.filePaths[0];
+  });
   ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings>) => {
     settings = saveSettings(settingsFile, value, settings);
     try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
     ensureWorkspaces(settings);
-    stopAll();
+    await stopAll();
     await startAll();
     return info();
   });
@@ -299,8 +365,7 @@ app.whenReady().then(async () => {
       agents: { ...settings.agents, [id]: { ...current, ...patch } }
     }, settings);
     ensureWorkspaces(settings);
-    stopAll();
-    await startAll();
+    await syncAgents();
     return info();
   });
   ipcMain.handle('workbench:characters', () => listCharacters(repoRoot));
@@ -342,6 +407,14 @@ app.on('window-all-closed', () => {
   // Keep the tray app alive; explicit quit is in the tray menu.
 });
 
-app.on('before-quit', () => {
-  stopAll();
+let quitting = false;
+app.on('before-quit', event => {
+  if (quitting) return;
+  event.preventDefault();
+  quitting = true;
+  void stopAll().finally(() => app.quit());
 });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => { void stopAll().finally(() => app.quit()); });
+}

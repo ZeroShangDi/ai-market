@@ -1,0 +1,1 @@
+{"id":"agent-diagnostics","name":"Agent 基础对话测试","version":"0.1.0","entry":"flow.cjs","capabilities":["agents.test"]}

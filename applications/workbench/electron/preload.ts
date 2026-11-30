@@ -1,6 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 const api = {
+  onInfoChanged: (listener: (state: unknown) => void) => {
+    const handler = (_event: unknown, state: unknown) => listener(state);
+    ipcRenderer.on('workbench:info-changed', handler);
+    return () => ipcRenderer.removeListener('workbench:info-changed', handler);
+  },
+  startAgentTest: (agentId: string) => ipcRenderer.invoke('workbench:agent:test:start', agentId),
+  readAgentTest: (id: string) => ipcRenderer.invoke('workbench:agent:test:read', id),
+  selectDirectory: (current: string) => ipcRenderer.invoke('workbench:select-directory', current),
+  refreshAgents: () => ipcRenderer.invoke('workbench:agents:refresh'),
   info: () => ipcRenderer.invoke('workbench:info'),
   saveSettings: (value: unknown) => ipcRenderer.invoke('workbench:settings:save', value),
   updateAgent: (id: string, patch: unknown) => ipcRenderer.invoke('workbench:agent:update', id, patch),

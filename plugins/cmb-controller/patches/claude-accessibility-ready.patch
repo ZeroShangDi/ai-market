@@ -1,0 +1,61 @@
+diff --git a/bridge/clients/claude/adapter.py b/bridge/clients/claude/adapter.py
+index c1fc9604..d7d49827 100644
+--- a/bridge/clients/claude/adapter.py
++++ b/bridge/clients/claude/adapter.py
+@@ -427,6 +427,11 @@ class Claude:
+                 pid = running_app(executable, data_home, restart=restart, cancelled=cancel, allow_launch=not existing_only)
+                 restart = False
+                 if cancel.is_set() or cancel is not self.setup_cancel: return
++                if sys.platform == 'darwin':
++                    account_state = native_action('inspect-error', pid=pid, executable=executable, cancelled=cancel)
++                    if account_state.get('setupState') == 'needs-login':
++                        self._attempt_state(cancel, 'needs-login', account_state['reason'])
++                        return
+                 if not self.discovery.get('dataHomeExplicit'):
+                     # On first launch Claude chooses its own profile. Resolve it
+                     # again before checking developer mode in that profile.
+diff --git a/bridge/platforms/macos/claude-helper.swift b/bridge/platforms/macos/claude-helper.swift
+index 2fe526ad..3447546c 100644
+--- a/bridge/platforms/macos/claude-helper.swift
++++ b/bridge/platforms/macos/claude-helper.swift
+@@ -212,11 +212,22 @@ final class Connector {
+         // The native confirmation is left to the user. Never click Enable.
+         output("needs-developer-mode", "请确认 Claude 的开发者模式提示，完成后会继续连接")
+     }
++    func focusedWindow() throws -> AXUIElement? {
++        // Enabling Chromium accessibility populates its tree asynchronously.
++        // Wait while retaining all identity, cancellation and foreground guards.
++        let deadline = Date().addingTimeInterval(3)
++        repeat {
++            try check()
++            if let window = child(root, kAXFocusedWindowAttribute) { return window }
++            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
++        } while Date() < deadline
++        return nil
++    }
+     func console() throws -> AXUIElement {
+         try activate()
+         // Electron may leave Chromium's AX tree dormant until an assistive client asks for it.
+         _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+-        guard let initial = child(root, kAXFocusedWindowAttribute) else { try fail("needs-attention", "无法确认 Claude Console 输入焦点") }
++        guard let initial = try focusedWindow() else { try fail("needs-attention", "无法确认 Claude Console 输入焦点，请打开 Claude 主窗口后重试") }
+         if let prompt = find(initial, matching: isPrompt) { return prompt }
+         // macOS Chromium exposes the tab name as AXDescription, with no title.
+         // When DevTools is already open on Elements, select its Console directly.
+@@ -351,6 +362,16 @@ final class Connector {
+         output("connected", "Claude 已连接")
+     }
+     func inspectError(marker: String?) {
++        let restricted = find(root, matching: {
++            guard text($0, kAXRoleAttribute) == "AXStaticText" else { return false }
++            let value = text($0, kAXValueAttribute).isEmpty ? text($0, kAXTitleAttribute) : text($0, kAXValueAttribute)
++            return value.contains("我们决定不恢复您对 Claude 的访问权限") ||
++                value.contains("account_banned") || value.contains("your sign-in has expired")
++        })
++        if restricted != nil {
++            output("needs-login", "Claude Desktop 账号访问受限或登录已失效，请在原应用确认账号状态")
++            return
++        }
+         let conflict = marker.flatMap { expected in find(root, matching: {
+             guard text($0, kAXRoleAttribute) == "AXStaticText" else { return false }
+             let value = text($0, kAXValueAttribute).isEmpty ? text($0, kAXTitleAttribute) : text($0, kAXValueAttribute)

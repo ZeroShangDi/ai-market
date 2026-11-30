@@ -659,7 +659,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'POST' && url.pathname === '/api/host/agents') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
-      agents = store.setAgents(normalizeAgents(Array.isArray(body.agents) ? body.agents : [], agentName, agentIcon));
+      agents = store.setAgents(Array.isArray(body.agents) && body.agents.length === 0 ? [] : normalizeAgents(Array.isArray(body.agents) ? body.agents : [], agentName, agentIcon));
       log('info', `Agent 列表更新：${agents.map((item) => item.id).join(', ')}`);
       return json(res, 200, { ok: true, agents });
     }

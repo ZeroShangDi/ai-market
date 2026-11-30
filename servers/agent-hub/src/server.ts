@@ -16,6 +16,8 @@ interface HubOptions {
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
   agents?: () => unknown[];
+  agentTests?: { start(agentId: string, workspace: string): unknown; get(id: string): unknown };
+  configureAgents?: (agents: any[]) => Promise<void>;
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
@@ -80,6 +82,29 @@ export function createHubServer(options: HubOptions) {
         tasks: store.list().length,
         agents: options.agents ? options.agents() : []
       });
+    }
+
+    if (url.pathname === '/api/host/agent-tests' && req.method === 'POST') {
+      if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
+      if (!options.agentTests) return json(res, 503, { error: '控制器未就绪' });
+      const body = await readBody(req);
+      if (typeof body.agentId !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(body.agentId) || typeof body.workspace !== 'string' || !body.workspace || body.workspace.length > 4096) return json(res, 400, { error: 'INVALID_TEST_INPUT' });
+      return json(res, 202, options.agentTests.start(body.agentId, body.workspace));
+    }
+    const testMatch = url.pathname.match(/^\/api\/host\/agent-tests\/([a-f0-9-]{36})$/);
+    if (testMatch && req.method === 'GET') {
+      if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
+      const report = options.agentTests?.get(testMatch[1]);
+      return report ? json(res, 200, report) : json(res, 404, { error: '测试记录不存在或服务已重启' });
+    }
+
+    if (url.pathname === '/api/host/agents' && req.method === 'POST') {
+      if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      if (!options.configureAgents) return json(res, 404, { ok: false, error: 'NOT_SUPPORTED' });
+      const body = await readBody(req);
+      if (!Array.isArray(body.agents) || body.agents.length > 100 || body.agents.some((item: any) => !item || !/^[a-z0-9_-]{1,40}$/i.test(item.id))) return json(res, 400, { ok: false, error: 'INVALID_AGENTS' });
+      await options.configureAgents(body.agents);
+      return json(res, 200, { ok: true, agents: options.agents?.() || [] });
     }
 
     if (url.pathname === '/api/host/agents' && req.method === 'GET') {

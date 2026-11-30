@@ -1,0 +1,77 @@
+diff --git a/bridge/clients/lifecycle.py b/bridge/clients/lifecycle.py
+index 51ad5ff7..bfb5a046 100644
+--- a/bridge/clients/lifecycle.py
++++ b/bridge/clients/lifecycle.py
+@@ -1,5 +1,7 @@
+ """Launch the discovered Harness desktop against its existing user data."""
+ import sys
++import shlex
++import subprocess
+ import time
+ from pathlib import Path
+ 
+@@ -120,6 +122,19 @@ def _process_state(descriptor, app, pids, commands):
+             unknown = True
+         else:
+             main.append(pid)
++    if descriptor['id'] == 'deepseek' and sys.platform in ('darwin', 'linux') and len(hosts) == 1:
++        from bridge.platforms.posix.desktop import parent_pid
++        expected = app.home/'profiles/desktop/node_modules/dsh-ego-browser/bin/ego-cast-worker.mjs'
++        for pid in list(main):
++            try:
++                arguments = shlex.split(commands[pid])
++                # Only the exact profile-local capture worker, directly owned by
++                # the single verified Host, is an auxiliary process. Unknown
++                # workers and real duplicate GUI processes still fail closed.
++                if str(expected) in arguments[1:] and expected.is_file() and parent_pid(pid) == hosts[0]:
++                    main.remove(pid)
++            except (ValueError, OSError, subprocess.SubprocessError):
++                pass
+     if len(main) > 1 or len(hosts) > 1:
+         unknown = True
+     return {'running': bool(pids), 'pids': pids, 'mainPids': main,
+diff --git a/bridge/platforms/posix/desktop.py b/bridge/platforms/posix/desktop.py
+index 62afca6b..6287f055 100644
+--- a/bridge/platforms/posix/desktop.py
++++ b/bridge/platforms/posix/desktop.py
+@@ -20,3 +20,10 @@ def start(executable, home, environment):
+                             env={**os.environ, **environment},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
++
++
++def parent_pid(pid):
++    """Read one live parent PID; callers verify executable and ownership first."""
++    result = subprocess.run(['ps', '-p', str(int(pid)), '-o', 'ppid='],
++                            capture_output=True, text=True, timeout=2)
++    return int(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip().isdigit() else None
+diff --git a/tests/test_client_launch.py b/tests/test_client_launch.py
+index 1aedd70c..c2aaba9c 100644
+--- a/tests/test_client_launch.py
++++ b/tests/test_client_launch.py
+@@ -243,3 +243,25 @@ class ClaudeQuitTests(unittest.TestCase):
+ 
+ if __name__ == '__main__':
+     unittest.main()
++
++
++class HarnessCaptureWorkerTests(unittest.TestCase):
++    def test_only_profile_worker_with_verified_host_parent_is_auxiliary(self):
++        from bridge.clients.lifecycle import _process_state
++        with tempfile.TemporaryDirectory() as directory:
++            home = Path(directory)
++            worker = home/'profiles/desktop/node_modules/dsh-ego-browser/bin/ego-cast-worker.mjs'
++            worker.parent.mkdir(parents=True); worker.touch()
++            app = Mock(home=home)
++            commands = {11: '/app/Harness',
++                        12: '/app/Harness --expose-internals /app/@deepseek-ai/dsh-desktop-host/lib/index.js '+str(home/'profiles/desktop'),
++                        13: '/app/Harness '+str(worker)}
++            with patch('bridge.clients.lifecycle.sys.platform', 'darwin'), patch('bridge.platforms.posix.desktop.parent_pid', return_value=12):
++                result = _process_state({'id': 'deepseek'}, app, [11, 12, 13], commands)
++                self.assertEqual(result['mainPids'], [11]); self.assertFalse(result['unknown'])
++            with patch('bridge.clients.lifecycle.sys.platform', 'darwin'), patch('bridge.platforms.posix.desktop.parent_pid', return_value=999):
++                result = _process_state({'id': 'deepseek'}, app, [11, 12, 13], commands)
++                self.assertTrue(result['unknown'])
++            worker.unlink()
++            with patch('bridge.clients.lifecycle.sys.platform', 'darwin'), patch('bridge.platforms.posix.desktop.parent_pid', return_value=12):
++                self.assertTrue(_process_state({'id': 'deepseek'}, app, [11, 12, 13], commands)['unknown'])

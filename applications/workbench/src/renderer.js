@@ -51,10 +51,10 @@ function toast(message) {
 }
 
 function avatarHtml(agent, extra = '') {
-  const icon = agent.icon || '';
+  const icon = state.info?.agentIcons?.[agent.icon] || agent.icon || '';
   const initial = esc((agent.name || '?').slice(0, 1).toUpperCase());
-  if (/^(data:image\/|https?:\/\/)/.test(icon)) {
-    return `<span class="avatar ${esc(agent.id)} ${extra}"><img src="${esc(icon)}" alt=""></span>`;
+  if (/^(data:image\/|https?:\/\/|file:\/\/)/.test(icon)) {
+    return `<span class="avatar image ${esc(agent.id)} ${extra}"><img src="${esc(icon)}" alt=""></span>`;
   }
   return `<span class="avatar ${esc(agent.id)} ${extra}">${initial}</span>`;
 }
@@ -138,7 +138,6 @@ function renderPage() {
 function agentsPage() {
   const info = state.info;
   const agents = info.agents || [];
-  const installed = agents.filter((agent) => agent.installed);
   const cards = agents.map(agentCard).join('');
   const link = info.link || {};
   const device = link.paired
@@ -160,41 +159,80 @@ function agentsPage() {
     <div class="agent-grid">${cards || '<div class="empty">没有可接入的 Agent</div>'}</div>
     <div class="section-head"><h2>我的手机</h2><span>${link.paired ? '1 台设备' : '未连接'}</span></div>
     ${device}
-    ${installed.length === 0 ? '<div class="empty" style="margin-top:14px">没有检测到已安装的 Agent。安装后点「刷新」。</div>' : ''}
   `;
 }
 
+function agentBadges(agent) {
+  if (!agent.installationKnown) return '<span class="state-pill warn">检查中</span>';
+  if (!agent.installed) return '<span class="state-pill bad">未安装</span>';
+  return [
+    `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${agent.connected ? '已连接' : '未连接'}</span>`,
+    `<span class="state-pill ${agent.running ? 'ok' : 'off'}">${agent.running ? '已启动' : '未启动'}</span>`,
+    `<span class="state-pill ${agent.enabled ? 'ok' : 'off'}">${agent.enabled ? '已启用' : '已停用'}</span>`
+  ].join('');
+}
+
 function agentCard(agent) {
-  const s = agentState(agent);
-  const pillClass = s.tone === 'ok' ? 'ok' : s.tone === 'warn' ? 'warn' : 'off';
-  const dotClass = s.tone === 'ok' ? 'ok' : s.tone === 'warn' ? '' : 'bad';
-  const actions = [];
-  actions.push(`<button class="btn small" data-act="agent-detail" data-id="${esc(agent.id)}">详情</button>`);
-  if (agent.installed) {
-    actions.push(agent.enabled
-      ? `<button class="btn small ghost" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="0">停用</button>`
-      : `<button class="btn small primary" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="1">启用</button>`);
-  }
-  if (agent.enabled && agent.installed) {
-    actions.push(`<span class="spacer"></span><button class="btn small ghost" data-act="scan">扫码</button>`);
-  }
-  return `
-    <article class="agent-card ${agent.enabled && agent.installed ? '' : 'off'}">
-      <div class="agent-head">
-        ${avatarHtml(agent, agent.enabled ? '' : 'off')}
-        <div style="min-width:0">
-          <div class="agent-name">${esc(agent.name)}</div>
-          <div class="agent-meta">${esc(agent.vendor)} · ${esc(kindLabel(agent.kind))}</div>
-        </div>
-      </div>
-      <div class="agent-state"><span class="dot ${dotClass}"></span>${esc(s.text)}<span class="state-pill ${pillClass}">${esc(s.pill)}</span></div>
-      <div class="agent-ws" title="${esc(agent.workspace)}">${esc(agent.workspace)}</div>
-      <div class="agent-actions">${actions.join('')}</div>
-    </article>`;
+  const actions = [`<button class="btn small" data-act="agent-detail" data-id="${esc(agent.id)}">详情</button>`, `<button class="btn small ghost" data-act="agent-test" data-id="${esc(agent.id)}">测试</button>`];
+  if (agent.installed) actions.push(agent.enabled
+    ? `<button class="btn small ghost" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="0">停用</button>`
+    : `<button class="btn small primary" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="1">启用</button>`);
+  return `<article class="agent-card ${agent.enabled && agent.installed ? '' : 'off'}">
+    <div class="agent-head">
+      ${avatarHtml(agent)}
+      <div class="agent-identity"><div class="agent-name">${esc(agent.name)}</div><div class="agent-badges">${agentBadges(agent)}</div></div>
+      <span class="agent-surface">${agent.surface === 'cli' ? 'CLI' : 'Desktop'}</span>
+    </div>
+    <div class="agent-ws" title="${esc(agent.workspace)}">${esc(agent.workspace)}</div>
+    <div class="agent-actions">${actions.join('')}</div>
+  </article>`;
 }
 
 function kindLabel(kind) {
-  return kind === 'cmb' ? 'CMB 接入' : kind === 'dsh-connector' ? '原生连接器' : kind === 'dsh-cli' ? '命令行' : kind || '';
+  return kind === 'cmb-controller' ? 'CMB 控制器' : kind === 'cmb' ? 'CMB 接入' : kind === 'dsh-connector' ? '原生连接器' : kind === 'dsh-cli' ? '命令行' : kind || '';
+}
+
+/* Diagnostics only know agentId and the unified report protocol. */
+const agentTestReports = new Map();
+let testPanelAgent = null;
+let testPollTimer;
+const testStatusLabels = { pending: '待测试', running: '测试中', passed: '通过', failed: '未通过', attention: '待核对', unsupported: '未支持', skipped: '未执行' };
+function renderAgentTest(report, agent) {
+  if (testPanelAgent !== agent.id) return;
+  openDrawer(`<div class="drawer-head"><div><h2>${esc(agent.name)} · 测试</h2><p>${esc(testStatusLabels[report.status] || report.status)}</p></div><button class="icon-btn" data-act="test-close">✕</button></div>
+    <p class="hint">使用独立测试会话发送两轮文字，验证基础对话；会话保留以便核对。关闭面板后测试继续。</p>
+    <ol class="agent-test-steps">${report.steps.map(step => `<li class="test-${esc(step.status)}"><div class="test-step-heading"><b>${esc(step.name)}</b><span>${esc(testStatusLabels[step.status])}${step.durationMs !== undefined ? ` · ${(step.durationMs / 1000).toFixed(1)}s` : ''}</span></div>${step.detail ? `<p>${esc(step.detail)}</p>` : ''}</li>`).join('')}</ol>
+    <div class="test-session"><span>测试标记</span><code>${esc(report.marker || '')}</code></div>
+    ${report.sessionId ? `<div class="test-session"><span>测试会话</span><code>${esc(report.sessionId)}</code></div>` : ''}
+    ${report.error ? `<p class="test-error">${esc(report.error)}</p>` : ''}
+    <div class="form-foot"><button class="btn ghost" data-act="test-close">关闭</button>${report.status !== 'running' ? `<button class="btn primary" data-act="agent-test-new" data-id="${esc(agent.id)}">重新测试</button>` : ''}</div>`);
+}
+async function openAgentTest(id, restart = false) {
+  const agent = (state.info.agents || []).find(item => item.id === id);
+  if (!agent) return;
+  testPanelAgent = id;
+  let report = agentTestReports.get(id);
+  if (!report || restart) {
+    openDrawer(`<div class="drawer-head"><h2>${esc(agent.name)} · 测试</h2><button class="icon-btn" data-act="test-close">✕</button></div><p class="hint">正在开始测试…</p>`);
+    try { report = await api.startAgentTest(id); }
+    catch (error) { toast(String(error.message || error)); testPanelAgent = null; closeDrawer(); return; }
+    agentTestReports.set(id, report);
+  }
+  if (testPanelAgent !== id) return;
+  renderAgentTest(report, agent);
+  clearTimeout(testPollTimer);
+  async function poll() {
+    if (testPanelAgent !== id || report.status !== 'running') return;
+    try {
+      report = await api.readAgentTest(report.id);
+      agentTestReports.set(id, report);
+      renderAgentTest(report, agent);
+      if (report.status === 'running') testPollTimer = setTimeout(poll, 700);
+    } catch (error) {
+      if (testPanelAgent === id) { toast(String(error.message || error)); testPanelAgent = null; closeDrawer(); }
+    }
+  }
+  if (report.status === 'running') testPollTimer = setTimeout(poll, 700);
 }
 
 /* ---------------- characters ---------------- */
@@ -308,14 +346,6 @@ function settingsPage() {
       </div>
     </section>
 
-    <section class="card-block">
-      <h3>Agent 接入（CMB）</h3>
-      <p class="desc">Codex 与 Claude 通过 CMB 网关接入；Cookie 和 CSRF 只保存在本机。</p>
-      <div class="field"><label>网关地址</label><input id="s-cmb-url" value="${esc(s.cmb.baseUrl)}"></div>
-      <div class="field"><label>项目</label><input id="s-cmb-project" value="${esc(s.cmb.project)}"></div>
-      <div class="field"><label>Cookie</label><input id="s-cmb-cookie" type="password" placeholder="${s.cmb.hasCookie ? '已保存，留空表示不修改' : '未设置'}"></div>
-      <div class="field"><label>CSRF</label><input id="s-cmb-csrf" type="password" placeholder="${s.cmb.hasCsrf ? '已保存，留空表示不修改' : '未设置'}"></div>
-    </section>
 
     <section class="card-block">
       <h3>启动</h3>
@@ -402,11 +432,14 @@ function closeQr() {
 /* ---------------- drawer ---------------- */
 
 function openDrawer(html) {
+  $('#drawer-body').classList.remove('agent-details');
   $('#drawer-body').innerHTML = html;
   $('#agent-drawer').hidden = false;
 }
 
 function closeDrawer() {
+  testPanelAgent = null;
+  clearTimeout(testPollTimer);
   $('#agent-drawer').hidden = true;
 }
 
@@ -430,11 +463,11 @@ async function openAgentDrawer(id) {
     <div class="field"><label>名称</label><input id="d-agent-name" value="${esc(fresh.name)}"></div>
     <div class="field"><label>头像</label>
       <div class="row"><button class="btn small" data-act="agent-avatar" data-id="${esc(fresh.id)}">更换头像</button>
-      <span class="hint" style="align-self:center">建议 256×256，PNG</span></div>
+      </div>
     </div>
     <div class="field"><label>默认工作目录</label>
       <div class="row"><input id="d-agent-ws" value="${esc(fresh.workspace)}">
-      <button class="btn small" data-act="open-path" data-path="${esc(fresh.workspace)}">打开</button></div>
+      <button class="btn small" data-act="agent-directory">选择</button></div>
     </div>
     <div class="field"><label>人设</label>
       <select id="d-agent-character">
@@ -442,20 +475,13 @@ async function openAgentDrawer(id) {
       </select>
     </div>
 
-    <div class="drawer-section">
-      <h3>连接器</h3>
-      <div class="kv"><span>状态</span><b>${connector.connected ? '已连接' : connector.installed ? '已安装，等待连接' : '未安装'}</b></div>
-      <div class="kv"><span>宿主</span><b>${esc(fresh.vendor)}</b></div>
-      <div class="kv"><span>接入方式</span><b>${esc(kindLabel(fresh.kind))}</b></div>
-      <div class="prompt-box" id="d-prompt">${esc(connectorPromptCache[fresh.id] || '点击下方按钮生成提示词')}</div>
-      <div class="form-foot">
-        <button class="btn small" data-act="copy-prompt" data-id="${esc(fresh.id)}">复制安装提示词</button>
-      </div>
-    </div>
-
-    <div class="drawer-section">
-      <h3>说明</h3>
-      <p class="hint">保存后会重启本地服务；手机上的连接会保留，不需要重新扫码。停用只会把它从手机好友列表里移除。</p>
+    <div class="drawer-section agent-status-rows">
+      <h3>状态</h3>
+      <div class="kv"><span>安装</span><b>${fresh.installationKnown ? fresh.installed ? '已安装' : '未安装' : '检查中'}</b></div>
+      <div class="kv"><span>连接</span><div><b>${fresh.connected ? '已连接' : '未连接'}</b>${fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
+      <div class="kv"><span>启动</span><div><b>${fresh.running ? '已启动' : '未启动'}</b>${fresh.surface === 'cli' && !fresh.running ? '<span class="status-reason">发送消息时按需启动</span>' : ''}</div></div>
+      <div class="kv"><span>手机好友</span><b>${fresh.enabled ? '已启用' : '已停用'}</b></div>
+      <div class="kv"><span>可用性</span><div><b>${fresh.checking ? '检查中' : fresh.available ? '可使用' : '暂不可用'}</b>${fresh.available || !fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
     </div>
 
     <div class="form-foot" style="margin-top:24px">
@@ -463,13 +489,8 @@ async function openAgentDrawer(id) {
       <button class="btn primary" data-act="agent-save" data-id="${esc(fresh.id)}">保存</button>
     </div>
   `);
-  const prompt = await api.connectorPrompt(fresh.id);
-  connectorPromptCache[fresh.id] = prompt;
-  const box = $('#d-prompt');
-  if (box) box.textContent = prompt;
+  $('#drawer-body').classList.add('agent-details');
 }
-
-const connectorPromptCache = {};
 
 async function openCharacterDrawer(id) {
   const detail = await api.readCharacter(id);
@@ -578,8 +599,15 @@ function pickImage(callback) {
 /* ---------------- actions ---------------- */
 
 const actions = {
+  'agent-test': el => openAgentTest(el.dataset.id),
+  'agent-test-new': el => openAgentTest(el.dataset.id, true),
+  'test-close': closeDrawer,
+  'agent-directory': async () => {
+    const selected = await api.selectDirectory($('#d-agent-ws').value);
+    if (selected) $('#d-agent-ws').value = selected;
+  },
   refresh: async () => {
-    state.info = await api.info();
+    state.info = state.page === 'agents' ? await api.refreshAgents() : await api.info();
     renderAll();
     await loadDiagnostics();
     if (location.hash.includes('qr')) setTimeout(openQr, 1200);
@@ -623,11 +651,6 @@ const actions = {
     closeDrawer();
     toast('头像已更新');
   }),
-  'copy-prompt': async (el) => {
-    const text = connectorPromptCache[el.dataset.id] || await api.connectorPrompt(el.dataset.id);
-    await navigator.clipboard.writeText(text);
-    toast('提示词已复制');
-  },
   'character-open': (el) => openCharacterDrawer(el.dataset.id),
   'char-avatar': (el) => pickImage(async (dataUrl) => {
     await api.saveCharacter(el.dataset.id, { avatar: dataUrl });
@@ -673,12 +696,6 @@ const actions = {
         stt: $('#s-voice-stt').value,
         tts: $('#s-voice-tts').value,
         port: state.info.settings.voice.port
-      },
-      cmb: {
-        baseUrl: $('#s-cmb-url').value.trim(),
-        project: $('#s-cmb-project').value.trim(),
-        cookie: $('#s-cmb-cookie').value,
-        csrf: $('#s-cmb-csrf').value
       },
       ui: { launchAtLogin: state.launchAtLogin }
     };
@@ -786,3 +803,9 @@ document.addEventListener('keydown', (event) => {
     document.body.innerHTML = `<pre style="padding:40px;font:13px/1.6 monospace">Workbench 启动失败\n${esc(error.stack || error.message || error)}</pre>`;
   }
 })();
+
+api.onInfoChanged((info) => {
+  state.info = info;
+  renderAll();
+});
+

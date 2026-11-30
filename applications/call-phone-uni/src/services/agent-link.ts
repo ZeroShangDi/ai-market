@@ -29,6 +29,8 @@ export interface AgentLinkBinding {
   altBaseUrl?: string;
   token: string;
   pairedAt: number;
+  /** 宿主停用时隐藏好友，保留配对以便重新启用后自动恢复。 */
+  hostEnabled?: boolean;
   lastMessage?: string;
   lastAt?: number;
   unread?: number;

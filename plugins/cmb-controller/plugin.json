@@ -1,0 +1,63 @@
+{
+  "id": "cmb-controller",
+  "name": "CMB Agent 控制器",
+  "version": "0.1.0",
+  "entry": "controller.py",
+  "capabilities": [
+    "clients.discover",
+    "clients.enable",
+    "sessions.list",
+    "sessions.create",
+    "sessions.read",
+    "sessions.send",
+    "sessions.prepare"
+  ],
+  "transport": "loopback-http-bearer",
+  "agents": [
+    {
+      "id": "dsh",
+      "name": "DeepSeek Harness",
+      "icon": "dsh",
+      "provider": "deepseek",
+      "surface": "desktop",
+      "vendor": "DeepSeek",
+      "createRequiresMessage": false
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "icon": "codex",
+      "provider": "codex",
+      "surface": "desktop",
+      "vendor": "OpenAI",
+      "createRequiresMessage": false
+    },
+    {
+      "id": "claude",
+      "name": "Claude Desktop",
+      "icon": "claude",
+      "provider": "claude",
+      "surface": "desktop",
+      "vendor": "Anthropic",
+      "createRequiresMessage": true
+    },
+    {
+      "id": "codex-cli",
+      "name": "Codex CLI",
+      "icon": "codex",
+      "provider": "codex",
+      "surface": "cli",
+      "vendor": "OpenAI",
+      "createRequiresMessage": false
+    },
+    {
+      "id": "claude-cli",
+      "name": "Claude Code",
+      "icon": "claude",
+      "provider": "claude",
+      "surface": "cli",
+      "vendor": "Anthropic",
+      "createRequiresMessage": true
+    }
+  ]
+}

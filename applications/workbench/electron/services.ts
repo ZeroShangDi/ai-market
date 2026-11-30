@@ -29,17 +29,26 @@ export interface LinkHandle {
   state: ServiceState;
   token: string;
   ready: Promise<void>;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 export interface HubHandle {
   state: ServiceState;
   token: string;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 function exists(file: string): boolean {
   return fs.existsSync(file);
+}
+
+function stopChild(child?: ChildProcess): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { child.kill('SIGKILL'); }, 5000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+    child.kill('SIGTERM');
+  });
 }
 
 function firstLine(text: string): string {
@@ -80,7 +89,7 @@ export function startAgentLink(
     state: { status: 'not-started' },
     token,
     ready: new Promise<void>((resolve) => { resolveReady = resolve; }),
-    stop() { child?.kill('SIGTERM'); }
+    stop() { return stopChild(child); }
   };
 
   if (!exists(entry) || !exists(path.join(repoRoot, 'servers', 'agent-link', 'dist', 'index.js'))) {
@@ -120,7 +129,7 @@ export function startAgentLink(
           baseUrl?: string; altBaseUrl?: string; instance?: string; code?: string;
           expiresAt?: number; payload?: string; qr?: string;
           agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
-          paired?: boolean;
+                  paired?: boolean;
           device?: { name: string; pairedAt: number } | null;
         };
         handle.state = {
@@ -174,14 +183,14 @@ export function startAgentLink(
 export interface VoiceHandle {
   state: ServiceState;
   token: string;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string } = {}): VoiceHandle {
   const python = process.env.VOICE_PYTHON || path.join(repoRoot, 'servers', 'voice', '.venv', 'bin', 'python');
   const token = randomBytes(24).toString('base64url');
   let child: ChildProcess | undefined;
-  const handle: VoiceHandle = { state: { status: 'not-started' }, token, stop() { child?.kill('SIGTERM'); } };
+  const handle: VoiceHandle = { state: { status: 'not-started' }, token, stop() { return stopChild(child); } };
   if (!exists(python)) {
     handle.state = { status: 'missing', detail: 'servers/voice/.venv 未安装' };
     return handle;
@@ -234,6 +243,7 @@ export function startHub(
     token?: string;
     agents?: unknown[];
     desktopName?: string;
+    controller?: { endpoint: string; token: string };
     cmb?: { baseUrl?: string; cookie?: string; csrf?: string; project?: string };
   } = {}
 ): HubHandle {
@@ -243,7 +253,7 @@ export function startHub(
   const handle: HubHandle = {
     state: { status: 'not-started' },
     token,
-    stop() { child?.kill('SIGTERM'); }
+    stop() { return stopChild(child); }
   };
 
   if (!exists(entry)) {
@@ -264,6 +274,10 @@ export function startHub(
     env.HUB_LLM_URL = model.url;
     env.HUB_LLM_API_KEY = model.key;
     env.HUB_LLM_MODEL = model.model;
+  }
+  if (options.controller) {
+    env.CMB_CONTROLLER_URL = options.controller.endpoint;
+    env.CMB_CONTROLLER_TOKEN = options.controller.token;
   }
   if (options.agents) env.HUB_AGENTS = JSON.stringify(options.agents);
   if (options.desktopName) env.HUB_DESKTOP_NAME = options.desktopName;

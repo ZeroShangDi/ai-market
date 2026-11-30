@@ -41,6 +41,10 @@ export class ChatService {
 
   async handle(message: IncomingMessage): Promise<void> {
     if (message.direction !== 'in') return;
+    if (message.agent && !this.agents.has(message.agent)) {
+      await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
+      return;
+    }
     const type = message.type || 'text';
     const text = message.text.trim();
     let attachments: DialogueAttachment[] = [];

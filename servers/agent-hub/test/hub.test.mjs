@@ -34,3 +34,39 @@ test('health is public and task API requires host token', async () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('agent visibility updates are authenticated and allow hiding every agent', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-config-'));
+  let agents = [{ id: 'codex', name: 'Codex' }];
+  const hub = createHubServer({ dataDir, hostToken: 'test-controller-token', port: 0, agents: () => agents, configureAgents: async value => { agents = value; } });
+  const { baseUrl } = await hub.start();
+  try {
+    assert.equal((await fetch(`${baseUrl}/api/host/agents`, { method: 'POST', body: '{"agents":[]}' })).status, 401);
+    const headers = { Authorization: 'Bearer test-controller-token', 'Content-Type': 'application/json' };
+    assert.equal((await fetch(`${baseUrl}/api/host/agents`, { method: 'POST', headers, body: '{"agents":[]}' })).status, 200);
+    assert.deepEqual((await (await fetch(`${baseUrl}/health`)).json()).agents, []);
+    assert.equal((await fetch(`${baseUrl}/api/host/agents`, { method: 'POST', headers, body: '{"agents":[{"id":"../bad"}]}' })).status, 400);
+  } finally { await hub.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('test execution and report reads require host authentication', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tests-api-'));
+  let calls = 0;
+  const report = { id: '12345678-1234-1234-1234-123456789012', status: 'running' };
+  const hub = createHubServer({ dataDir, hostToken: 'test-host-token', port: 0, agentTests: {
+    start: (agentId, workspace) => { calls++; assert.equal(agentId, 'test-agent'); assert.equal(workspace, '/workspace'); return report; },
+    get: id => id === report.id ? report : undefined
+  } });
+  const { baseUrl } = await hub.start();
+  try {
+    const body = JSON.stringify({ agentId: 'test-agent', workspace: '/workspace' });
+    assert.equal((await fetch(`${baseUrl}/api/host/agent-tests`, { method: 'POST', body })).status, 401);
+    assert.equal(calls, 0);
+    const headers = { Authorization: 'Bearer test-host-token', 'Content-Type': 'application/json' };
+    assert.equal((await fetch(`${baseUrl}/api/host/agent-tests`, { method: 'POST', headers, body })).status, 202);
+    assert.equal(calls, 1);
+    assert.equal((await fetch(`${baseUrl}/api/host/agent-tests/${report.id}`)).status, 401);
+    assert.equal((await (await fetch(`${baseUrl}/api/host/agent-tests/${report.id}`, { headers })).json()).id, report.id);
+    assert.equal((await fetch(`${baseUrl}/api/host/agent-tests`, { method: 'POST', headers, body: '{"agentId":"../bad","workspace":"/workspace"}' })).status, 400);
+  } finally { await hub.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
+});
