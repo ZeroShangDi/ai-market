@@ -28,6 +28,8 @@ def issue_ticket(secret: str, claims: dict, now: int | None = None) -> str:
         "exp": issued + 45,
         "nonce": str(uuid.uuid4()),
     }
+    if claims.get("agent"):
+        payload["agent"] = str(claims["agent"])[:40]
     if claims.get("character"):
         payload["character"] = str(claims["character"])
     body = _b64(json.dumps(payload, separators=(",", ":")).encode())

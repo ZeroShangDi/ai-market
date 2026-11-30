@@ -12,3 +12,8 @@ export function openInlineVoice(url: string, callback: (event: string) => void) 
 export function closeVoice() {
   native.closeVoice();
 }
+
+/** Controls the active inline call through the same managed native surface. */
+export function controlVoice(control: { muted?: boolean; speaker?: boolean }) {
+  native.deliverTask(JSON.stringify({ type: 'call-control', ...control }));
+}

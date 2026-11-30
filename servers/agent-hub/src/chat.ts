@@ -30,10 +30,10 @@ export class ChatService {
     return this.router ? this.router.route(turn) : null;
   }
 
-  async voiceTurn(text: string): Promise<string> {
+  async voiceTurn(text: string, agentId?: string): Promise<string> {
     const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [] };
     const route = this.router ? await this.router.route(turn) : null;
-    const entry = this.agents.get();
+    const entry = this.agents.get(agentId);
     const backend = route?.target === 'agent' && entry.agent ? entry.agent : entry.dialogue;
     const answer = await backend.reply(`[语音] ${text}`, [], { fromVoice: true, needsSearch: route?.needsSearch, needsTask: route?.needsTask });
     return cleanForSpeech(answer);

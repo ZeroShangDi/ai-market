@@ -593,11 +593,15 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const pairing = auth(req);
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!voiceUrl || !voiceHostToken) return json(res, 503, { ok: false, error: 'VOICE_NOT_CONFIGURED' });
+      const input = await readBody(req);
+      const selected = typeof input.agent === 'string' ? input.agent : defaultAgent();
+      if (!agents.some(item => item.id === selected && item.state !== 'stopped' && item.state !== 'error')) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
       try {
         const response = await fetch(`${voiceUrl.replace(/\/$/, '')}/session`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${voiceHostToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tenant: '0', user: '0', device: '0' })
+          body: JSON.stringify({ tenant: '0', user: '0', device: '0', agent: selected }),
+          signal: AbortSignal.timeout(12000)
         });
         const body = await response.json() as { ticket?: string };
         if (!response.ok || !body.ticket) throw new Error(`voice ${response.status}`);

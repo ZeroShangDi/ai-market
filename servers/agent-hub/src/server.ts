@@ -12,7 +12,7 @@ interface HubOptions {
   host?: string;
   port?: number;
   version?: string;
-  voiceTurn?: (text: string) => Promise<string>;
+  voiceTurn?: (text: string, agentId?: string) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
   agents?: () => unknown[];
@@ -135,10 +135,10 @@ export function createHubServer(options: HubOptions) {
       if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!options.voiceTurn) return json(res, 503, { ok: false, error: 'VOICE_TURN_UNAVAILABLE' });
       try {
-        const body = await readBody(req) as { text?: string };
+        const body = await readBody(req) as { text?: string; agent?: string };
         const text = String(body.text || '').trim();
         if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
-        return json(res, 200, { ok: true, text: await options.voiceTurn(text) });
+        return json(res, 200, { ok: true, text: await options.voiceTurn(text, body.agent) });
       } catch (error: any) {
         return json(res, 502, { ok: false, error: error.message || 'VOICE_TURN_FAILED' });
       }

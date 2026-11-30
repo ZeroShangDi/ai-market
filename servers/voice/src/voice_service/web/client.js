@@ -1,94 +1,86 @@
 (() => {
-  const params = new URLSearchParams(location.search);
-  const ticket = params.get('ticket') || '';
+  const ticket = new URLSearchParams(location.search).get('ticket') || '';
   if (ticket) history.replaceState(null, '', location.pathname);
-  const orb = document.getElementById('orb');
   const label = document.getElementById('state');
   const bridge = window.PortableVoice || {};
-  const state = (value) => { try { bridge.state && bridge.state(value); } catch (_) {} };
-  const activity = (value) => { try { bridge.activity && bridge.activity(value); } catch (_) {} };
-  const transcript = (role, text) => { try { bridge.transcript && bridge.transcript(role, text); } catch (_) {} };
-
-  if (!ticket) { label.textContent = '缺少语音票据'; state('error'); return; }
-
-  let pc;
-  let stream;
-  let audio;
+  const state = value => { try { bridge.state?.(value); } catch (_) {} };
+  const activity = value => { try { bridge.activity?.(value); } catch (_) {} };
+  let pc, stream, audio, timer;
   let closed = false;
-
   const close = () => {
     if (closed) return;
     closed = true;
-    try { stream && stream.getTracks().forEach((track) => track.stop()); } catch (_) {}
-    try { pc && pc.close(); } catch (_) {}
-    try { audio && audio.pause(); audio && audio.remove(); } catch (_) {}
+    clearTimeout(timer);
+    stream?.getTracks().forEach(track => track.stop());
+    pc?.close();
+    if (audio) { audio.pause(); audio.srcObject = null; audio.remove(); }
     state('closed');
   };
+  const fail = () => { label.textContent = '连接失败'; state('error'); close(); };
   window.addEventListener('pagehide', close, { once: true });
-
-  async function start() {
-    const guard = setTimeout(() => {
-      if (!closed) {
-        label.textContent = '等待麦克风权限…';
-        state('error');
-        close();
-      }
-    }, 12000);
+  window.portableHost = payload => {
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
+      const control = JSON.parse(payload);
+      if (control.type !== 'call-control' || closed) return;
+      if (typeof control.muted === 'boolean') stream?.getAudioTracks().forEach(track => { track.enabled = !control.muted; });
+    } catch (_) {}
+  };
+  const message = event => {
+    try {
+      const envelope = JSON.parse(event.data);
+      const payload = envelope.type === 'app-message' ? envelope.data : envelope;
+      if (payload.type === 'transcript' && ['user', 'assistant'].includes(payload.role) && typeof payload.text === 'string') {
+        bridge.transcript?.(payload.role, payload.text.slice(0, 6000));
+      } else if (payload.type === 'voice') {
+        if (payload.state === 'error') { fail(); return; }
+        if (payload.state === 'warning') bridge.task?.(JSON.stringify({ type: 'voice', state: 'warning' }));
+        if (['listening', 'thinking', 'speaking', 'working'].includes(payload.state)) activity(payload.state);
+      }
+    } catch (_) {}
+  };
+  if (!ticket) { fail(); return; }
+  async function start() {
+    timer = setTimeout(fail, 30000);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (closed) { stream.getTracks().forEach(track => track.stop()); return; }
       pc = new RTCPeerConnection({ iceServers: [] });
-      window.__pc = pc;
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      stream.getTracks().forEach(track => pc.addTrack(track, stream));
       audio = new Audio();
       audio.autoplay = true;
-      audio.muted = false;
-      audio.volume = 1;
       audio.setAttribute('playsinline', '');
-      audio.style.display = 'none';
       document.body.appendChild(audio);
-      pc.ontrack = (event) => {
-        audio.srcObject = event.streams[0];
-        void audio.play().catch((error) => console.error('audio play failed', error));
+      pc.ontrack = event => {
+        audio.srcObject = event.streams[0] || new MediaStream([event.track]);
+        void audio.play().catch(fail);
       };
       pc.onconnectionstatechange = () => {
-        if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
-          label.textContent = '连接已断开';
-          close();
-        }
+        if (closed) return;
+        if (pc.connectionState === 'connected') {
+          clearTimeout(timer);
+          label.textContent = '已连接'; activity('listening'); state('connected');
+        } else if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) fail();
       };
-      pc.createDataChannel('chat');
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      if (pc.iceGatheringState !== 'complete') {
-        await new Promise((resolve) => {
-          const deadline = setTimeout(resolve, 8000);
-          pc.addEventListener('icegatheringstatechange', () => {
-            if (pc.iceGatheringState === 'complete') { clearTimeout(deadline); resolve(); }
-          });
+      const channel = pc.createDataChannel('chat');
+      channel.onmessage = message;
+      pc.ondatachannel = event => { event.channel.onmessage = message; };
+      await pc.setLocalDescription(await pc.createOffer());
+      if (pc.iceGatheringState !== 'complete') await new Promise(resolve => {
+        const deadline = setTimeout(resolve, 8000);
+        pc.addEventListener('icegatheringstatechange', () => {
+          if (pc.iceGatheringState === 'complete') { clearTimeout(deadline); resolve(); }
         });
-      }
-      clearTimeout(guard);
-      const response = await fetch('/offer', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp })
       });
-      if (!response.ok) throw new Error(`offer ${response.status}`);
+      if (closed) return;
+      const response = await fetch('/offer', {
+        method: 'POST', headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }),
+        signal: AbortSignal.timeout(20000)
+      });
+      if (!response.ok) throw new Error('offer failed');
       const answer = await response.json();
-      await pc.setRemoteDescription(answer);
-      label.textContent = '已连接';
-      activity('listening');
-      state('connected');
-    } catch (error) {
-      clearTimeout(guard);
-      label.textContent = '连接失败';
-      console.error(error);
-      state('error');
-      close();
-    }
+      if (!closed) await pc.setRemoteDescription(answer);
+    } catch (_) { if (!closed) fail(); }
   }
-
   start();
 })();

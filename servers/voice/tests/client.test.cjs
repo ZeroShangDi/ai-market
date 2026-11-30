@@ -1,0 +1,46 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const source = fs.readFileSync(require('node:path').join(__dirname, '../src/voice_service/web/client.js'), 'utf8');
+
+test('call connects only after media connection, forwards transcripts and mutes capture', async () => {
+  const states = [], transcripts = [], activities = [];
+  const track = { enabled: true, stop() { this.stopped = true; } };
+  let peer, pagehide;
+  class Peer {
+    constructor() { peer = this; this.iceGatheringState = 'complete'; }
+    addTrack() {}
+    createDataChannel() { return this.channel = {}; }
+    async createOffer() { return { type: 'offer', sdp: 'test' }; }
+    async setLocalDescription(value) { this.localDescription = value; }
+    async setRemoteDescription() { this.answerReceived = true; }
+    close() { this.connectionState = 'closed'; this.onconnectionstatechange?.(); }
+  }
+  const window = {
+    PortableVoice: { state: value => states.push(value), transcript: (role, text) => transcripts.push({ role, text }), activity: value => activities.push(value) },
+    addEventListener: (_event, handler) => { pagehide = handler; }
+  };
+  vm.runInNewContext(source, {
+    window, location: { search: '?ticket=one-use', pathname: '/' }, history: { replaceState() {} }, URLSearchParams,
+    document: { getElementById: () => ({}), body: { appendChild() {} } },
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } },
+    Audio: class { setAttribute() {} pause() {} remove() {} }, RTCPeerConnection: Peer,
+    fetch: async () => ({ ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) }),
+    AbortSignal, setTimeout, clearTimeout
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(peer.answerReceived, true);
+  assert.deepEqual(states, []);
+  peer.connectionState = 'connected'; peer.onconnectionstatechange();
+  assert.deepEqual(states, ['connected']);
+  peer.channel.onmessage({ data: JSON.stringify({ type: 'transcript', role: 'assistant', text: '实际回复' }) });
+  assert.deepEqual(transcripts, [{ role: 'assistant', text: '实际回复' }]);
+  window.portableHost(JSON.stringify({ type: 'call-control', muted: true }));
+  assert.equal(track.enabled, false);
+  window.portableHost(JSON.stringify({ type: 'call-control', muted: false }));
+  assert.equal(track.enabled, true);
+  pagehide();
+  assert.equal(track.stopped, true);
+  assert.deepEqual(states, ['connected', 'closed']);
+});

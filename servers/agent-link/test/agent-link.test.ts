@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createPhoneLink, type PhoneLink } from '../src/index.js';
@@ -246,4 +247,38 @@ describe('agent-link 多 Agent（一条链路）', () => {
     const again = await link.start();
     expect(again.instance).toBe(instance);
   });
+  it('语音票据保留选定 Agent，拒绝未认证及已停用入口', async () => {
+    let received: any;
+    const voice = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      received = { body: JSON.parse(raw), authorization: req.headers.authorization };
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ticket: 'signed-call-ticket' }));
+    });
+    await new Promise<void>(resolve => voice.listen(0, '127.0.0.1', resolve));
+    const address = voice.address() as { port: number };
+    await link.stop();
+    link = createPhoneLink({ dataDir, port: 0, host: '127.0.0.1',
+      voiceUrl: `http://127.0.0.1:${address.port}`, voiceHostToken: 'host-secret-test-only',
+      agents: [{ id: 'dsh', name: 'DSH', icon: 'dsh' }, { id: 'codex', name: 'Codex', icon: 'codex' }, { id: 'disabled', name: 'Disabled', icon: 'codex', state: 'stopped' }]
+    });
+    started = await link.start();
+    try {
+      const call = (agent: string, authenticated = true) => fetch(`${started.baseUrl}/api/voice/session`, {
+        method: 'POST', headers: authenticated ? headers() : { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent })
+      });
+      expect((await call('codex', false)).status).toBe(401);
+      expect((await call('removed')).status).toBe(409);
+      expect((await call('disabled')).status).toBe(409);
+      expect(received).toBeUndefined();
+      const response = await call('codex');
+      expect(response.status).toBe(200);
+      expect(received.body.agent).toBe('codex');
+      expect(received.authorization).toBe('Bearer host-secret-test-only');
+      expect((await response.json()).url).toContain('ticket=signed-call-ticket');
+    } finally { await new Promise<void>(resolve => voice.close(() => resolve())); }
+  });
+
 });

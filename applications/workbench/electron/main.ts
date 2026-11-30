@@ -31,7 +31,7 @@ const ASSETS = path.join(ROOT, 'assets');
 function resolveVoicePublicUrl(): string {
   if (settings?.network.voicePublicUrl) return settings.network.voicePublicUrl;
   if (process.env.VOICE_PUBLIC_URL) return process.env.VOICE_PUBLIC_URL;
-  const port = process.env.VOICE_PORT || '48093';
+  const port = process.env.VOICE_PORT || String(settings.voice.port);
   try {
     const status = JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 5000 }));
     const dns = String(status?.Self?.DNSName || '').replace(/\.$/, '');
@@ -91,7 +91,7 @@ async function startAll(): Promise<void> {
     debug('startAll begin');
     startFailure = '';
     if (process.env.WORKBENCH_SKIP_SERVICES === '1') return;
-    process.env.VOICE_PUBLIC_URL = resolveVoicePublicUrl();
+    const voicePublicUrl = resolveVoicePublicUrl();
     controller = await startController(repoRoot, () => {
       for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:info-changed', info());
     });
@@ -107,14 +107,14 @@ async function startAll(): Promise<void> {
     currentHubToken = hubToken;
     const hubPort = 34200;
     if (settings.voice.enabled && process.env.WORKBENCH_SKIP_VOICE !== '1') {
-      voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken });
+      voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken, settings: settings.voice });
     }
     debug('voice started, starting link');
     const linkDataDir = process.env.WORKBENCH_LINK_DATA_DIR || path.join(app.getPath('userData'), 'agent-link');
     try { fs.mkdirSync(linkDataDir, { recursive: true, mode: 0o700 }); } catch { /* 由服务自己报错 */ }
     link = startAgentLink(
       repoRoot,
-      { url: process.env.VOICE_PUBLIC_URL, token: voice?.token },
+      { url: voicePublicUrl, token: voice?.token },
       {
         onBindingChanged: (state) => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:link-changed', state); },
         port: settings.network.port,
@@ -131,7 +131,7 @@ async function startAll(): Promise<void> {
       repoRoot,
       link,
       settings.model,
-      { url: process.env.VOICE_PUBLIC_URL, token: voice?.token },
+      { url: voicePublicUrl, token: voice?.token },
       {
         port: hubPort,
         token: hubToken,

@@ -236,6 +236,8 @@ def create_app():
             "user": str(body.get("user", "0")),
             "device": str(body.get("device", "0")),
         }
+        if body.get("agent"):
+            identity["agent"] = str(body["agent"])[:40]
         if body.get("character"):
             identity["character"] = str(body["character"])
         token = issue_ticket(secret, identity)
@@ -275,7 +277,7 @@ def create_app():
             from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
             from pipecat.workers.runner import WorkerRunner
             from pipecat.frames.frames import TTSSpeakFrame
-            from .pipeline import build_pipeline, build_transport_only
+            from .pipeline import build_pipeline
 
             connection = SmallWebRTCConnection()
             try:
@@ -287,8 +289,9 @@ def create_app():
                 worker = build_pipeline(connection, identity)
                 active_workers.add(worker)
             except Exception as error:
-                logging.getLogger(__name__).exception("voice_pipeline_unavailable error=%s", error)
-                worker = build_transport_only(connection)
+                logging.getLogger(__name__).warning("voice_pipeline_unavailable error_type=%s", type(error).__name__)
+                await connection.disconnect()
+                raise HTTPException(503, "语音识别或播报服务未就绪") from None
 
             async def run():
                 try:

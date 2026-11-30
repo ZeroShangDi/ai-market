@@ -79,3 +79,19 @@ test('same link routes to the agent named on the message', async () => {
   assert.equal(registry.get('codex').name, 'Codex');
   assert.deepEqual(registry.list().map((item) => item.id), ['dsh', 'codex']);
 });
+
+test('voice keeps the selected agent and shares its existing chat dialogue', async () => {
+  const calls = [];
+  const backend = id => ({ name: id, reply: async text => { calls.push({ id, text }); return `${id}回复`; } });
+  const registry = new AgentRegistry(['dsh', 'codex'].map(id => {
+    const dialogue = backend(id);
+    return { id, name: id, icon: id, dialogue, agent: dialogue };
+  }));
+  const chat = new ChatService(registry);
+  chat.attach({ send: async () => {} });
+  await chat.handle(message('已有聊天', 'text', 'codex'));
+  assert.equal(await chat.voiceTurn('继续这个话题', 'codex'), 'codex回复');
+  assert.deepEqual(calls.map(item => item.id), ['codex', 'codex']);
+  await assert.rejects(chat.voiceTurn('不能转发到其他 Agent', 'removed'), /停用或不存在/);
+  assert.equal(calls.length, 2);
+});

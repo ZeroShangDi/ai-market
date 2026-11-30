@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import type { ModelSettings } from './settings';
+import type { ModelSettings, VoiceSettings } from './settings';
 
 export interface PairInfo {
   qr: string;
@@ -197,7 +197,25 @@ export interface VoiceHandle {
   stop(): Promise<void>;
 }
 
-export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string } = {}): VoiceHandle {
+export function voiceProviderEnvironment(repoRoot: string, settings: VoiceSettings | undefined, configured: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const result = { ...configured };
+  if (settings?.stt === 'local-qwen' || settings?.stt === 'local-whisper') {
+    const protocol = settings.stt;
+    result.VOICE_STT_MODEL = configured.VOICE_STT_PROTOCOL === protocol && configured.VOICE_STT_MODEL
+      ? configured.VOICE_STT_MODEL : path.join(repoRoot, 'servers', 'voice', '.models', protocol === 'local-qwen' ? 'qwen-asr' : 'whisper-small');
+    result.VOICE_STT_PROTOCOL = protocol;
+  } else if (settings?.stt === 'cloud' && result.VOICE_STT_PROTOCOL?.startsWith('local-')) {
+    result.VOICE_STT_PROTOCOL = 'openai-http';
+    delete result.VOICE_STT_MODEL;
+  }
+  if (settings?.tts === 'local-qwen') {
+    result.VOICE_TTS_BACKEND = 'local-qwen';
+    result.VOICE_TTS_MODEL_PATH ||= path.join(repoRoot, 'servers', 'voice', '.models', 'qwen-tts');
+  } else if (settings?.tts === 'cloud') result.VOICE_TTS_BACKEND = 'http';
+  return result;
+}
+
+export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string; settings?: VoiceSettings } = {}): VoiceHandle {
   const python = process.env.VOICE_PYTHON || path.join(repoRoot, 'servers', 'voice', '.venv', 'bin', 'python');
   const token = randomBytes(24).toString('base64url');
   let child: ChildProcess | undefined;
@@ -208,17 +226,17 @@ export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToke
   }
   const cert = process.env.VOICE_TLS_CERT || path.join(repoRoot, 'servers', 'voice', '.local', 'cert.pem');
   const key = process.env.VOICE_TLS_KEY || path.join(repoRoot, 'servers', 'voice', '.local', 'key.pem');
-  const providerEnv = readEnvFile(process.env.VOICE_ENV_FILE || path.join(repoRoot, 'servers', 'voice', '.env'));
+  const providerEnv = voiceProviderEnvironment(repoRoot, options.settings, { ...readEnvFile(process.env.VOICE_ENV_FILE || path.join(repoRoot, 'servers', 'voice', '.env')), ...process.env });
+  const port = process.env.VOICE_PORT || String(options.settings?.port || 48093);
   child = spawn(python, ['-m', 'voice_service.server'], {
     cwd: path.join(repoRoot, 'servers', 'voice'),
     env: {
       ...providerEnv,
-      ...process.env,
       PYTHONPATH: path.join(repoRoot, 'servers', 'voice', 'src'),
       VOICE_TICKET_SECRET: process.env.VOICE_TICKET_SECRET || randomBytes(32).toString('hex'),
       VOICE_HOST_TOKEN: token,
       VOICE_BIND_HOST: '0.0.0.0',
-      VOICE_PORT: process.env.VOICE_PORT || '48093',
+      VOICE_PORT: port,
       ...(options.hubUrl && options.hubToken ? { VOICE_HUB_URL: options.hubUrl, VOICE_HUB_TOKEN: options.hubToken } : {}),
       ...(exists(cert) && exists(key) ? { VOICE_TLS_CERT: cert, VOICE_TLS_KEY: key } : {})
     },
@@ -228,14 +246,14 @@ export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToke
   child.stdout?.on('data', (chunk: Buffer) => {
     const text = chunk.toString('utf8');
     if (text.includes('Uvicorn running') || text.includes('Application startup complete')) {
-      handle.state = { status: 'running', endpoint: `port ${process.env.VOICE_PORT || '48093'}` };
+      handle.state = { status: 'running', endpoint: `port ${port}` };
     }
   });
   child.stderr?.on('data', (chunk: Buffer) => {
     const text = chunk.toString('utf8');
     try { fs.appendFileSync('/tmp/ai-market-voice.log', text); } catch { /* best effort */ }
     if (/Uvicorn running|Application startup complete/.test(text)) {
-      handle.state = { status: 'running', endpoint: `port ${process.env.VOICE_PORT || '48093'}` };
+      handle.state = { status: 'running', endpoint: `port ${port}` };
     }
   });
   child.on('exit', (code) => {

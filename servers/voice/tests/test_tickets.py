@@ -28,6 +28,17 @@ class TicketTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_ticket(token, SECRET, {}, now=1100)
 
+    def test_agent_is_bound_into_the_signed_call_ticket(self):
+        token = issue_ticket(SECRET, {"tenant": "0", "user": "0", "device": "0", "agent": "codex"})
+        self.assertEqual(verify_ticket(token, SECRET, {})["agent"], "codex")
+        body, signature = token.split(".")
+        import base64, json
+        claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        claims["agent"] = "claude"
+        forged = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + "." + signature
+        with self.assertRaises(ValueError):
+            verify_ticket(forged, SECRET, {})
+
     def test_character_is_optional_claim(self):
         token = issue_ticket(SECRET, {"tenant": "1", "user": "2", "device": "3", "character": "whale-1"})
         claims = verify_ticket(token, SECRET, {})

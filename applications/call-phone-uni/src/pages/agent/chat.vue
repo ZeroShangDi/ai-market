@@ -27,6 +27,9 @@
         </view>
 
         <view class="actions">
+          <view v-if="remote" class="action" role="button" aria-label="语音通话" @tap="startCall">
+            <ChatIcon name="phone" :size="20" color="#1a1f2e" />
+          </view>
           <view class="action" role="button" aria-label="更多" @tap="openMenu">
             <ChatIcon name="more" :size="20" color="#1a1f2e" />
           </view>
@@ -505,6 +508,12 @@ function insertEmoji(emoji: string) {
 
 function deleteEmoji() {
   draft.value = draft.value.slice(0, -1);
+}
+
+function startCall() {
+  if (!remote.value) return;
+  closePanels();
+  uni.navigateTo({ url: `/pages/call/voice?agentId=${encodeURIComponent(remote.value.agentId)}&name=${encodeURIComponent(peer.value.name)}` });
 }
 
 function toggleVoice() {

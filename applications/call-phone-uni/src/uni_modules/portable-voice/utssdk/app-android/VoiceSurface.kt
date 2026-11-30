@@ -15,7 +15,14 @@ object VoiceSurface {
     private var dialog: Dialog? = null
     private var appBrowser: VoiceBrowser? = null
     internal val hasAppSurface: Boolean get() = appBrowser != null
-    @JvmStatic fun deliver(payload: String) { main.post { (VoiceDesktopService.instance?.let { it.deliver(payload); true } ?: false).let { if (!it) appBrowser?.deliver(payload) } } }
+    @JvmStatic fun deliver(payload: String) { main.post {
+        if (InlineVoice.running) {
+            InlineVoice.deliver(payload)
+            return@post
+        }
+        val desktop = VoiceDesktopService.instance
+        if (desktop != null) desktop.deliver(payload) else appBrowser?.deliver(payload)
+    } }
     private var desktopContext: android.content.Context? = null
     private var desktopCallback: ((String) -> Unit)? = null
     internal var pendingAddress: String? = null

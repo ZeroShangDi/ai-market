@@ -22,14 +22,14 @@
 
     <view class="bottom">
       <view v-if="!incoming" class="controls">
-        <view class="ctrl" @tap="muted = !muted">
+        <view class="ctrl" @tap="toggleMute">
           <view class="ctrl-btn" :class="{ on: muted }">
             <ChatIcon :name="muted ? 'mic' : 'mute'" :size="26" :color="muted ? '#1a1f2e' : '#fff'" />
           </view>
           <text class="ctrl-label">{{ muted ? '取消静音' : '静音' }}</text>
         </view>
 
-        <view class="ctrl" @tap="speaker = !speaker">
+        <view class="ctrl" @tap="toggleSpeaker">
           <view class="ctrl-btn" :class="{ on: speaker }">
             <ChatIcon name="speaker" :size="26" :color="speaker ? '#1a1f2e' : '#fff'" />
           </view>
@@ -58,10 +58,10 @@
 
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
-import { onLoad } from '@dcloudio/uni-app';
+import { onHide, onLoad } from '@dcloudio/uni-app';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
-import { closeVoice, openInlineVoice } from '@/modules/voice/native-agent';
+import { closeVoice, controlVoice, openInlineVoice } from '@/modules/voice/native-agent';
 import { AgentLinkError, findBinding, requestVoiceSession } from '@/services/agent-link';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 
@@ -73,6 +73,9 @@ const speaker = ref(true);
 const seconds = ref(0);
 const errorText = ref('');
 const transcript = ref('');
+const activity = ref('');
+let ended = false;
+let connectionTimer: ReturnType<typeof setTimeout> | undefined;
 
 let tickTimer: ReturnType<typeof setInterval> | undefined;
 let h5pc: RTCPeerConnection | undefined;
@@ -81,7 +84,7 @@ let h5audio: HTMLAudioElement | undefined;
 
 const statusLabel = computed(() => {
   if (errorText.value) return errorText.value;
-  if (connected.value) return clock(seconds.value);
+  if (connected.value) return `${activity.value || '通话中'} · ${clock(seconds.value)}`;
   return incoming.value ? '邀请你语音通话…' : '正在呼叫…';
 });
 
@@ -100,7 +103,10 @@ onLoad(async (options = {}) => {
   }
   try {
     await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
+    if (ended) return;
     const session = await requestVoiceSession(binding);
+    if (ended) return;
+    connectionTimer = setTimeout(() => failCall('连接超时，请检查电脑与网络'), 30000);
 
     // #ifdef H5
     await startH5Call(session.url);
@@ -110,14 +116,16 @@ onLoad(async (options = {}) => {
     openInlineVoice(session.url, (event) => {
       if (event.startsWith('{')) {
         try {
-          const payload = JSON.parse(event) as { type?: string; text?: string; role?: string };
+          const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; state?: string };
+          if (payload.type === 'voice' && payload.state === 'warning') activity.value = '这次未能处理，请再说一次';
+          if (payload.type === 'activity') activity.value = payload.state === 'speaking' ? '正在回复' : payload.state === 'thinking' ? '正在思考' : '正在聆听';
           if (payload.type === 'transcript' && payload.text) transcript.value = payload.text;
           return;
         } catch {
           // fall through to connection events
         }
       }
-      if (event === 'connected' || event === 'opened') {
+      if (event === 'connected') {
         markConnected();
         return;
       }
@@ -126,24 +134,24 @@ onLoad(async (options = {}) => {
         return;
       }
       if (event === 'error') {
-        errorText.value = '语音连接失败，请检查 HTTPS 和麦克风权限';
-        closeVoice();
+        failCall('语音连接失败，请检查电脑语音服务和麦克风权限');
       }
     });
     // #endif
   } catch (error) {
-    errorText.value = error instanceof AgentLinkError && error.status === 503 ? '语音服务未配置' : '语音连接失败';
+    if (!ended) failCall(error instanceof AgentLinkError && error.status === 503 ? '电脑语音服务未就绪' : '语音连接失败，请检查电脑和网络');
   }
 });
 
-onUnmounted(() => {
-  clearInterval(tickTimer);
-  closeH5Call();
-  closeVoice();
-});
+onHide(() => hangup(false));
+onUnmounted(() => hangup(false));
 
 function markConnected() {
+  if (ended) return;
+  clearTimeout(connectionTimer);
   connected.value = true;
+  h5stream?.getAudioTracks().forEach(track => { track.enabled = !muted.value; });
+  controlVoice({ muted: muted.value, speaker: speaker.value });
   errorText.value = '';
   if (!tickTimer) tickTimer = setInterval(() => { seconds.value += 1; }, 1000);
 }
@@ -154,6 +162,7 @@ async function startH5Call(url: string) {
     const ticket = new URL(url).searchParams.get('ticket') || '';
     if (!ticket) throw new Error('missing ticket');
     h5stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (ended) { closeH5Call(); return; }
     h5pc = new RTCPeerConnection({ iceServers: [] });
     h5stream.getTracks().forEach((track) => h5pc!.addTrack(track, h5stream!));
     h5audio = new Audio();
@@ -164,19 +173,42 @@ async function startH5Call(url: string) {
         void h5audio.play().catch(() => {});
       }
     };
+    h5pc.onconnectionstatechange = () => {
+      if (ended || !h5pc) return;
+      if (h5pc.connectionState === 'connected') markConnected();
+      else if (['failed', 'closed', 'disconnected'].includes(h5pc.connectionState)) failCall('语音连接已断开');
+    };
+    const channel = h5pc.createDataChannel('chat');
+    channel.onmessage = event => {
+      try {
+        const envelope = JSON.parse(event.data);
+        const data = envelope.type === 'app-message' ? envelope.data : envelope;
+        if (data.type === 'transcript') transcript.value = data.text || '';
+        if (data.type === 'voice' && data.state === 'warning') activity.value = '这次未能处理，请再说一次';
+        if (data.type === 'voice' && data.state === 'error') failCall('电脑语音服务处理失败');
+      } catch {}
+    };
     const offer = await h5pc.createOffer();
     await h5pc.setLocalDescription(offer);
+    if (h5pc.iceGatheringState !== 'complete') await new Promise(resolve => {
+      const timer = setTimeout(resolve, 8000);
+      h5pc!.addEventListener('icegatheringstatechange', () => {
+        if (h5pc?.iceGatheringState === 'complete') { clearTimeout(timer); resolve(undefined); }
+      });
+    });
+    if (ended || !h5pc) return;
     const response = await fetch(`${base}/offer`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'offer', sdp: h5pc.localDescription?.sdp || '' })
     });
     if (!response.ok) throw new Error(`offer ${response.status}`);
-    await h5pc.setRemoteDescription(await response.json());
-    markConnected();
+    const answer = await response.json();
+    if (ended || !h5pc) return;
+    await h5pc.setRemoteDescription(answer);
   } catch {
-    errorText.value = '语音连接失败，请检查麦克风权限';
-    closeH5Call();
+    if (ended) return;
+    failCall('语音连接失败，请检查麦克风权限');
   }
 }
 
@@ -192,6 +224,28 @@ function closeH5Call() {
   h5audio = undefined;
 }
 
+function failCall(message: string) {
+  errorText.value = message;
+  hangup(false);
+}
+
+function toggleMute() {
+  muted.value = !muted.value;
+  h5stream?.getAudioTracks().forEach(track => { track.enabled = !muted.value; });
+  controlVoice({ muted: muted.value });
+}
+
+function toggleSpeaker() {
+  // #ifdef H5
+  uni.showToast({ title: '请使用设备的音频输出设置', icon: 'none' });
+  return;
+  // #endif
+  // #ifndef H5
+  speaker.value = !speaker.value;
+  controlVoice({ speaker: speaker.value });
+  // #endif
+}
+
 function accept() {
   incoming.value = false;
   errorText.value = '当前版本不支持接听来电';
@@ -202,6 +256,8 @@ function reject() {
 }
 
 function hangup(goBack = true) {
+  ended = true;
+  clearTimeout(connectionTimer);
   clearInterval(tickTimer);
   tickTimer = undefined;
   connected.value = false;

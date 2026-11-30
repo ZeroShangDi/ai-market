@@ -182,14 +182,12 @@ class StreamingPCMService(TTSService):
                          settings=TTSSettings(model=self.model, voice=self.voice, language=Language.ZH))
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
-        open('/tmp/voice-debug.log','a').write('tts_run chars='+str(len(text))+'\n')
         logging.getLogger(__name__).info("tts_run chars=%d", len(text))
         yield TTSStartedFrame(context_id=context_id)
         if self.local_model is not None:
             logging.getLogger(__name__).info("local_tts_start chars=%d", len(text))
             try:
                 for segment in speech_segments(text):
-                    open('/tmp/voice-debug.log','a').write('tts_before_generate\n')
                     results = self.local_model.generate(
                         text=segment,
                         ref_audio=self.local_reference,
@@ -203,22 +201,17 @@ class StreamingPCMService(TTSService):
                         max_tokens=768,
                     )
                     try:
-                        open('/tmp/voice-debug.log','a').write('tts_generator_created\n')
                         for result in results:
                             samples = np.asarray(result.audio).reshape(-1)
                             if not np.isfinite(samples).all():
                                 continue
                             pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
                             if pcm:
-                                energy=float(np.max(np.abs(samples)))
-                                open('/tmp/voice-debug.log','a').write('tts_chunk bytes='+str(len(pcm))+' max='+str(round(energy,4))+'\n')
                                 logging.getLogger(__name__).info("local_tts_chunk bytes=%d", len(pcm))
                                 yield TTSAudioRawFrame(pcm, self.sample_rate, 1, context_id=context_id)
                     finally:
-                        open('/tmp/voice-debug.log','a').write('tts_generator_done\n')
                         results.close()
             except Exception as error:
-                open('/tmp/voice-debug.log','a').write('tts_failed '+repr(error)+'\n')
                 logging.getLogger(__name__).warning("local_tts_failed error_type=%s", type(error).__name__)
                 yield ErrorFrame("语音合成失败，可以继续对话")
             finally:
