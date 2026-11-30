@@ -1,239 +1,205 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 
 export const STATE_LABELS = [
-  { id: 'idle', label: '待机', hint: '没在做事' },
-  { id: 'listening', label: '聆听', hint: '正在听你说话' },
-  { id: 'thinking', label: '思考', hint: '在想或查' },
-  { id: 'working', label: '工作', hint: '正在执行任务' },
-  { id: 'speaking', label: '说话', hint: '正在出声' },
-  { id: 'done', label: '完成', hint: '任务完成' },
-  { id: 'error', label: '出错', hint: '失败或需要处理' },
-  { id: 'rest', label: '休息', hint: '长时间空闲' }
+  { id: 'idle', label: '待机' }, { id: 'listening', label: '聆听' },
+  { id: 'thinking', label: '思考' }, { id: 'working', label: '工作' },
+  { id: 'speaking', label: '说话' }, { id: 'done', label: '完成' },
+  { id: 'error', label: '出错' }, { id: 'rest', label: '休息' }
 ] as const;
-
 export type StateId = (typeof STATE_LABELS)[number]['id'];
-
-const WHALE_STATES: Record<StateId, string> = {
-  idle: 'idle',
-  listening: 'a-c2d68dc892ec',
-  thinking: 'a-119643dbc33b',
-  working: 'a-fdfe67146856',
-  speaking: 'a-c4f9fb775fc2',
-  done: 'a-27eea788c037',
-  error: 'a-e2f75af4e38e',
-  rest: 'a-cf54999a72f4'
-};
-
-const ELF_STATES: Record<StateId, string> = {
-  idle: 'idle',
-  listening: 'look',
-  thinking: 'thinking',
-  working: 'busy',
-  speaking: 'wave',
-  done: 'celebrate',
-  error: 'sad',
-  rest: 'sleep'
-};
-
+type MediaMap = Record<string, string>;
+interface Builtin {
+  id: string; name: string; tags: string[]; avatar: string; media: MediaMap;
+  states: MediaMap; attribution: string; sourceUrl: string;
+}
 export interface CharacterProfile {
-  id: string;
-  name: string;
-  builtin: boolean;
-  version: number;
-  avatar: string;
-  poster: string;
-  persona: string;
-  skills: string;
+  id: string; name: string; builtin: boolean; version: number;
+  avatar: string; poster: string; tags?: string[]; media?: MediaMap;
+  persona: string; skills: string;
   voice: { mode: 'clone' | 'preset'; audio: string; text: string };
-  states: Record<string, string>;
+  states: MediaMap;
 }
-
 export interface CharacterView extends CharacterProfile {
-  hasPersona: boolean;
-  hasSkills: boolean;
-  hasVoice: boolean;
+  hasPersona: boolean; hasSkills: boolean; hasVoice: boolean;
   pack: { actions: number; states: number } | null;
+  previewMedia: MediaMap; fallbackAvatar: string; attribution: string; sourceUrl: string;
 }
-
-export function characterActions(repoRoot: string, id: string): Array<{ id: string; label: string; group: string }> {
-  try {
-    const file = path.join(repoRoot, 'applications', 'call-phone-uni', 'resources', 'mobile-pet', 'packages', safeId(id), 'catalog.json');
-    const catalog = JSON.parse(fs.readFileSync(file, 'utf8')) as { actions?: Array<{ id?: string; label?: string; group?: string }> };
-    return (catalog.actions || [])
-      .filter((item) => item && item.id)
-      .map((item) => ({ id: String(item.id), label: String(item.label || item.id), group: String(item.group || '') }));
-  } catch {
-    return [];
-  }
-}
-
-export function characterRoot(): string {
-  return path.join(os.homedir(), '.ai-market', 'characters');
-}
-
-function copyIfMissing(from: string, to: string): void {
-  try {
-    if (!fs.existsSync(to) && fs.existsSync(from)) fs.copyFileSync(from, to);
-  } catch {
-    // 素材缺失不阻塞角色创建
-  }
-}
-
-function readEnvValue(file: string, key: string): string {
-  try {
-    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-      const match = new RegExp(`^${key}=(.+)$`).exec(line.trim());
-      if (match) return match[1].trim().replace(/^["']|["']$/g, '');
-    }
-  } catch {
-    // 没有本机语音配置时留空
-  }
-  return '';
-}
-
-function seedOne(repoRoot: string, id: string, name: string, states: Record<StateId, string>): void {
-  const dir = path.join(characterRoot(), id);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  copyIfMissing(path.join(repoRoot, '_reference', 'mobile-pet-archive', 'dsh-png', 'assets', 'idle.png'), path.join(dir, 'avatar.png'));
-  if (fs.existsSync(path.join(dir, 'profile.json'))) return;
-  const pack = path.join(repoRoot, 'applications', 'call-phone-uni', 'resources', 'mobile-pet', 'packages', id);
-  copyIfMissing(path.join(pack, 'persona.md'), path.join(dir, 'persona.md'));
-  copyIfMissing(path.join(pack, 'skills.md'), path.join(dir, 'skills.md'));
-  copyIfMissing(path.join(repoRoot, 'servers', 'voice', '.models', 'reference.wav'), path.join(dir, 'reference.wav'));
-  const profile: CharacterProfile = {
-    id,
-    name,
-    builtin: true,
-    version: 1,
-    avatar: '',
-    poster: '',
-    persona: 'persona.md',
-    skills: 'skills.md',
-    voice: {
-      mode: 'clone',
-      audio: fs.existsSync(path.join(dir, 'reference.wav')) ? 'reference.wav' : '',
-      text: readEnvValue(path.join(repoRoot, 'servers', 'voice', '.env'), 'VOICE_TTS_REFERENCE_TEXT')
-    },
-    states: { ...states }
-  };
-  fs.writeFileSync(path.join(dir, 'profile.json'), JSON.stringify(profile, null, 2), { mode: 0o600 });
-}
-
-export function seedCharacters(repoRoot: string): void {
-  seedOne(repoRoot, 'whale', '铃兰', WHALE_STATES);
-  seedOne(repoRoot, 'elf', '铃兰 · 精灵形态', ELF_STATES);
-}
-
-function readProfile(id: string): CharacterProfile | null {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(characterRoot(), id, 'profile.json'), 'utf8')) as CharacterProfile;
-    if (!raw || raw.id !== id) return null;
-    return raw;
-  } catch {
-    return null;
-  }
-}
-
-function packSummary(repoRoot: string, id: string): { actions: number; states: number } | null {
-  try {
-    const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, 'applications', 'call-phone-uni', 'resources', 'mobile-pet', 'packages', id, 'catalog.json'), 'utf8')) as { actions?: unknown[] };
-    const profile = readProfile(id);
-    return { actions: Array.isArray(catalog.actions) ? catalog.actions.length : 0, states: profile ? Object.keys(profile.states || {}).length : 0 };
-  } catch {
-    return null;
-  }
-}
-
-export function listCharacters(repoRoot: string): CharacterView[] {
-  const root = characterRoot();
-  let ids: string[] = [];
-  try {
-    ids = fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, 'profile.json')));
-  } catch {
-    return [];
-  }
-  const rows: CharacterView[] = [];
-  for (const id of ids) {
-    const profile = readProfile(id);
-    if (!profile) continue;
-    rows.push({
-      ...profile,
-      hasPersona: fs.existsSync(path.join(root, id, profile.persona)),
-      hasSkills: fs.existsSync(path.join(root, id, profile.skills)),
-      hasVoice: Boolean(profile.voice.audio && fs.existsSync(path.join(root, id, profile.voice.audio))),
-      pack: packSummary(repoRoot, id)
-    });
-  }
-  return rows.sort((a, b) => Number(b.builtin) - Number(a.builtin) || a.name.localeCompare(b.name));
-}
-
-export function readCharacter(repoRoot: string, id: string): (CharacterView & { personaText: string; skillsText: string; voicePath: string }) | null {
-  const dir = path.join(characterRoot(), safeId(id));
-  const profile = readProfile(safeId(id));
-  if (!profile) return null;
-  const read = (name: string) => {
-    try { return fs.readFileSync(path.join(dir, name), 'utf8'); } catch { return ''; }
-  };
-  return {
-    ...profile,
-    hasPersona: fs.existsSync(path.join(dir, profile.persona)),
-    hasSkills: fs.existsSync(path.join(dir, profile.skills)),
-    hasVoice: Boolean(profile.voice.audio && fs.existsSync(path.join(dir, profile.voice.audio))),
-    pack: packSummary(repoRoot, profile.id),
-    personaText: read(profile.persona),
-    skillsText: read(profile.skills),
-    voicePath: profile.voice.audio ? path.join(dir, profile.voice.audio) : ''
-  };
-}
-
-function safeId(id: string): string {
-  if (!/^[a-z][a-z0-9-]{0,39}$/.test(id)) throw new Error('角色 ID 不合法');
-  return id;
-}
-
 export interface CharacterPatch {
-  name?: string;
-  avatar?: string;
-  poster?: string;
-  states?: Record<string, string>;
-  personaText?: string;
-  skillsText?: string;
+  name?: string; tags?: string[]; media?: MediaMap; voiceAudio?: string;
+  avatar?: string; poster?: string; states?: MediaMap;
+  personaText?: string; skillsText?: string;
   voice?: { mode?: 'clone' | 'preset'; text?: string };
 }
-
-export function saveCharacter(repoRoot: string, id: string, patch: CharacterPatch): CharacterView {
-  const key = safeId(id);
-  const dir = path.join(characterRoot(), key);
-  const profile = readProfile(key);
-  if (!profile) throw new Error('角色不存在');
-  const next: CharacterProfile = {
-    ...profile,
-    name: typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim().slice(0, 40) : profile.name,
-    avatar: typeof patch.avatar === 'string' ? patch.avatar.slice(0, 400_000) : profile.avatar,
-    poster: typeof patch.poster === 'string' ? patch.poster.slice(0, 400_000) : profile.poster,
-    voice: {
-      ...profile.voice,
-      mode: patch.voice?.mode === 'preset' ? 'preset' : patch.voice?.mode === 'clone' ? 'clone' : profile.voice.mode,
-      text: typeof patch.voice?.text === 'string' ? patch.voice.text.slice(0, 500) : profile.voice.text
-    },
-    states: normalizeStates(patch.states, profile.states)
-  };
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(dir, 'profile.json'), JSON.stringify(next, null, 2), { mode: 0o600 });
-  if (typeof patch.personaText === 'string') fs.writeFileSync(path.join(dir, next.persona), patch.personaText.slice(0, 40_000), { mode: 0o600 });
-  if (typeof patch.skillsText === 'string') fs.writeFileSync(path.join(dir, next.skills), patch.skillsText.slice(0, 40_000), { mode: 0o600 });
-  const view = readCharacter(repoRoot, key);
-  if (!view) throw new Error('角色保存后读取失败');
-  return view;
+export function characterRoot(): string { return path.join(os.homedir(), '.ai-market', 'characters'); }
+function assets(repo: string): string { return path.join(repo, 'applications/workbench/assets/characters'); }
+function builtins(repo: string): Builtin[] {
+  return JSON.parse(fs.readFileSync(path.join(assets(repo), 'catalog.json'), 'utf8'));
+}
+function safeId(id: string): string {
+  if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(id)) throw new Error('角色 ID 不合法');
+  return id;
+}
+function localFile(dir: string, file: string): string {
+  const target = path.resolve(dir, file);
+  if (!file || !target.startsWith(path.resolve(dir) + path.sep)) return '';
+  return target;
+}
+function readProfile(id: string): CharacterProfile | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(characterRoot(), safeId(id), 'profile.json'), 'utf8')) as CharacterProfile;
+    return raw?.id === id ? raw : null;
+  } catch { return null; }
+}
+function assetUrl(dir: string, file: string): string {
+  const target = localFile(dir, file);
+  return target && fs.existsSync(target) ? pathToFileURL(target).href : '';
+}
+function profileMedia(dir: string, value: string | undefined): string {
+  // Accept existing image data from older workbench versions; new uploads are files.
+  return value?.startsWith('data:image/') || value?.startsWith('data:video/') ? value : assetUrl(dir, value || '');
 }
 
-function normalizeStates(input: Record<string, string> | undefined, previous: Record<string, string>): Record<string, string> {
-  const next: Record<string, string> = { ...previous };
-  for (const { id } of STATE_LABELS) {
-    const value = input?.[id];
-    if (typeof value === 'string' && value.trim()) next[id] = value.trim().slice(0, 60);
+export function seedCharacters(repo: string): void {
+  for (const item of builtins(repo)) {
+    const dir = path.join(characterRoot(), safeId(item.id));
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const previous = readProfile(item.id);
+    if (previous) {
+      // Migrate the original elf aliases only; keep all edited documents and media.
+      if (item.id === 'elf' && previous.version < 2) {
+        const legacy: MediaMap = { idle: 'idle', listening: 'look', thinking: 'thinking', working: 'busy', speaking: 'wave', done: 'celebrate', error: 'sad', rest: 'sleep' };
+        for (const { id } of STATE_LABELS) if (previous.states[id] === legacy[id]) previous.states[id] = item.states[id];
+        previous.version = 2;
+        fs.writeFileSync(path.join(dir, 'profile.json'), JSON.stringify(previous, null, 2), { mode: 0o600 });
+      }
+      continue;
+    }
+    for (const name of ['persona.md', 'skills.md']) fs.copyFileSync(path.join(assets(repo), item.id, name), path.join(dir, name));
+    const profile: CharacterProfile = {
+      id: item.id, name: item.name, builtin: true, version: 2, avatar: '', poster: '', tags: item.tags,
+      persona: 'persona.md', skills: 'skills.md', voice: { mode: 'clone', audio: '', text: '' }, states: item.states, media: {}
+    };
+    fs.writeFileSync(path.join(dir, 'profile.json'), JSON.stringify(profile, null, 2), { mode: 0o600 });
   }
-  return next;
+}
+export function characterActions(repo: string, id: string): Array<{ id: string; label: string; group: string; url: string }> {
+  const item = builtins(repo).find(item => item.id === safeId(id));
+  if (!item) return [];
+  return STATE_LABELS.map(state => ({
+    id: item.states[state.id], label: state.label, group: '基础状态',
+    url: assetUrl(path.join(assets(repo), item.id), item.media[state.id] || item.avatar)
+  }));
+}
+function view(repo: string, profile: CharacterProfile): CharacterView {
+  const dir = path.join(characterRoot(), profile.id);
+  const builtin = builtins(repo).find(item => item.id === profile.id);
+  const builtinDir = path.join(assets(repo), profile.id);
+  const fallbackAvatar = builtin ? assetUrl(builtinDir, builtin.avatar) : '';
+  const avatar = profileMedia(dir, profile.avatar) || fallbackAvatar;
+  const actionMedia = new Map(characterActions(repo, profile.id).map(action => [action.id, action.url]));
+  const previewMedia: MediaMap = {};
+  for (const { id } of STATE_LABELS) {
+    previewMedia[id] = profileMedia(dir, profile.media?.[id]) || actionMedia.get(profile.states[id]) || avatar;
+  }
+  const exists = (file: string) => Boolean(localFile(dir, file) && fs.existsSync(localFile(dir, file)));
+  return {
+    ...profile, avatar, tags: profile.tags ?? builtin?.tags ?? [], previewMedia, fallbackAvatar,
+    attribution: builtin?.attribution || '', sourceUrl: builtin?.sourceUrl || '',
+    hasPersona: exists(profile.persona), hasSkills: exists(profile.skills), hasVoice: exists(profile.voice.audio),
+    pack: builtin ? { actions: 8, states: 8 } : null
+  };
+}
+export function listCharacters(repo: string): CharacterView[] {
+  if (!fs.existsSync(characterRoot())) return [];
+  const retired = new Set<string>(JSON.parse(fs.readFileSync(path.join(assets(repo), 'retired.json'), 'utf8')));
+  return fs.readdirSync(characterRoot()).flatMap(id => {
+    const profile = readProfile(id);
+    // Retired selections stay on disk for existing assignments and user edits.
+    return profile && !(profile.builtin && retired.has(id)) ? [view(repo, profile)] : [];
+  }).sort((a, b) => Number(b.builtin) - Number(a.builtin) || a.name.localeCompare(b.name));
+}
+export function readCharacter(repo: string, id: string): (CharacterView & { personaText: string; skillsText: string; voicePath: string }) | null {
+  const profile = readProfile(safeId(id));
+  if (!profile) return null;
+  const dir = path.join(characterRoot(), id);
+  const read = (file: string) => { try { return fs.readFileSync(localFile(dir, file), 'utf8'); } catch { return ''; } };
+  return { ...view(repo, profile), personaText: read(profile.persona), skillsText: read(profile.skills), voicePath: localFile(dir, profile.voice.audio) };
+}
+
+const MAX_UPLOAD = 20 * 1024 * 1024;
+function decodeUpload(value: string, audio = false): { bytes: Buffer; extension: string } {
+  const match = /^data:([a-z]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]*={0,2})$/.exec(value);
+  if (!match || value.length > Math.ceil(MAX_UPLOAD / 3) * 4 + 100) throw new Error('文件格式不支持或超过 20 MB');
+  const bytes = Buffer.from(match[2], 'base64');
+  if (!bytes.length || bytes.length > MAX_UPLOAD || bytes.toString('base64') !== match[2]) throw new Error('文件内容无效或超过 20 MB');
+  const mime = match[1];
+  const head = bytes.subarray(0, 12);
+  let extension = '';
+  if (!audio) {
+    if (mime === 'image/png' && head.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) extension = 'png';
+    if (mime === 'image/jpeg' && head[0] === 255 && head[1] === 216 && head[2] === 255) extension = 'jpg';
+    if (mime === 'image/gif' && /^GIF8[79]a/.test(head.toString())) extension = 'gif';
+    if (mime === 'image/webp' && head.toString('ascii', 0, 4) === 'RIFF' && head.toString('ascii', 8, 12) === 'WEBP') extension = 'webp';
+    if (mime === 'video/mp4' && head.toString('ascii', 4, 8) === 'ftyp') extension = 'mp4';
+  } else {
+    if (['audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave'].includes(mime) && head.toString('ascii', 0, 4) === 'RIFF' && head.toString('ascii', 8, 12) === 'WAVE') extension = 'wav';
+    if (mime === 'audio/mpeg' && (head.toString('ascii', 0, 3) === 'ID3' || (head[0] === 255 && (head[1] & 224) === 224))) extension = 'mp3';
+  }
+  if (!extension) throw new Error(audio ? '请上传有效的 WAV 或 MP3 音频' : '请上传有效的 PNG、JPEG、WebP、GIF 图片或 MP4 视频');
+  return { bytes, extension };
+}
+export function saveCharacter(repo: string, id: string, patch: CharacterPatch): CharacterView {
+  const key = safeId(id), dir = path.join(characterRoot(), key), profile = readProfile(key);
+  if (!profile) throw new Error('角色不存在');
+  if (!patch || typeof patch !== 'object') throw new Error('角色内容无效');
+  const next: CharacterProfile = { ...profile, media: { ...profile.media }, voice: { ...profile.voice }, states: { ...profile.states } };
+  const pending: Array<{ name: string; bytes: Buffer }> = [];
+  const upload = (data: string, audio = false) => {
+    const { bytes, extension } = decodeUpload(data, audio);
+    const name = `media-${createHash('sha256').update(bytes).digest('hex')}.${extension}`;
+    pending.push({ name, bytes });
+    return name;
+  };
+  if (patch.name !== undefined) {
+    if (typeof patch.name !== 'string' || !patch.name.trim()) throw new Error('请输入人物姓名');
+    next.name = patch.name.trim().slice(0, 40);
+  }
+  if (patch.tags !== undefined) {
+    if (!Array.isArray(patch.tags) || patch.tags.some(tag => typeof tag !== 'string')) throw new Error('人物标签格式无效');
+    next.tags = [...new Set(patch.tags.map(tag => tag.trim().slice(0, 20)).filter(Boolean))].slice(0, 8);
+  }
+  for (const field of ['avatar', 'poster'] as const) if (patch[field] !== undefined) {
+    next[field] = patch[field] === '' ? '' : upload(patch[field]!);
+    if (next[field].endsWith('.mp4')) throw new Error('头像请使用图片');
+  }
+  const validActions = new Set(characterActions(repo, key).map(action => action.id));
+  for (const { id: state } of STATE_LABELS) {
+    const mapping = patch.states?.[state];
+    if (mapping !== undefined) {
+      if (mapping !== '' && !validActions.has(mapping)) throw new Error('请选择已有基础动作');
+      next.states[state] = mapping;
+    }
+    const data = patch.media?.[state];
+    if (data !== undefined) next.media![state] = data === '' ? '' : upload(data);
+  }
+  if (patch.voiceAudio !== undefined) next.voice.audio = upload(patch.voiceAudio, true);
+  if (patch.voice?.text !== undefined) next.voice.text = String(patch.voice.text).slice(0, 500);
+  if (patch.voice?.mode) next.voice.mode = patch.voice.mode === 'preset' ? 'preset' : 'clone';
+  // Validate the entire patch before writing. Content-addressed files preserve previous audio/media on failed saves.
+  for (const file of pending) fs.writeFileSync(path.join(dir, file.name), file.bytes, { mode: 0o600 });
+  if (typeof patch.personaText === 'string') fs.writeFileSync(localFile(dir, next.persona), patch.personaText.slice(0, 40_000), { mode: 0o600 });
+  if (typeof patch.skillsText === 'string') fs.writeFileSync(localFile(dir, next.skills), patch.skillsText.slice(0, 40_000), { mode: 0o600 });
+  const temporary = path.join(dir, 'profile.json.tmp');
+  fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
+  fs.renameSync(temporary, path.join(dir, 'profile.json'));
+  // Remove only managed files no longer referenced by the saved profile.
+  const keep = new Set([next.avatar, next.poster, next.voice.audio, ...Object.values(next.media || {})]);
+  for (const name of fs.readdirSync(dir)) if (/^media-[a-f0-9]{64}\.(png|jpg|webp|gif|mp4|wav|mp3)$/.test(name) && !keep.has(name)) {
+    try { fs.unlinkSync(path.join(dir, name)); } catch { /* Saving the profile remains successful if cleanup fails. */ }
+  }
+  return view(repo, next);
 }

@@ -299,3 +299,30 @@ h1, h2, h3, p { margin: 0; }
 .test-error { font-size: 12px; line-height: 1.6; }
 
 
+/* Character library and editable media */
+.char-card { cursor: pointer; }
+.char-card:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.char-art { height: 200px; padding: 12px; }
+.char-art img.pet, .char-art img, .char-art video { width: 100%; height: 100%; object-fit: contain; }
+.character-details .drawer-head { margin-bottom: 24px; }
+.character-identity { display: grid; grid-template-columns: 110px 1fr; gap: 20px; align-items: center; }
+.character-identity .field:last-child { margin-bottom: 0; }
+.state-preview { position: relative; min-width: 0; height: 112px; background: #f6f8fc; border-radius: 12px; }
+.state-preview img, .state-preview video { width: 100%; height: 100%; object-fit: contain; }
+.character-avatar { height: 110px; }
+.state-media { height: 100%; }
+.media-edit { position: absolute; right: 5px; bottom: 5px; opacity: 0; background: #fff; box-shadow: 0 2px 8px #0002; transition: opacity .15s; }
+.state-preview:hover .media-edit, .state-preview:focus-within .media-edit { opacity: 1; }
+@media (hover: none) { .media-edit { opacity: 1; } }
+.character-states { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px 10px; }
+.character-state { min-width: 0; text-align: center; }
+.character-state > label { display: block; font-size: 12px; font-weight: 600; margin: 8px 0 5px; }
+.character-state select { width: 100%; min-width: 0; height: 30px; border: 1px solid var(--line-strong); border-radius: 7px; background: #fff; font-size: 11px; }
+.character-state .state-reset { font-size: 10px; padding: 4px 0; }
+.character-details textarea { width: 100%; min-height: 130px; resize: vertical; border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; font: inherit; font-size: 12px; line-height: 1.65; }
+.voice-editor { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.voice-editor audio { min-width: 0; width: 100%; height: 34px; }
+.voice-editor audio[hidden] { display: none; }
+.character-attribution { margin: 20px 0; color: var(--muted); font-size: 10px; }
+.character-attribution .btn { font-size: inherit; padding: 0; }
+.character-details .form-foot { margin-top: 24px; }

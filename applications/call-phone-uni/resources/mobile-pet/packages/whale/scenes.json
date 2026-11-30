@@ -1,4 +1,10 @@
 {
-  "working": "a-fbb33ff646c9",
-  "thinking": "a-119643dbc33b"
+  "idle": "idle",
+  "listening": "a-c2d68dc892ec",
+  "thinking": "a-119643dbc33b",
+  "working": "a-fdfe67146856",
+  "speaking": "a-c4f9fb775fc2",
+  "done": "a-27eea788c037",
+  "error": "a-e2f75af4e38e",
+  "rest": "a-cf54999a72f4"
 }

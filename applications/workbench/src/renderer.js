@@ -21,7 +21,7 @@ const PAGES = {
   },
   characters: {
     title: '人设',
-    subtitle: '角色的名字、形象、声音和说话方式。改这里不会影响手机上的动作素材。'
+    subtitle: ''
   },
   settings: {
     title: '设置',
@@ -97,7 +97,7 @@ function renderTopbar() {
     actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
 
   } else if (state.page === 'characters') {
-    actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
+    // TODO: 新增人物入口。
   } else {
     actions.push('<button class="btn ghost" data-act="diagnose">检测网络</button>');
     actions.push('<button class="btn primary" data-act="save-settings">保存设置</button>');
@@ -248,28 +248,21 @@ function assignedCharacters() {
   return map;
 }
 
+function characterMedia(url, fallback = '') {
+  if (!url) return '<span class="glyph">◍</span>';
+  const attrs = `data-fallback="${esc(fallback)}"`;
+  return /^(data:video\/)|\.mp4(?:$|[?#])/i.test(url)
+    ? `<video src="${esc(url)}" ${attrs} autoplay loop muted playsinline></video>`
+    : `<img src="${esc(url)}" ${attrs} alt="人物形象">`;
+}
+
 function characterCard(item, users) {
-  const art = item.avatar
-    ? `<img src="${esc(item.avatar)}" alt="">`
-    : item.id === 'whale'
-      ? `<img class="pet" src="../assets/whale.png" alt="">`
-      : item.id === 'elf'
-        ? `<img class="pet" src="../assets/elf.png" alt="">`
-      : `<span class="glyph">${esc((item.name || '?').slice(0, 1))}</span>`;
   const used = users[item.id] ? `<span class="tag on">使用中 ×${users[item.id]}</span>` : '';
-  return `
-    <article class="char-card" data-act="character-open" data-id="${esc(item.id)}">
-      <div class="char-art">${art}</div>
-      <div class="char-body">
-        <b>${esc(item.name)}</b>
-        <div class="char-tags">
-          ${used}
-          <span class="tag">${item.pack ? item.pack.actions + ' 个动作' : '无渲染包'}</span>
-          <span class="tag">${item.hasVoice ? '有音色' : '无音色'}</span>
-          ${item.builtin ? '<span class="tag">内置</span>' : ''}
-        </div>
-      </div>
-    </article>`;
+  return `<article class="char-card" role="button" tabindex="0" aria-label="编辑 ${esc(item.name)}" data-act="character-open" data-id="${esc(item.id)}">
+    <div class="char-art">${characterMedia(item.previewMedia?.idle || item.avatar, item.avatar || item.fallbackAvatar)}</div>
+    <div class="char-body"><b>${esc(item.name)}</b><div class="char-tags">
+      ${(item.tags || []).map(tag => `<span class="tag">${esc(tag)}</span>`).join('')}${used}
+    </div></div></article>`;
 }
 
 /* ---------------- settings ---------------- */
@@ -432,12 +425,14 @@ function closeQr() {
 /* ---------------- drawer ---------------- */
 
 function openDrawer(html) {
-  $('#drawer-body').classList.remove('agent-details');
+  characterDraft = null;
+  $('#drawer-body').classList.remove('agent-details', 'character-details');
   $('#drawer-body').innerHTML = html;
   $('#agent-drawer').hidden = false;
 }
 
 function closeDrawer() {
+  characterDraft = null;
   testPanelAgent = null;
   clearTimeout(testPollTimer);
   $('#agent-drawer').hidden = true;
@@ -492,69 +487,88 @@ async function openAgentDrawer(id) {
   $('#drawer-body').classList.add('agent-details');
 }
 
+let characterDraft = null;
 async function openCharacterDrawer(id) {
   const detail = await api.readCharacter(id);
   if (!detail) return;
-  const actions = detail.actions || [];
-  const groups = {};
-  for (const action of actions) {
-    (groups[action.group || '其他'] = groups[action.group || '其他'] || []).push(action);
-  }
-  const options = (current) => {
-    const rows = [`<option value="">（未映射）</option>`];
-    for (const [group, list] of Object.entries(groups)) {
-      rows.push(`<optgroup label="${esc(group)}">`);
-      for (const action of list) {
-        rows.push(`<option value="${esc(action.id)}" ${action.id === current ? 'selected' : ''}>${esc(action.label)}</option>`);
-      }
-      rows.push('</optgroup>');
-    }
-    return rows.join('');
-  };
-  const states = ['idle', 'listening', 'thinking', 'working', 'speaking', 'done', 'error', 'rest'];
+  const options = current => `<option value="">使用头像</option>` + (detail.actions || []).map(action => `<option value="${esc(action.id)}" ${action.id === current ? 'selected' : ''}>${esc(action.label)}</option>`).join('');
   const labels = { idle: '待机', listening: '聆听', thinking: '思考', working: '工作', speaking: '说话', done: '完成', error: '出错', rest: '休息' };
   openDrawer(`
-    <div class="drawer-head">
-      <div style="display:flex;gap:12px;align-items:center;min-width:0">
-        <span class="avatar">${detail.avatar ? `<img src="${esc(detail.avatar)}" alt="">` : detail.id === 'whale' ? '<img src="../assets/whale.png" alt="">' : detail.id === 'elf' ? '<img src="../assets/elf.png" alt="">' : esc(detail.name.slice(0, 1))}</span>
-        <div><h2>${esc(detail.name)}</h2><p>角色档案 · 手机只读渲染包</p></div>
-      </div>
-      <button class="icon-btn" data-act="drawer-close">✕</button>
+    <div class="drawer-head"><h2>${esc(detail.name)}</h2><button class="icon-btn" aria-label="关闭详情" data-act="drawer-close">✕</button></div>
+    <div class="character-identity">
+      <div class="character-avatar state-preview" id="d-char-avatar">${characterMedia(detail.avatar, detail.fallbackAvatar)}<button class="icon-btn media-edit" aria-label="更换头像" title="上传 PNG、JPEG、WebP 或 GIF 头像，最大 20 MB" data-act="char-media" data-kind="avatar">✎</button></div>
+      <div><div class="field"><label for="d-char-name">名字</label><input id="d-char-name" maxlength="40" value="${esc(detail.name)}"></div>
+      <div class="field"><label for="d-char-tags">人物标签</label><input id="d-char-tags" value="${esc((detail.tags || []).join('，'))}" placeholder="用逗号分隔"></div></div>
     </div>
-
-    <div class="field"><label>名字</label><input id="d-char-name" value="${esc(detail.name)}"></div>
-    <div class="field"><label>主形象 / 头像</label>
-      <div class="row"><button class="btn small" data-act="char-avatar" data-id="${esc(detail.id)}">更换形象</button>
-      <span class="hint" style="align-self:center">只写入角色档案，不改手机素材</span></div>
+    <div class="drawer-section"><h3>音色</h3><div class="voice-editor"><audio id="d-char-audio" controls src="${esc(detail.voiceUrl || '')}" ${detail.voiceUrl ? '' : 'hidden'}></audio>
+      <button class="btn small" data-act="char-media" data-kind="voice" title="WAV 或 MP3，最大 20 MB">${detail.voiceUrl ? '更换音色' : '上传音色'}</button></div>
+      <div class="field"><label for="d-char-voice-text">参考音频对应文字</label><input id="d-char-voice-text" maxlength="500" value="${esc(detail.voice?.text || '')}"></div>
     </div>
-    <div class="field"><label>音色参考</label>
-      ${detail.voiceUrl ? `<audio controls src="${esc(detail.voiceUrl)}" style="width:100%;height:34px"></audio>` : '<p class="hint">没有参考音频</p>'}
-      <input id="d-char-voice-text" placeholder="参考音频对应的文字" value="${esc(detail.voice?.text || '')}" style="margin-top:8px">
-    </div>
-
-    <div class="drawer-section">
-      <h3>八个基础状态</h3>
-      ${states.map((key) => `
-        <div class="state-row">
-          <div class="label">${labels[key]}<small>${key}</small></div>
-          <select data-state="${key}">${options(detail.states?.[key])}</select>
-        </div>`).join('')}
-    </div>
-
-    <div class="drawer-section">
-      <h3>人物设定</h3>
-      <textarea id="d-char-persona" class="field" style="width:100%;height:140px;border:1px solid var(--line-strong);border-radius:10px;padding:10px;font-size:12px;line-height:1.6">${esc(detail.personaText)}</textarea>
-    </div>
-    <div class="drawer-section">
-      <h3>交流技能</h3>
-      <textarea id="d-char-skills" class="field" style="width:100%;height:110px;border:1px solid var(--line-strong);border-radius:10px;padding:10px;font-size:12px;line-height:1.6">${esc(detail.skillsText)}</textarea>
-    </div>
-
-    <div class="form-foot" style="margin-top:24px">
-      <button class="btn ghost" data-act="drawer-close">取消</button>
-      <button class="btn primary" data-act="char-save" data-id="${esc(detail.id)}">保存</button>
-    </div>
+    <div class="drawer-section"><h3>基础状态动画</h3><div class="character-states">
+      ${Object.entries(labels).map(([key,label]) => `<div class="character-state" data-state-card="${key}">
+        <div class="state-preview"><div class="state-media" id="d-char-preview-${key}">${characterMedia(detail.previewMedia?.[key] || detail.avatar, detail.avatar)}</div>
+          <button class="icon-btn media-edit" aria-label="更换${label}动画" title="PNG、JPEG、WebP、GIF 或 MP4，最大 20 MB" data-act="char-media" data-kind="${key}">✎</button></div>
+        <label for="d-char-state-${key}">${label}</label><select id="d-char-state-${key}" data-state="${key}">${options(detail.states?.[key])}</select>
+        <button class="btn ghost small state-reset" data-act="char-reset-media" data-kind="${key}" ${detail.media?.[key] ? '' : 'hidden'}>使用基础动作</button>
+      </div>`).join('')}
+    </div></div>
+    <div class="drawer-section"><h3><label for="d-char-persona">人物设定技能</label></h3><textarea id="d-char-persona" maxlength="40000">${esc(detail.personaText)}</textarea></div>
+    <div class="drawer-section"><h3><label for="d-char-skills">人物交流技能</label></h3><textarea id="d-char-skills" maxlength="40000">${esc(detail.skillsText)}</textarea></div>
+    ${detail.attribution ? `<div class="character-attribution">${esc(detail.attribution)}${detail.sourceUrl ? ` · <button class="btn ghost small" data-act="open-link" data-url="${esc(detail.sourceUrl)}">素材来源</button>` : ''}</div>` : ''}
+    <div class="form-foot"><button class="btn ghost" data-act="drawer-close">取消</button><button class="btn primary" data-act="char-save" data-id="${esc(detail.id)}">保存</button></div>
   `);
+  characterDraft = { id, detail, media: {}, avatar: undefined, voiceAudio: undefined };
+  $('#drawer-body').classList.add('character-details');
+}
+
+function updateCharacterPreview(key) {
+  if (!characterDraft) return;
+  const draft = characterDraft, select = $(`[data-state="${key}"]`);
+  const uploaded = Object.hasOwn(draft.media, key) ? draft.media[key] : draft.detail.media?.[key];
+  const action = draft.detail.actions.find(action => action.id === select.value);
+  const avatar = draft.avatar || draft.detail.avatar || draft.detail.fallbackAvatar;
+  const url = uploaded ? draft.media[key] || draft.detail.previewMedia[key] : action?.url || avatar;
+  $(`#d-char-preview-${key}`).innerHTML = characterMedia(url, avatar);
+  $(`[data-state-card="${key}"] .state-reset`).hidden = !uploaded;
+}
+
+function pickCharacterMedia(kind) {
+  const draft = characterDraft;
+  if (!draft) return;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = kind === 'voice' ? '.wav,.mp3' : kind === 'avatar' ? '.png,.jpg,.jpeg,.webp,.gif' : '.png,.jpg,.jpeg,.webp,.gif,.mp4';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file || characterDraft !== draft) return;
+    if (!file.size || file.size > 20 * 1024 * 1024) { toast('请选择 20 MB 以内的有效文件'); return; }
+    const types = { png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp', gif:'image/gif', mp4:'video/mp4', wav:'audio/wav', mp3:'audio/mpeg' };
+    const extension = file.name.split('.').pop().toLowerCase();
+    const mime = types[extension];
+    if (!mime || (kind === 'voice' ? !mime.startsWith('audio/') : mime.startsWith('audio/') || (kind === 'avatar' && mime.startsWith('video/')))) { toast('文件格式不支持'); return; }
+    let objectUrl;
+    try {
+      objectUrl = URL.createObjectURL(file);
+      // Decode before accepting the draft, so invalid media never replaces the current preview.
+      await new Promise((resolve, reject) => {
+        const media = document.createElement(mime.startsWith('audio/') ? 'audio' : mime.startsWith('video/') ? 'video' : 'img');
+        const timer = setTimeout(() => finish(new Error('素材读取超时')), 10000);
+        const finish = error => { clearTimeout(timer); media.onload = media.onloadeddata = media.onerror = null; media.removeAttribute('src'); if (media.load) media.load(); error ? reject(error) : resolve(); };
+        media.onload = () => finish(); media.onloadeddata = () => finish(); media.onerror = () => finish(new Error('无法播放该素材，请检查文件编码'));
+        media.preload = 'auto'; media.src = objectUrl;
+      });
+      const data = await new Promise((resolve,reject) => { const reader = new FileReader(); reader.onload = () => resolve(`data:${mime};base64,${String(reader.result).split(',')[1]}`); reader.onerror = () => reject(new Error('文件读取失败')); reader.readAsDataURL(file); });
+      if (characterDraft !== draft) return;
+      if (kind === 'voice') { draft.voiceAudio = data; const audio = $('#d-char-audio'); audio.src = data; audio.hidden = false; }
+      else if (kind === 'avatar') {
+        draft.avatar = data;
+        $('#d-char-avatar img').src = data;
+        $$('[data-state]').forEach(select => updateCharacterPreview(select.dataset.state));
+      } else { draft.media[kind] = data; updateCharacterPreview(kind); }
+    } catch (error) { toast(error.message || '素材读取失败'); }
+    finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
+  };
+  input.click();
 }
 
 /* ---------------- files ---------------- */
@@ -651,29 +665,28 @@ const actions = {
     closeDrawer();
     toast('头像已更新');
   }),
+  'open-link': el => api.openExternal(el.dataset.url),
   'character-open': (el) => openCharacterDrawer(el.dataset.id),
-  'char-avatar': (el) => pickImage(async (dataUrl) => {
-    await api.saveCharacter(el.dataset.id, { avatar: dataUrl });
-    state.info = await api.info();
-    renderAll();
-    closeDrawer();
-    await openCharacterDrawer(el.dataset.id);
-    toast('形象已更新');
-  }, 512),
-  'char-save': async (el) => {
+  'char-media': el => pickCharacterMedia(el.dataset.kind),
+  'char-reset-media': el => { if (characterDraft) { characterDraft.media[el.dataset.kind] = ''; updateCharacterPreview(el.dataset.kind); } },
+  'char-save': async el => {
+    if (!characterDraft || el.disabled) return;
+    const draft = characterDraft;
     const states = {};
-    $$('[data-state]').forEach((select) => { states[select.dataset.state] = select.value; });
-    await api.saveCharacter(el.dataset.id, {
-      name: $('#d-char-name')?.value.trim(),
-      personaText: $('#d-char-persona')?.value,
-      skillsText: $('#d-char-skills')?.value,
-      voice: { text: $('#d-char-voice-text')?.value },
-      states
-    });
-    state.info = await api.info();
-    closeDrawer();
-    renderAll();
-    toast('角色已保存');
+    $$('[data-state]').forEach(select => { states[select.dataset.state] = select.value; });
+    el.disabled = true;
+    try {
+      await api.saveCharacter(draft.id, {
+        name: $('#d-char-name').value.trim(), tags: $('#d-char-tags').value.split(/[,，]/).map(v => v.trim()).filter(Boolean),
+        personaText: $('#d-char-persona').value, skillsText: $('#d-char-skills').value,
+        voice: { text: $('#d-char-voice-text').value }, states, media: draft.media,
+        ...(draft.avatar !== undefined ? { avatar: draft.avatar } : {}),
+        ...(draft.voiceAudio !== undefined ? { voiceAudio: draft.voiceAudio } : {})
+      });
+      state.info = await api.info();
+      if (characterDraft === draft) closeDrawer();
+      renderAll(); toast('角色已保存');
+    } finally { el.disabled = false; }
   },
   'drawer-close': closeDrawer,
   'save-settings': async () => {
@@ -809,7 +822,6 @@ api.onInfoChanged((info) => {
   renderAll();
 });
 
-
 api.onLinkChanged((link) => {
   if (!state.info) return;
   state.info.link = link;
@@ -828,3 +840,21 @@ setInterval(async () => {
   finally { statusRefreshing = false; }
 }, 10000);
 
+// Missing/unsupported motion falls back to the character's still image.
+document.addEventListener('error', event => {
+  const node = event.target;
+  if (!node.matches?.('[data-fallback]')) return;
+  const fallback = node.dataset.fallback;
+  if (!fallback || node.src === fallback) return;
+  const image = document.createElement('img'); image.alt = '人物形象'; image.src = fallback;
+  node.replaceWith(image);
+}, true);
+document.addEventListener('change', event => {
+  const key = event.target.dataset.state;
+  if (key && characterDraft) { characterDraft.media[key] = ''; updateCharacterPreview(key); }
+});
+document.addEventListener('keydown', event => {
+  if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('.char-card')) {
+    event.preventDefault(); openCharacterDrawer(event.target.dataset.id).catch(error => toast(error.message));
+  }
+});

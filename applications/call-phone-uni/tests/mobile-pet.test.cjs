@@ -115,19 +115,19 @@ test('bridge cannot report successful cleanup while a window remains visible', a
   const h = transport((_cmd, _payload, done) => done(result(true)));
   await assert.rejects(h.adapter.hide(), /尚未关闭/); await assert.rejects(h.adapter.dispose(), /尚未释放/);
 });
-test('complete upstream DS video catalog preserves every animation and category', () => {
+test('DS catalog contains only the eight basic states and their source videos', () => {
   const { petActions } = load('appearance');
   const source = path.join(__dirname, '../resources/mobile-pet/dsh-source');
-  const tree = JSON.parse(fs.readFileSync(path.join(source, 'upstream-tree.json'), 'utf8'));
-  const upstream = tree.tree.filter(item => item.path.startsWith('dsh-pet/assets/webm/') && item.path.endsWith('.webm'));
-  assert.equal(petActions.length, upstream.length);
-  assert.equal(new Set(petActions.map(action => action.id)).size, upstream.length);
+  const scenes = JSON.parse(fs.readFileSync(path.join(source, '../packages/whale/scenes.json'), 'utf8'));
+  const expected = Object.values(scenes);
+  assert.equal(expected.length, 8);
+  assert.deepEqual(Array.from(petActions, action => action.id).sort(), expected.sort());
+  assert.equal(new Set(petActions.map(action => action.id)).size, 8);
   assert.equal(petActions[0].id, 'idle');
   assert.equal(petActions[0].repeats, 0);
-  assert.ok(Math.abs(petActions.reduce((sum, action) => sum + action.randomWeight, 0) - 100) < 0.0001);
-  assert.equal(petActions.find(action => action.group === '工作状态').randomWeight, 0);
-  const actual = new Set(petActions.map(action => action.label));
-  for (const item of upstream) assert.ok(actual.has(path.basename(item.path, '.webm')));
+  assert.equal(petActions.reduce((sum, action) => sum + action.randomWeight, 0), 100);
+  assert.equal(fs.readdirSync(source).filter(name => name.endsWith('.webm')).length, 8);
+  assert.equal(fs.readdirSync(path.join(source, '../packages/whale/video')).filter(name => name.endsWith('.mp4')).length, 8);
   for (const action of petActions) {
     assert.match(action.id, /^[a-z][a-z0-9_-]{0,23}$/);
     assert.ok(action.group.length > 0);
@@ -139,5 +139,5 @@ test('complete upstream DS video catalog preserves every animation and category'
     assert.equal(mp4.subarray(4, 8).toString(), 'ftyp');
     assert.ok(mp4.indexOf(Buffer.from('moov')) < mp4.indexOf(Buffer.from('mdat')), 'metadata precedes video data for fast startup');
   }
-  assert.ok(petActions.some(action => action.group === '时节' && action.label === '舞狮头'));
+  for (const aid of expected) assert.ok(fs.existsSync(path.join(source, aid + '.webm')));
 });

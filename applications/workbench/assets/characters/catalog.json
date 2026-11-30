@@ -1,0 +1,335 @@
+[
+  {
+    "id": "whale",
+    "name": "铃兰",
+    "tags": [
+      "温柔",
+      "细致",
+      "DeepSeek"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "rest.webp"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "a-c2d68dc892ec",
+      "thinking": "a-119643dbc33b",
+      "working": "a-fdfe67146856",
+      "speaking": "a-c4f9fb775fc2",
+      "done": "a-27eea788c037",
+      "error": "a-e2f75af4e38e",
+      "rest": "a-cf54999a72f4"
+    },
+    "attribution": "PC2005-cloud/dsh-pet · 原素材仅限非商业使用",
+    "sourceUrl": "https://github.com/PC2005-cloud/dsh-pet"
+  },
+  {
+    "id": "elf",
+    "name": "铃兰 · 精灵形态",
+    "tags": [
+      "轻快",
+      "贴心",
+      "DeepSeek"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "rest.webp"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "attribution": "项目内精灵素材",
+    "sourceUrl": ""
+  },
+  {
+    "id": "ai-chatgpt",
+    "name": "GPT · 白发龙娘",
+    "tags": [
+      "GPT / Codex",
+      "理性",
+      "行动派"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "chatgpt-white-dragon-chibi-v5",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  },
+  {
+    "id": "ai-claude",
+    "name": "Claude · 橙书娘",
+    "tags": [
+      "Claude Code",
+      "耐心",
+      "周全"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "avatar.png",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "claude-orange-scholar-chibi-v3",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets",
+    "animationSources": {
+      "idle": "waiting",
+      "done": "waving",
+      "error": null
+    }
+  },
+  {
+    "id": "ai-deepseek",
+    "name": "DeepSeek · 蓝鲸女仆",
+    "tags": [
+      "DeepSeek",
+      "细致",
+      "俏皮"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "deepseek-whale-maid-chibi-v4",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  },
+  {
+    "id": "ai-gemini",
+    "name": "Gemini · 星猫娘",
+    "tags": [
+      "Gemini",
+      "好奇",
+      "灵感"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "gemini-star-cat-chibi-v1",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  },
+  {
+    "id": "ai-grok",
+    "name": "Grok · 暗金哥特娘",
+    "tags": [
+      "Grok",
+      "直率",
+      "幽默"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "grok-gothic-chibi-v1",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  },
+  {
+    "id": "ai-kimi",
+    "name": "Kimi · 月影娘",
+    "tags": [
+      "Kimi",
+      "细读",
+      "轻盈"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "kimi-moon-maid-chibi-v2",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  },
+  {
+    "id": "ai-qwen",
+    "name": "Qwen · 蓝发学者娘",
+    "tags": [
+      "Qwen / 千问",
+      "务实",
+      "清楚"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "qwen-chibi-scholar-v3",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  },
+  {
+    "id": "ai-zhipu",
+    "name": "智谱 · 珊瑚技术娘",
+    "tags": [
+      "智谱 / GLM",
+      "条理",
+      "专注"
+    ],
+    "avatar": "avatar.png",
+    "media": {
+      "idle": "idle.webp",
+      "listening": "listening.webp",
+      "thinking": "thinking.webp",
+      "working": "working.webp",
+      "speaking": "speaking.webp",
+      "done": "done.webp",
+      "error": "error.webp",
+      "rest": "avatar.png"
+    },
+    "states": {
+      "idle": "idle",
+      "listening": "listening",
+      "thinking": "thinking",
+      "working": "working",
+      "speaking": "speaking",
+      "done": "done",
+      "error": "error",
+      "rest": "rest"
+    },
+    "upstreamId": "zhipu-chibi-tech-v2",
+    "attribution": "fywdy · AI 模型娘同人 · CC BY-NC 4.0 · 仅限非商业使用",
+    "sourceUrl": "https://github.com/fywdy/chatgpt-chibi-pets"
+  }
+]

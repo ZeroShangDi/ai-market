@@ -1,0 +1,332 @@
+[
+  {
+    "file": "MODEL-ART-LICENSE.txt",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/LICENSE",
+    "sha256": "16e11fba88f0fa3d266e0540bc695747d7dd513ed7d065e44445e8d3ef5d0cd0"
+  },
+  {
+    "file": "MODEL-CODE-LICENSE.txt",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/LICENSE-MIT",
+    "sha256": "458b12a59642f2e594996e5cd82a8dab66e0444ee4f7f4603d0ef13d3fb90fe0"
+  },
+  {
+    "file": "MODEL-NOTICE.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/NOTICE.md",
+    "sha256": "18590cb91c023dfec4e8a92c927213e0caa826e1a3264c8387cb20353c8299c0"
+  },
+  {
+    "file": "ai-chatgpt/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/README.md",
+    "sha256": "87d666518470ef77245fb308fc29e6e16f08067e8bfaf2e015902573e7247b69"
+  },
+  {
+    "file": "ai-chatgpt/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/jumping.webp",
+    "sha256": "3f6556f9248637f085f1fa55ee1501049f39e2615cef979fb79c6b5275d66b47"
+  },
+  {
+    "file": "ai-chatgpt/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/failed.webp",
+    "sha256": "9def00c0093bd5053eeb28afc26e220564453c3c5995e5aca55d42abd22de051"
+  },
+  {
+    "file": "ai-chatgpt/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/idle.webp",
+    "sha256": "61df3baff454489dbdcf30e4e58220064c7309ca7a78ef1a82ce52c19c04caf3"
+  },
+  {
+    "file": "ai-chatgpt/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/waiting.webp",
+    "sha256": "c8c1799e7922687b0e531e27f975626dc31ebc0b48dfe13fc6a39c02038b12c5"
+  },
+  {
+    "file": "ai-chatgpt/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/waving.webp",
+    "sha256": "64a88dcbff7fd219d542c6b0f72592770c2173aca5dd9f4d4259de42bee6ff06"
+  },
+  {
+    "file": "ai-chatgpt/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/review.webp",
+    "sha256": "4a1c6c766b130687aa5993bf97ba62c2b04da0512c34855540db7e3fd5ece12b"
+  },
+  {
+    "file": "ai-chatgpt/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/chatgpt-white-dragon-chibi-v5/qa/previews/running.webp",
+    "sha256": "f56f86f38af3b59f039212988622c87ce96f726f03cb71b0ea1326fec097d393"
+  },
+  {
+    "file": "ai-claude/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/README.md",
+    "sha256": "9339efe9a766892890ecee6c453c35852ca174c90ae134feb9e0ff56936de499"
+  },
+  {
+    "file": "ai-claude/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/qa/previews/waving.webp",
+    "sha256": "40bfc5094d945be9a3e548103d66426ae61bd1111a2b6b8caa4cd2cfc89c878f"
+  },
+  {
+    "file": "ai-claude/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/qa/previews/waiting.webp",
+    "sha256": "49700749aecf515afb3abc7bdf0a72a1b8c560b3fcf130e739e9d273e6794d76"
+  },
+  {
+    "file": "ai-claude/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/qa/previews/waiting.webp",
+    "sha256": "49700749aecf515afb3abc7bdf0a72a1b8c560b3fcf130e739e9d273e6794d76"
+  },
+  {
+    "file": "ai-claude/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/qa/previews/waving.webp",
+    "sha256": "40bfc5094d945be9a3e548103d66426ae61bd1111a2b6b8caa4cd2cfc89c878f"
+  },
+  {
+    "file": "ai-claude/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/qa/previews/review.webp",
+    "sha256": "5936fdc9aac245489aa2cdef09cabbd499a40ec97a0aad9dbc73898254e02b44"
+  },
+  {
+    "file": "ai-claude/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/claude-orange-scholar-chibi-v3/qa/previews/running.webp",
+    "sha256": "1caf9b84bcb80db1c25bf26d3ed0266fd7f58bc504f103de3fb69cd322bb5d16"
+  },
+  {
+    "file": "ai-deepseek/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/README.md",
+    "sha256": "10a96b07b1726809c9ebf8bcc7a48cbd7644da47b51db78eac83981a6f4c0a4f"
+  },
+  {
+    "file": "ai-deepseek/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/jumping.webp",
+    "sha256": "bde58fbdb11b23ec92dbfbdb88f0db9ac5db5da73651eaf6552e22f63d4abb95"
+  },
+  {
+    "file": "ai-deepseek/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/failed.webp",
+    "sha256": "48e8a0eca1dccc38e18ecd62cfb7c94c41752dbdb251de8b21daf52a16704177"
+  },
+  {
+    "file": "ai-deepseek/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/idle.webp",
+    "sha256": "805542c9532b3e75d895cb83cbaadfa735b4a4d22bcf63ca0ef166b561d65977"
+  },
+  {
+    "file": "ai-deepseek/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/waiting.webp",
+    "sha256": "074b82cb17cc91b1655de68c9e6147df59c62f5fde85cf9810c7496b3588f994"
+  },
+  {
+    "file": "ai-deepseek/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/waving.webp",
+    "sha256": "f1a885a10e518046f35a0596c8d9f6a1cdae96f1ba96838569c2c8c254d6b7d4"
+  },
+  {
+    "file": "ai-deepseek/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/review.webp",
+    "sha256": "ecb2b107c15240ded93cbf462537fca3d5c0a20f6889d920fcdd4606e7f51835"
+  },
+  {
+    "file": "ai-deepseek/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/deepseek-whale-maid-chibi-v4/qa/previews/running.webp",
+    "sha256": "0670f768dbea06ee96456ed4172908233046fa20c8bf14722b85e299eeee3825"
+  },
+  {
+    "file": "ai-gemini/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/README.md",
+    "sha256": "83ecd6edcdc888d8aea0c7505b9b7ee279bc43ea0b1a2550fa37f0cc663601fb"
+  },
+  {
+    "file": "ai-gemini/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/jumping.webp",
+    "sha256": "3d2608278913ba8e4bdd917143ed96669227e6419445e71bd5e7236f0627284e"
+  },
+  {
+    "file": "ai-gemini/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/failed.webp",
+    "sha256": "a656314c652d51372674b752cfc95091aa26e6b35fab7af46fb863641a00bc92"
+  },
+  {
+    "file": "ai-gemini/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/idle.webp",
+    "sha256": "40bd981adeb20d28f2dd756ad28c325bd30b64b0e7a17912ac4ef4b4a7330d40"
+  },
+  {
+    "file": "ai-gemini/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/waiting.webp",
+    "sha256": "cc003e872846bb60d9d0e638175bae419fcf89c9a62e8f9a1c6d93f75fdb4ba4"
+  },
+  {
+    "file": "ai-gemini/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/waving.webp",
+    "sha256": "33a7733933bf51b8e2715cd5ac1aafc90bab9c1104a57f5af1700fc189ab081a"
+  },
+  {
+    "file": "ai-gemini/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/review.webp",
+    "sha256": "67ca4afe27c4dceff21ce7bb07a1148126a93dc2224d5dc692f977b02d5bb3a9"
+  },
+  {
+    "file": "ai-gemini/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/gemini-star-cat-chibi-v1/qa/previews/running.webp",
+    "sha256": "a911c7b50006c5767d4630dd84a5817e109964c5db54a6958ac6143fe5c5b559"
+  },
+  {
+    "file": "ai-grok/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/README.md",
+    "sha256": "786d76ceecd0f517901cafb9593e3fa623badaac4a75bbac8133bf29dbc56ca9"
+  },
+  {
+    "file": "ai-grok/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/jumping.webp",
+    "sha256": "73710a818a91fb6451e95b5a9813a1ba092eeaf1472cb168f1c167be7f098e62"
+  },
+  {
+    "file": "ai-grok/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/failed.webp",
+    "sha256": "7630ce07f4728c521a964ab9ad5e7ff14dd227c37beb5a1a658ec8c691eaf055"
+  },
+  {
+    "file": "ai-grok/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/idle.webp",
+    "sha256": "e8b01d78f8b92c12edb60a4d00d1834a99bd098850d0948bed7738c65c234365"
+  },
+  {
+    "file": "ai-grok/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/waiting.webp",
+    "sha256": "cf013d42ae43fb117a973d67bfd10513a4f0b625f74d02a7b468057bd85f3960"
+  },
+  {
+    "file": "ai-grok/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/waving.webp",
+    "sha256": "ed8bbef4a5a1cade8c6192281e961c83694fb9cd0e660af67b32371bcfca4b05"
+  },
+  {
+    "file": "ai-grok/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/review.webp",
+    "sha256": "09d0026da8018867d1554b137bd30d4d86589bf3eeef6e6a255d02105ec09ef6"
+  },
+  {
+    "file": "ai-grok/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/grok-gothic-chibi-v1/qa/previews/running.webp",
+    "sha256": "d1c97f2154d29d4b2617c1ac7842d415554a609744a263d320bb5e8cf20541cb"
+  },
+  {
+    "file": "ai-kimi/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/README.md",
+    "sha256": "c0c79ff44a7169b8fb8ecab40fd4eec74830476fce4fa547af43667651c58686"
+  },
+  {
+    "file": "ai-kimi/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/jumping.webp",
+    "sha256": "95e77fbf410a98596898d1a6565fae30269135d36fb17744e81f224c68fc2d77"
+  },
+  {
+    "file": "ai-kimi/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/failed.webp",
+    "sha256": "9bd4efce4c1ad7ba587012920b819bca1ed019bbed8352414e40967960857a36"
+  },
+  {
+    "file": "ai-kimi/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/idle.webp",
+    "sha256": "f8376fc0e274b91c8e564c9a8787d3b99417c7963223ce1963155fe60acfad29"
+  },
+  {
+    "file": "ai-kimi/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/waiting.webp",
+    "sha256": "510fedb72025289036053b069ed0f7baf11ef6ed5bbf9caeb409c07ae4f341cd"
+  },
+  {
+    "file": "ai-kimi/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/waving.webp",
+    "sha256": "5bb5e6025170d4b4b25633795f05f6963285755fe05840196f45486e2c768e4b"
+  },
+  {
+    "file": "ai-kimi/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/review.webp",
+    "sha256": "1265ded546b7cff8c5536a576842e852beade8128bf5202537085c3571f76c4f"
+  },
+  {
+    "file": "ai-kimi/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/kimi-moon-maid-chibi-v2/qa/previews/running.webp",
+    "sha256": "0feb3a37ffdfe4592156c7df9fb9e3b7f762a08eb51798325cfbbc01d2e3537c"
+  },
+  {
+    "file": "ai-qwen/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/README.md",
+    "sha256": "f352f214b7246ab2625f970a88d70f8ab52c7e7a783d828104d6a8a95e80bd79"
+  },
+  {
+    "file": "ai-qwen/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/jumping.webp",
+    "sha256": "ce8712d38aae93f31b39791da98e184173bac659a9b62157aecd1dd1a4b6ebec"
+  },
+  {
+    "file": "ai-qwen/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/failed.webp",
+    "sha256": "a583170704ab92605e694f41ba1c45158d59f31dfdae6318b2c258afef312a45"
+  },
+  {
+    "file": "ai-qwen/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/idle.webp",
+    "sha256": "b976da60115f7ac2ea916e2d669b05e155f268984763cf5a75e9c7016eda2e96"
+  },
+  {
+    "file": "ai-qwen/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/waiting.webp",
+    "sha256": "a9496dd4f462fb6d5af10ab7c15558dceaa7f7a292cda0a1973075e3f6f268aa"
+  },
+  {
+    "file": "ai-qwen/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/waving.webp",
+    "sha256": "8a4dba0471ce4624d4430b9f90a78775640411435dbc0328fe9ac1299f6fad61"
+  },
+  {
+    "file": "ai-qwen/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/review.webp",
+    "sha256": "f7c65f89525a0e92952e2d0e3cdfe27351135205e779b0583fba2c25a2ad4d13"
+  },
+  {
+    "file": "ai-qwen/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/qwen-chibi-scholar-v3/qa/previews/running.webp",
+    "sha256": "a784a435326e6881b10ab2c9def733d9a649ddd7971bb580c952908c2d59a1ac"
+  },
+  {
+    "file": "ai-zhipu/UPSTREAM.md",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/README.md",
+    "sha256": "704ac1d66e09a41ac7af9e81e326e77a55a62fb8e36d32d11c0b2512dd8aaaf7"
+  },
+  {
+    "file": "ai-zhipu/done.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/jumping.webp",
+    "sha256": "52843f4d01ddaed701cc19b960be0ba085f05ecc32704304d65db21d6af5c56a"
+  },
+  {
+    "file": "ai-zhipu/error.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/failed.webp",
+    "sha256": "b264a0b89374f948f7934e2b836c8c3361c2194f32d3e657028336699610228f"
+  },
+  {
+    "file": "ai-zhipu/idle.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/idle.webp",
+    "sha256": "b314bce1a53950072824656d04c9fdab8bfffccab1549e34dd326e632f4cb30c"
+  },
+  {
+    "file": "ai-zhipu/listening.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/waiting.webp",
+    "sha256": "b9f9b071250dbb22b24c835a262d8245051346994483d17f217a2bef66fefb59"
+  },
+  {
+    "file": "ai-zhipu/speaking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/waving.webp",
+    "sha256": "6867c740e446eb9ce01a9d2c0d623bfc0e19ba01cffabcb135fdcfa63e826fce"
+  },
+  {
+    "file": "ai-zhipu/thinking.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/review.webp",
+    "sha256": "6a4277c51aad2841ed403e414b834ceb75697856ff8c3b93288853bc58eff16a"
+  },
+  {
+    "file": "ai-zhipu/working.webp",
+    "url": "https://raw.githubusercontent.com/fywdy/chatgpt-chibi-pets/d5bbb27c79e5c08e8b8ab44d4023cd35a67418e2/zhipu-chibi-tech-v2/qa/previews/running.webp",
+    "sha256": "df15ff983b3c1d75147c205361e659b5c6f6c695ae24b39a40f1b9352df24190"
+  }
+]
