@@ -1,5 +1,5 @@
 {
-  "containerUrl": "http://127.0.0.1:48090",
+  "containerUrl": "http://100.87.254.68:48080",
   "voiceUrl": "http://127.0.0.1:8891",
   "port": 5193,
   "origins": [

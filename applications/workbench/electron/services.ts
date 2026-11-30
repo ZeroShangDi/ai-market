@@ -21,6 +21,7 @@ export interface ServiceState {
   detail?: string;
   pair?: PairInfo;
   agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+  phoneOnline?: boolean;
   paired?: boolean;
   device?: { name: string; pairedAt: number } | null;
 }
@@ -77,6 +78,7 @@ export function startAgentLink(
     dataDir?: string;
     port?: number;
     publicUrl?: string;
+    onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
     agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
   } = {}
@@ -114,6 +116,13 @@ export function startAgentLink(
   handle.state = { status: 'starting' };
   const lines = readline.createInterface({ input: child.stdout! });
   lines.on('line', (line) => {
+    const binding = line.match(/workbench-binding:(\{.*\})/);
+    if (binding) {
+      try {
+        Object.assign(handle.state, JSON.parse(binding[1]));
+        options.onBindingChanged?.(handle.state);
+      } catch { /* Ignore malformed service output. */ }
+    }
     const pair = line.match(/配对页:\s*(http:\/\/\S+)/);
     if (pair) handle.state.pairUrl = pair[1];
     const base = line.match(/局域网地址:\s*(http:\/\/\S+)/);
@@ -129,7 +138,8 @@ export function startAgentLink(
           baseUrl?: string; altBaseUrl?: string; instance?: string; code?: string;
           expiresAt?: number; payload?: string; qr?: string;
           agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
-                  paired?: boolean;
+          phoneOnline?: boolean;
+  paired?: boolean;
           device?: { name: string; pairedAt: number } | null;
         };
         handle.state = {
@@ -158,7 +168,8 @@ export function startAgentLink(
     }
   });
   child.stderr?.on('data', (chunk: Buffer) => {
-    handle.state = { status: 'error', detail: firstLine(chunk.toString('utf8')) };
+    // stderr 也包含运行期警告，不能据此清除地址或判定服务停止。
+    handle.state = { ...handle.state, detail: firstLine(chunk.toString('utf8')) };
   });
   const startupTimer = setTimeout(() => {
     if (handle.state.status !== 'running') {
@@ -242,6 +253,7 @@ export function startHub(
     port?: number;
     token?: string;
     agents?: unknown[];
+    onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
     controller?: { endpoint: string; token: string };
     cmb?: { baseUrl?: string; cookie?: string; csrf?: string; project?: string };

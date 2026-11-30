@@ -62,7 +62,7 @@ export function defaultSettings(): WorkbenchSettings {
     model: { url: '', model: '', key: '' },
     cmb: { baseUrl: 'http://127.0.0.1:8787', cookie: '', csrf: '', project: '' },
     voice: { enabled: true, stt: 'local-qwen', tts: 'local-qwen', port: 48093 },
-    network: { port: 34120, publicUrl: '', voicePublicUrl: '' },
+    network: { port: 34120, publicUrl: 'http://100.87.254.68:34120', voicePublicUrl: '' },
     agents: {},
     ui: { launchAtLogin: false }
   };
@@ -97,7 +97,7 @@ function merge(base: WorkbenchSettings, raw: Partial<WorkbenchSettings> & { vers
     },
     network: {
       port: Number(raw.network?.port) || base.network.port,
-      publicUrl: str(raw.network?.publicUrl, base.network.publicUrl).trim(),
+      publicUrl: str(raw.network?.publicUrl, base.network.publicUrl).trim() || base.network.publicUrl,
       voicePublicUrl: str(raw.network?.voicePublicUrl, base.network.voicePublicUrl).trim()
     },
     agents: { ...base.agents, ...(raw.agents && typeof raw.agents === 'object' ? raw.agents : {}) },

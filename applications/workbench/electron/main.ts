@@ -116,6 +116,7 @@ async function startAll(): Promise<void> {
       repoRoot,
       { url: process.env.VOICE_PUBLIC_URL, token: voice?.token },
       {
+        onBindingChanged: (state) => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:link-changed', state); },
         port: settings.network.port,
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
@@ -380,6 +381,15 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('workbench:character:actions', (_event, id: string) => characterActions(repoRoot, id));
   ipcMain.handle('workbench:character:save', (_event, id: string, patch: unknown) => saveCharacter(repoRoot, id, patch as any));
+  ipcMain.handle('workbench:phone-status', async () => {
+    if (!link?.state.endpoint) return false;
+    try {
+      const response = await fetch(`${link.state.endpoint}/api/host/status`, { headers: { Authorization: `Bearer ${link.token}` }, signal: AbortSignal.timeout(4000) });
+      if (!response.ok) return false;
+      const body = await response.json() as { phoneOnline?: boolean };
+      return Boolean(body.phoneOnline);
+    } catch { return false; }
+  });
   ipcMain.handle('workbench:pair:refresh', () => refreshPair());
   ipcMain.handle('workbench:pair:unpair', () => unpair());
   ipcMain.handle('workbench:diagnose', () => diagnose());

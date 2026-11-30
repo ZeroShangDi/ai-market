@@ -50,6 +50,15 @@ export function normalizeConnection(baseUrl:string,tenantId:string){
   return {baseUrl:normalized,tenantId:tenantId.trim()};
 }
 export function createClient(transport: Transport, settings: () => { baseUrl: string; tenantId: string }) {
+  async function requestWithFallback(method:string,url:string,headers:Record<string,string>,body?:unknown):Promise<Response> {
+    try { return await transport.request(method,url,headers,body); }
+    catch(error) {
+      // Only transport failures on local server addresses use the configured tailnet server.
+      const local=/^http:\/\/(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?(?=\/)/;
+      if(!local.test(url))throw error;
+      return transport.request(method,url.replace(local,'http://100.87.254.68:48080'),headers,body);
+    }
+  }
   let access = '', refresh = '', generation = 0, identity: Identity | null = null;
   let refreshing: Promise<void> | undefined;
   const listeners = new Set<(value:Identity|null)=>void>();
@@ -78,7 +87,7 @@ export function createClient(transport: Transport, settings: () => { baseUrl: st
     if (!token) throw new Error('请重新登录');
     const task = (async () => {
       try {
-        const data = unwrap(await transport.request('POST', target('/admin-api/system/auth/refresh-token?refreshToken='+encodeURIComponent(token)), headers(false)));
+        const data = unwrap(await requestWithFallback('POST', target('/admin-api/system/auth/refresh-token?refreshToken='+encodeURIComponent(token)), headers(false)));
         if (version !== generation) throw new Error('会话已变更');
         if (!data?.accessToken || !data?.refreshToken) throw new Error('登录响应无效');
         access = data.accessToken; refresh = data.refreshToken;
@@ -89,11 +98,11 @@ export function createClient(transport: Transport, settings: () => { baseUrl: st
   }
   async function request(method: string, path: string, body?: unknown, auth = true) {
     const version = generation;
-    let result = await transport.request(method, target(path), headers(auth), body);
+    let result = await requestWithFallback(method, target(path), headers(auth), body);
     if (auth && version !== generation) throw new Error('会话已变更');
     if (auth && (result.status === 401 || result.data?.code === 401)) {
       await renew();
-      result = await transport.request(method, target(path), headers(), body);
+      result = await requestWithFallback(method, target(path), headers(), body);
     }
     if (auth && version !== generation) throw new Error('会话已变更');
     return unwrap(result);

@@ -37,6 +37,9 @@ const link = createPhoneLink({
   publicUrl,
   port,
   host,
+  log: (_level, message) => {
+    if (message.startsWith('workbench-binding:')) console.log(message);
+  },
   onMessage: async (message) => {
     console.log(`[agent-link] 收到手机消息 #${message.seq}: ${message.text}`);
     if (echo) link.send(`收到：${message.text}`);

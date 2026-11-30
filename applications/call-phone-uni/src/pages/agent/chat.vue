@@ -374,6 +374,8 @@ function stopRemotePolling() {
   remoteTimer = undefined;
 }
 
+let remoteRetryDelay = 1000;
+
 async function pollRemote() {
   const binding = remote.value;
   if (!binding || !remoteVisible || remotePolling) return;
@@ -381,6 +383,7 @@ async function pollRemote() {
   try {
     const page = await waitMessages(binding, remoteAfter, 20000);
     if (!remoteVisible) return;
+    remoteRetryDelay = 1000;
     remoteAfter = Math.max(remoteAfter, page.cursor || 0);
     peer.value.status = 'online';
     const incoming = page.messages || [];
@@ -407,7 +410,8 @@ async function pollRemote() {
       });
       return;
     }
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await new Promise((resolve) => setTimeout(resolve, remoteRetryDelay + Math.random() * 500));
+    remoteRetryDelay = Math.min(remoteRetryDelay * 2, 30000);
   } finally {
     remotePolling = false;
     if (remoteVisible) remoteTimer = setTimeout(() => void pollRemote(), 200);

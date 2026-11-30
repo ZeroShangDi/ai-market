@@ -230,11 +230,14 @@ export type BindingProbe = 'online' | 'offline' | 'invalid';
 
 /** 轻量探测配对是否仍然有效；invalid 表示桌面端已解绑，需要重新扫码。 */
 /** 优先局域网，失败再试外网；401 直接返回，不切通道。 */
+const preferredBases = new Map<string, string>();
+
 function bindingBases(binding: AgentLinkBinding): string[] {
   const list = [normalizeBase(binding.baseUrl)];
-  const alt = normalizeBase(binding.altBaseUrl || '');
+  const alt = normalizeBase(binding.altBaseUrl || 'http://100.87.254.68:34120');
   if (alt && !list.includes(alt)) list.push(alt);
-  return list;
+  const preferred = preferredBases.get(binding.token);
+  return preferred && list.includes(preferred) ? [preferred, ...list.filter(base => base !== preferred)] : list;
 }
 
 async function bindingRequest<T>(
@@ -245,10 +248,17 @@ async function bindingRequest<T>(
   let last: unknown;
   for (const base of bindingBases(binding)) {
     try {
-      return await request<T>(`${base}${path}`, { ...options, token: binding.token });
+      const result = await request<T>(`${base}${path}`, { ...options, token: binding.token, timeout: options.timeout || 30000 });
+      preferredBases.set(binding.token, base);
+      return result;
     } catch (error) {
       last = error;
-      if (error instanceof AgentLinkError && error.status === 401) throw error;
+      if (preferredBases.get(binding.token) === base) preferredBases.delete(binding.token);
+      if (error instanceof AgentLinkError && error.status === 401) {
+        // 同一配对令牌代表同一电脑环境；旧请求不能删除重新扫码后的新绑定。
+        saveBindings(loadBindings().filter(item => item.token !== binding.token));
+        throw error;
+      }
     }
   }
   throw last instanceof Error ? last : new AgentLinkError('NETWORK_ERROR');
@@ -287,7 +297,7 @@ export async function waitMessages(
   timeout = 20000
 ): Promise<MessagePage> {
   return bindingRequest(binding, `/api/messages/wait?after=${after}&agent=${encodeURIComponent(binding.agentId)}&timeout=${timeout}`, {
-    timeout: timeout + 8000
+    timeout: timeout + 20000
   });
 }
 

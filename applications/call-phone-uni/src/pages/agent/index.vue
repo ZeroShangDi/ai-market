@@ -119,7 +119,8 @@ async function refreshStatuses() {
     const next = { ...statuses.value };
     for (const { agentId, state } of results) next[agentId] = state === 'online' ? 'online' : 'offline';
     statuses.value = next;
-    await syncAgents(targets);
+    await syncAgents(targets.filter(binding => !results.some(result => result.agentId === binding.agentId && result.state === 'invalid')));
+    bindings.value = loadBindings();
   } catch {
     /* 本轮探测失败时保留上一次状态，等待下一轮。 */
   } finally {

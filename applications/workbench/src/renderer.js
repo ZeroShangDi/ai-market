@@ -95,7 +95,7 @@ function renderTopbar() {
   const actions = [];
   if (state.page === 'agents') {
     actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
-    actions.push('<button class="btn primary" data-act="scan">连接手机</button>');
+
   } else if (state.page === 'characters') {
     actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
   } else {
@@ -144,20 +144,16 @@ function agentsPage() {
     ? `<div class="device">
         <span class="phone">▤</span>
         <div style="flex:1">
-          <b>${esc(link.device?.name || '已连接的手机')}</b>
+          <b>${esc(link.device?.name || '已连接的手机')}</b><span>${link.phoneOnline ? '在线' : '离线'}</span>
           <span>${link.pair?.altBaseUrl ? '局域网优先，外出时走外网地址' : '局域网连接'} · 配对一直保留，重启不用重扫</span>
         </div>
         <button class="btn small ghost" data-act="unpair">断开</button>
       </div>`
-    : `<div class="device">
-        <span class="phone">▤</span>
-        <div style="flex:1"><b>还没有手机连接</b><span>在手机 App「Agent 消息 → + → 扫码连接」里扫描二维码</span></div>
-        <button class="btn small" data-act="scan">连接手机</button>
-      </div>`;
+    : `<div class="empty" style="margin-top:14px">还没有连接手机，点击「连接手机」扫码连接。</div>`;
 
   return `
     <div class="agent-grid">${cards || '<div class="empty">没有可接入的 Agent</div>'}</div>
-    <div class="section-head"><h2>我的手机</h2><span>${link.paired ? '1 台设备' : '未连接'}</span></div>
+    <div class="section-head"><h2>我的手机</h2><div class="actions"><button class="btn primary" data-act="scan">连接手机</button></div></div>
     ${device}
   `;
 }
@@ -360,12 +356,16 @@ function settingsPage() {
 
 /* ---------------- diagnostics ---------------- */
 
+let diagnosticsBusy = false;
 async function loadDiagnostics() {
+  if (diagnosticsBusy) return;
+  diagnosticsBusy = true;
   try {
     state.diagnostics = await api.diagnose();
   } catch (error) {
     state.diagnostics = [{ id: 'error', label: '检测', ok: false, detail: String(error.message || error) }];
   }
+  diagnosticsBusy = false;
   renderDiag();
 }
 
@@ -395,8 +395,8 @@ function renderDiag() {
 /* ---------------- QR ---------------- */
 
 async function openQr() {
-  let pair = state.info.link?.pair;
-  if (!pair) {
+  let pair;
+  {
     try {
       pair = await api.refreshPair();
     } catch (error) {
@@ -808,4 +808,23 @@ api.onInfoChanged((info) => {
   state.info = info;
   renderAll();
 });
+
+
+api.onLinkChanged((link) => {
+  if (!state.info) return;
+  state.info.link = link;
+  renderAll();
+  if (link.paired) closeQr();
+});
+
+// 服务和网络可在启动后改变，独立复检，不依赖当前页面或手机绑定状态。
+setInterval(() => { if (state.info) void loadDiagnostics(); }, 10000);
+
+let statusRefreshing = false;
+setInterval(async () => {
+  if (statusRefreshing || !state.info || state.page !== 'agents' || !$('#agent-drawer').hidden) return;
+  statusRefreshing = true;
+  try { state.info.link.phoneOnline = await api.phoneStatus(); renderPage(); } catch { /* Keep the last visible state. */ }
+  finally { statusRefreshing = false; }
+}, 10000);
 

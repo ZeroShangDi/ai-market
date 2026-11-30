@@ -252,12 +252,19 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     return result;
   }
 
+  let phoneLastSeen = 0;
+  function notifyBinding() {
+    const pairing = store.pairing();
+    log('info', `workbench-binding:${JSON.stringify({ paired: Boolean(pairing), device: pairing ? { name: pairing.name, pairedAt: pairing.pairedAt } : null })}`);
+  }
   function auth(req: http.IncomingMessage) {
     const header = String(req.headers.authorization || '');
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
     const pairing = store.pairing();
     if (!token || !pairing) return null;
-    return safeEqual(sessions.verify(token), pairing.tokenHash) ? pairing : null;
+    if (!safeEqual(sessions.verify(token), pairing.tokenHash)) return null;
+    phoneLastSeen = Date.now();
+    return pairing;
   }
 
   function fileAuth(req: http.IncomingMessage, url: URL) {
@@ -304,6 +311,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const pairing = store.pairing();
     const active = sessions.get();
     return {
+      phoneOnline: Boolean(pairing) && Date.now() - phoneLastSeen < 45000,
       paired: Boolean(pairing),
       device: pairing ? { name: pairing.name, pairedAt: pairing.pairedAt } : null,
       code: active?.code || null,
@@ -403,6 +411,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const body = await readBody(req);
       if (body.key !== pageKey) return json(res, 403, { ok: false, error: 'FORBIDDEN' });
       store.clearPairing();
+      notifyBinding();
       session = sessions.create();
       return json(res, 200, { ok: true });
     }
@@ -416,6 +425,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         return json(res, 400, result);
       }
       store.setPairing((result as any).pairing);
+      phoneLastSeen = Date.now();
+      notifyBinding();
       log('info', `手机已绑定：${(result as any).pairing.name}`);
       return json(res, 200, {
         ok: true,
@@ -652,6 +663,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'POST' && url.pathname === '/api/host/unpair') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       store.clearPairing();
+      notifyBinding();
       session = sessions.create();
       return json(res, 200, { ok: true });
     }
@@ -709,6 +721,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const pairing = auth(req);
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       store.clearPairing();
+      notifyBinding();
       return json(res, 200, { ok: true });
     }
 
@@ -837,7 +850,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
           if (!res.headersSent) json(res, status, { ok: false, error: error.code || 'INTERNAL' });
         });
       });
-      server.keepAliveTimeout = 5000;
+      // 保留空闲连接供状态探测和消息请求复用，减少高延迟网络重复握手。
+      server.keepAliveTimeout = 65000;
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject);
         server.listen(port, host, () => {
@@ -873,7 +887,10 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       approvals.clear();
       for (const entry of questions.values()) clearTimeout(entry.timer);
       questions.clear();
-      if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+      if (server) await new Promise<void>((resolve) => {
+        server!.close(() => resolve());
+        server!.closeAllConnections();
+      });
       server = null;
     },
 

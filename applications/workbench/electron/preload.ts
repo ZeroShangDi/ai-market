@@ -8,6 +8,12 @@ const api = {
   },
   startAgentTest: (agentId: string) => ipcRenderer.invoke('workbench:agent:test:start', agentId),
   readAgentTest: (id: string) => ipcRenderer.invoke('workbench:agent:test:read', id),
+  phoneStatus: () => ipcRenderer.invoke('workbench:phone-status'),
+  onLinkChanged: (listener: (state: unknown) => void) => {
+    const handler = (_event: unknown, state: unknown) => listener(state);
+    ipcRenderer.on('workbench:link-changed', handler);
+    return () => ipcRenderer.removeListener('workbench:link-changed', handler);
+  },
   selectDirectory: (current: string) => ipcRenderer.invoke('workbench:select-directory', current),
   refreshAgents: () => ipcRenderer.invoke('workbench:agents:refresh'),
   info: () => ipcRenderer.invoke('workbench:info'),
