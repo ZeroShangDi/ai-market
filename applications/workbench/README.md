@@ -41,6 +41,8 @@ Workbench 会尝试启动 `servers/voice/.venv/bin/python -m voice_service.serve
 
 开发环境的 Claude Desktop 自动初始化还需要 CMB 的原生组件：在仓库根目录执行 `python3 servers/codex-mobile-bridge/scripts/build-client-helpers.py` 构建并自检。正式打包应随控制器提供对应平台组件。
 
+开发环境先在 CMB 源码目录创建 `.venv`，并用该环境安装上游 `requirements-desktop.txt`（包括 Claude 无消息初始化所需的传递依赖 `cryptography`）。控制器优先使用显式 `CMB_PYTHON`，否则使用 CMB 源码目录的 `.venv/bin/python`（Windows 为 `.venv/Scripts/python.exe`）；未创建 `.venv` 时沿用 `python3`，已有但不完整的环境会明确报错。
+
 开发环境需要 Python 3 与 `servers/codex-mobile-bridge` 本地源码；源码为独立仓库，不随本仓库提交。可通过 `CMB_PYTHON`、`CMB_SOURCE_ROOT`、`CMB_DATA_DIR` 指定已有运行环境。缺失或连接失败会显示原因。独立 CMB 网关占用相同数据目录时，须先停止该网关，避免重复控制客户端。
 
 验证：`npm run build`、`npm --prefix ../../servers/agent-hub test`、`python3 ../../plugins/cmb-controller/test_controller.py`。运行状态不是模型收发验收结果；手机端往返、权限待办和不同客户端附件支持范围仍需逐项实测。

@@ -2,6 +2,8 @@
 
 复用本机 CMB 的 Desktop、DesktopSessions 和 Bridge API，统一发现、启用与控制 Codex、DeepSeek Harness、Claude。只监听回环地址，随机端口和临时令牌由工作台管理，令牌经标准输入传入，不使用网页 Cookie/CSRF。
 
+运行解释器由工作台按 `CMB_PYTHON`、CMB 源码目录的标准 `.venv`、系统 `python3` 顺序选择；标准 `.venv` 需安装上游 `requirements-desktop.txt`，已有但缺失解释器或不可执行的环境不自动回退。
+
 默认复用 `servers/codex-mobile-bridge/.local`，可用 `CMB_DATA_DIR` 指定已有 CMB 数据目录，`CMB_SOURCE_ROOT` 指定 CMB 源码位置。检测到该目录有运行中的独立 CMB 网关时拒绝另建会话控制实例，避免两个控制器并发操作同一套客户端；先停止独立网关再使用工作台。
 
 登录、系统权限与 CMB 的初始化限制继续由原客户端及 CMB 执行。被动状态刷新不启用客户端、不创建会话；启用沿用工作台 Agent 开关。文字和图片通过 CMB 的会话与附件接口转交，其他附件遵循 CMB 各客户端的支持范围。会话复用及操作结果未知时不重放消息。

@@ -1,16 +1,32 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { setControllerClients } from './agents';
 
 export interface ControllerClient {
   id: string; installed: boolean; configured: boolean; connected: boolean; running: boolean; checking?: boolean; available: boolean; enabled: boolean; reason: string;
 }
 
+export function controllerPython(source: string, configured = process.env.CMB_PYTHON): string {
+  if (configured) return configured;
+  const environment = path.join(source, '.venv');
+  if (!existsSync(environment)) return 'python3';
+  const python = process.platform === 'win32'
+    ? path.join(environment, 'Scripts', 'python.exe')
+    : path.join(environment, 'bin', 'python');
+  try {
+    accessSync(python, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
+  } catch {
+    throw new Error('CMB 本地 Python 环境不完整，请重新准备 .venv 或设置 CMB_PYTHON');
+  }
+  return python;
+}
+
 export async function startController(repoRoot: string, onChanged: () => void = () => {}) {
   const token = randomBytes(32).toString('base64url');
   const source = process.env.CMB_SOURCE_ROOT || path.join(repoRoot, 'servers', 'codex-mobile-bridge');
-  const child = spawn(process.env.CMB_PYTHON || 'python3', [path.join(repoRoot, 'plugins', 'cmb-controller', 'controller.py')], {
+  const child = spawn(controllerPython(source), [path.join(repoRoot, 'plugins', 'cmb-controller', 'controller.py')], {
     env: { ...process.env, CMB_SOURCE_ROOT: source }, stdio: ['pipe', 'pipe', 'pipe']
   });
   let endpoint = '';
