@@ -4,6 +4,7 @@ import { resumeLogging,pauseLogging,logger,runtimeFailure } from './services/log
 import {configureMobilePet,refreshMobilePet,onPetAction,setMobilePetText,setMobilePetEnabled,mobilePet} from './modules/mobile-pet';
 import {restorePackages,onPackageChange} from './modules/pet-packages';
 import {toggleDesktopVoice,closeVoice,closeAppVoice,onVoiceTranscript} from './modules/voice';
+import {mobileControlForeground,mobileControlBackground} from './modules/mobile-control/transport';
 import {voiceBubble} from './modules/voice/transcript';
 configureMobilePet({preferenceKey:'callphone.mobile-pet.enabled'});
 onPetAction(toggleDesktopVoice);
@@ -14,6 +15,7 @@ import { checkUpdates } from './services/updates';
 import { startApprovalWatcher, stopApprovalWatcher } from './services/approval-watcher';
 onShow(()=>{
   resumeLogging();
+  mobileControlForeground();
   startApprovalWatcher();
   refreshPhoneObservation();
   void restorePackages().then(refreshMobilePet).catch(()=>logger.warn('pet','restore.failed'));
@@ -21,7 +23,7 @@ onShow(()=>{
   if (typeof plus !== 'undefined' && plus.os.name === 'Android') void checkUpdates();
   // #endif
 });
-onHide(()=>{stopApprovalWatcher();closeAppVoice();pauseLogging();});
+onHide(()=>{mobileControlBackground();stopApprovalWatcher();closeAppVoice();pauseLogging();});
 onError(reason=>logger.error('runtime','uncaught',runtimeFailure(reason)));
 onUnhandledRejection(event=>logger.error('runtime','unhandled-rejection',runtimeFailure(event.reason)));
 </script>

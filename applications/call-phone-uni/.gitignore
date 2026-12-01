@@ -11,3 +11,6 @@ unpackage/
 .android-signing.local.json
 
 /static/app-icons/
+
+# Local dependency cache for HBuilderX UTS compilation
+/src/uni_modules/portable-pet-overlay/utssdk/app-android/libs/EasyFloat-2.0.4.aar

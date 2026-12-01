@@ -78,3 +78,11 @@ Node 22.18+（WebSocket）、pnpm，先安装本应用依赖：`pnpm --dir appli
 应用列表另有拨号入口，复用原 leven-call 云插件与公共适配器，须生成包含该插件的原生包；H5不能拨号。尚未新增客户管理或自动拨号业务。
 
 无障碍原生服务与本地 Operator 已落在 `src/uni_modules/portable-operator` 和 `src/modules/mobile-control`，调试与授权恢复见 [无障碍调试与授权恢复](docs/operator-debugging.md)。尚未接入桌面 WS 路由或固定软件函数，当前不能声称手机已能由桌面 Agent 远程控制。
+
+## 本地原生编译依赖
+
+HBuilderX 本地 UTS 编译前运行 `node scripts/prepare-native-deps.mjs`，下载并校验项目已声明的 EasyFloat 2.0.4。AAR 仅作为本机依赖缓存，不提交版本库。标准基座不包含无障碍服务等原生配置，真机控制必须使用包含对应原生插件的自定义基座或正式包。
+
+本地 AAR 与 Maven 坐标不能同时进入云构建。`pack-android-release.cjs` 会校验本地 AAR，并在本次打包期间排除重复 Maven 坐标、结束后恢复源码配置。制作支持直接运行的自定义调试基座使用 `npm run pack:android:safe -- --custom-base`；之后在 HBuilderX 使用自定义基座运行。
+
+手机已有正式 App 时，先核对签名。不同签名不得直接用 HBuilderX 本地基座覆盖（安装失败可能触发卸载回退）。可制作隔离测试基座：`npm run pack:android:safe -- --custom-base --package-name uni.UNID608100.controltest`，正式 App 与测试基座各自保留数据；后续 direct run 显式选择隔离包名。

@@ -1,5 +1,12 @@
 # App Operator
 
+## API 文档入口
+
+- [控制器 API](api.md)：实例方法、11 项动作、参数表、示例、返回值和错误码。
+- [原生 API](native-api.md)：UTS 导出、原生信封、Android API 对照及平台限制。
+
+以下研究记录含历史阶段描述，当前接口以以上 API 文档与源码为准。
+
 手机 App 内的底层观察与动作协议。与 Runtime 分工，桌面 Agent 通过独立 WS 通信层调用。这里不接收设备、账号、任务、会话、请求编号、过期或去重字段。
 
 ## 入口
@@ -56,7 +63,7 @@ verified 固定为 false，业务目标由桌面 Agent 重新观察验证。原�
 
 ## 仍未完成
 
-原生 Kotlin/UTS 尚未编译，资源合并、服务声明、真机开启、坐标系和机型兼容都需验证。没有自动启动控制、自动授权，也没有连通桌面 WS。生成轨迹带时间采样，但当前 Android Path 执行只保证路径几何与总时长，不保证逐点缓入缓出节奏。截图、按键、拖拽需后续完成。
+原生 Kotlin/UTS 尚未编译，资源合并、服务声明、真机开启、坐标系和机型兼容都需验证。没有自动启动控制、自动授权，也没有连通桌面 WS。生成轨迹带时间采样，但当前 Android Path 执行只保证路径几何与总时长，不保证逐点缓入缓出节奏。截图已有原生实现待真机验证；按键、拖拽仍未实现，不在 NativeDriver 可用能力列表中。
 
 参考：W3C Actions 的触摸序列与 Appium 手势分类；原生调用按 Android AccessibilityService/AccessibilityNodeInfo 文档实现。没有复制 Portal AGPL 源码，也不把浏览器 DOM、任意 JS repl 带入手机底层。
 
@@ -68,7 +75,7 @@ Operator 只报告原生观察和动作结果。暂停、停止、用户确认�
 
 DSH Go 的 `PhoneContracts` 将屏幕快照、目标和动作定义成独立 Kotlin 类型。它使用带屏幕前缀的快照 ID、递增的元素 ID，并要求动作只能引用当前任务实际返回的快照。我们的 `snapshotId + nodeRef` 采用同样的防旧引用原则。
 
-它的点击执行器按三层尝试。先执行节点动作，再向上查找可点击祖先，最后才使用坐标手势。它会等待 `dispatchGesture` 的完成或取消回调，不把“已派发”直接当成动作成功。我们下一步将把祖先回退和 GestureResultCallback 结果统一补到 Operator。
+它的点击执行器按三层尝试。先执行节点动作，再向上查找可点击祖先，最后才使用坐标手势。它会等待 `dispatchGesture` 的完成或取消回调，不把“已派发”直接当成动作成功。JS Operator 已实现可点击/长按祖先回退及几何校验，原生手势已等待 GestureResultCallback；实际机型效果仍需真机验证。
 
 它的截图执行器使用 Android 30+ `takeScreenshot`，Android 34+ 优先窗口截图，低版本使用显示截图。截图前隐藏悬浮控件，截图后恢复。安全窗口返回 secure 状态，不能伪造截图。截图还会限制尺寸并可叠加元素编号。
 
@@ -79,3 +86,7 @@ DSH Go 的 `PhoneContracts` 将屏幕快照、目标和动作定义成独立 Kot
 ### 截图实现状态
 
 `portable-operator` 已加入 Android 30+ `takeScreenshot` 回调、HardwareBuffer 转 Bitmap、JPEG 编码、尺寸和 Base64 回传。截图结果仍标记 `verified:false`，低于 Android 30 或系统截图失败时返回明确错误。
+
+## 2026-12-01 控制接入状态
+
+独立配对认证 WS 已接入 Runtime，用户在权限页主动开启；Agent 使用 plugins/mobile-control 的宿主接口调用。HBuilderX 本地编译与协议测试通过，本轮全部动作的真机测试尚未完成。能力发现不再包含未实现的 pressKey/drag。

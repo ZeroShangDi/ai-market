@@ -2,7 +2,7 @@ import {operatorExecute,operatorReady} from '@/uni_modules/portable-operator';
 const fail=(code:string)=>Object.assign(new Error(code),{code});
 /** Only local native calls. Nothing here opens a socket or enables accessibility. */
 export class NativeDriver {
- readonly capabilities=['observe','click','longClick','setText','swipe','scroll','back','home','recentApps','launchApp','screenshot','pressKey','drag'];
+ readonly capabilities=['observe','click','longClick','setText','swipe','scroll','back','home','recentApps','launchApp','screenshot'];
  available(){return operatorReady();}
  private call(payload:unknown):Promise<any>{
   if(!operatorReady())return Promise.reject(fail('ACCESSIBILITY_UNAVAILABLE'));

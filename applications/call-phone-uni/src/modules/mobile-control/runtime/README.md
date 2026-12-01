@@ -9,7 +9,7 @@
 - `gestures.mjs`：复用 bezier-js 生成有边界的曲线路径与时间采样。不是反检测保证；Android 当前不保证逐点时间曲线。
 - `apps.mjs`：预置函数注册/发现/调用，复用 semver 匹配版本；核验观察到的实际版本与前台应用，动作重新进入相同 Runtime/Operator。没有内置具体软件业务函数，没有远程源码 eval。
 - `calls.mjs`：类似 use_browser 的结构化调用入口，接受 action/apps/invoke/waitFor；与鉴权后的 WS 处理器衔接，不持有连接。连接/任务/路由字段须在外层处理，传入则拒绝。
-- `app.ts`：创建本地 Runtime、注册器和 NativeDriver。仅定义工厂，尚未接 App 的 WS 生命周期。
+- `app.ts`：创建本地 Runtime、注册器和 NativeDriver。由显式开启的 transport 连接生命周期创建和关闭，不在导入时自动开启。
 
 ## 调用示例
 
@@ -34,7 +34,7 @@ WS 接收方在既有认证/授权之后剥离连接信封，调用 dispatchRunt
 
 手机控制逻辑仅在 mobile-control 下的 operator、runtime 和 adapters 三个目录；原生配置和桥接按 uni 构建规则位于 uni_modules/portable-operator，属于 Operator 平台实现。host/operator-control 是上一轮桌面研究原型，不能用其 MCP、Node SQLite 等替代手机实现。
 
-未接桌面 WS，未注册具体 App 函数；Android 源码尚未原生编译或真机验证。只有 JS 层测试和浏览器构建验证，不能视作端到端完成。
+已通过 transport/session 接入独立配对认证 WS，未注册具体 App 函数。已完成 JS 与实际 WS 协议测试、App 资源及 HBuilderX 本地编译；测试基座已安装到手机，但因网络不通及 USB 不稳定，尚未完成真机端到端验收。
 
 只修改新应用 applications/call-phone-uni 内文件。下一步应先验证原生构建，再对接经确认的 WS 接收入口，最后做真实观察→动作→结果验证。
 

@@ -7,6 +7,7 @@ import { PhoneStore } from './store.js';
 import { PairingSessions } from './pairing.js';
 import { qrSvg } from './qr.js';
 import { renderPairPage } from './page.js';
+import { PhoneControl } from './control.js';
 import { FileStore } from './files.js';
 import type { AgentDescriptor, Attachment, PairingDecision, PhoneLink, PhoneLinkOptions, PromptAnswer, PromptQuestion, ReplySource, StoredMessage } from './types.js';
 
@@ -280,6 +281,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     return pairing;
   }
 
+  const control = new PhoneControl(req => Boolean(auth(req)), path.join(dataDir, 'control-receipts.json'));
+
   function fileAuth(req: http.IncomingMessage, url: URL) {
     const pairing = auth(req);
     if (pairing) return pairing;
@@ -428,6 +431,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'POST' && url.pathname === '/api/pair/revoke') {
       const body = await readBody(req);
       if (body.key !== pageKey) return json(res, 403, { ok: false, error: 'FORBIDDEN' });
+      control.disconnect();
       store.clearPairing();
       notifyBinding();
       session = sessions.create();
@@ -442,6 +446,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         log('warn', `配对失败：${(result as any).error}`);
         return json(res, 400, result);
       }
+      control.disconnect();
       store.setPairing((result as any).pairing);
       touchPhone(req);
       notifyBinding();
@@ -686,10 +691,22 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
 
     if (req.method === 'POST' && url.pathname === '/api/host/unpair') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      control.disconnect();
       store.clearPairing();
       notifyBinding();
       session = sessions.create();
       return json(res, 200, { ok: true });
+    }
+
+    if (url.pathname.startsWith('/api/host/control/')) {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      if (req.method === 'GET' && url.pathname === '/api/host/control/status') return json(res, 200, { ok: true, ...control.status() });
+      if (req.method === 'POST' && url.pathname === '/api/host/control/execute') return json(res, 200, { ok: true, result: await control.execute(await readBody(req)) });
+      if (req.method === 'POST' && url.pathname === '/api/host/control/cancel') {
+        const body = await readBody(req);
+        return json(res, 200, control.cancel(String(body.requestId || '')));
+      }
+      return json(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/host/read') {
@@ -762,6 +779,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'POST' && url.pathname === '/api/unbind') {
       const pairing = auth(req);
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      control.disconnect();
       store.clearPairing();
       notifyBinding();
       return json(res, 200, { ok: true });
@@ -892,6 +910,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
           if (!res.headersSent) json(res, status, { ok: false, error: error.code || 'INTERNAL' });
         });
       });
+      server.on('upgrade', (req, socket, head) => {
+        const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+        if (pathname !== '/api/control/socket') { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
+        control.upgrade(req, socket, head);
+      });
       // 保留空闲连接供状态探测和消息请求复用，减少高延迟网络重复握手。
       server.keepAliveTimeout = 65000;
       await new Promise<void>((resolve, reject) => {
@@ -921,6 +944,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     },
 
     async stop() {
+      control.close();
       for (const waiter of waiters) clearTimeout(waiter.timer);
       waiters.clear();
       for (const waiter of hostWaiters) clearTimeout(waiter.timer);

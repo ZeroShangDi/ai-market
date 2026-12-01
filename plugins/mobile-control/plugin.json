@@ -1,0 +1,1 @@
+{"id":"mobile-control","name":"手机无障碍控制","version":"0.1.0","entry":"cli.mjs","transport":"host-http-phone-websocket","capabilities":["devices.status","runtime.execute","runtime.cancel"]}

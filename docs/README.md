@@ -15,6 +15,8 @@ _trash/           待删备份，忽略提交
 
 ### 架构
 
+- [手机控制通信与验证架构](architecture/mobile-control.md)
+
 - [当前仓库架构](architecture/overview.md)
 - [全景架构图（HTML）](architecture/panorama.html)
 

@@ -108,7 +108,8 @@
         "navigationStyle": "custom",
         "backgroundColor": "#0d1119"
       }
-    }
+    },
+    {"path":"pages/control-test/index","style":{"navigationStyle":"custom"}}
   ],
   "globalStyle": {
     "navigationBarTextStyle": "black",

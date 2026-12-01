@@ -1,5 +1,12 @@
 import {actionCopy,error,operations} from './actions.mjs';
 export {operations};
+function nodeGeometry(snapshot,node){
+ const b=node.bounds,w=snapshot.display?.width,h=snapshot.display?.height;
+ if(!node.visible||!node.enabled||!b||![b.left,b.top,b.right,b.bottom].every(Number.isFinite)||b.right<=b.left||b.bottom<=b.top)throw error('TARGET_NOT_ACTIONABLE');
+ const point={x:Math.round((b.left+b.right)/2),y:Math.round((b.top+b.bottom)/2)};
+ if(!Number.isInteger(w)||!Number.isInteger(h)||point.x<0||point.y<0||point.x>=w||point.y>=h)throw error('OUT_OF_BOUNDS');
+ return {nodeRef:node.nodeRef,bounds:{...b},point};
+}
 export function resolveTarget(snapshot,target,{editable=false,clickable=false,scrollable=false,longClickable=false}={}){
  if(target.point){
   const {x,y}=target.point,w=snapshot.display?.width,h=snapshot.display?.height;
@@ -14,18 +21,15 @@ export function resolveTarget(snapshot,target,{editable=false,clickable=false,sc
  }else nodes=snapshot.nodes.filter(n=>Object.entries(target.match).every(([k,v])=>n[k]===v));
  if(!nodes.length)throw error('TARGET_NOT_FOUND');
  if(nodes.length!==1)throw error('TARGET_AMBIGUOUS');
- const node=nodes[0],b=node.bounds,w=snapshot.display?.width,h=snapshot.display?.height;
- if(!node.visible||!node.enabled||!b||![b.left,b.top,b.right,b.bottom].every(Number.isFinite)||b.right<=b.left||b.bottom<=b.top)throw error('TARGET_NOT_ACTIONABLE');
+ const node=nodes[0],geometry=nodeGeometry(snapshot,node);
  if(longClickable&&!node.longClickable||clickable&&!node.clickable||editable&&!node.editable||scrollable&&!node.scrollable){
   if(clickable||longClickable){
    const parts=node.nodeRef.split('.');
-   for(let i=parts.length-1;i>1;i--){const parentRef=parts.slice(0,i).join('.');const parent=snapshot.nodes.find(candidate=>candidate.nodeRef===parentRef);if(parent?.visible&&parent.enabled&&(clickable?parent.clickable:parent.longClickable)){const pb=parent.bounds;return {nodeRef:parent.nodeRef,bounds:{...pb},point:{x:Math.round((pb.left+pb.right)/2),y:Math.round((pb.top+pb.bottom)/2)},via:'ancestor'};}}
+   for(let i=parts.length-1;i>=1;i--){const parentRef=parts.slice(0,i).join('.');const parent=snapshot.nodes.find(candidate=>candidate.nodeRef===parentRef);if(parent?.visible&&parent.enabled&&(clickable?parent.clickable:parent.longClickable))return {...nodeGeometry(snapshot,parent),via:'ancestor'};}
   }
   throw error('TARGET_NOT_ACTIONABLE');
  }
- const point={x:Math.round((b.left+b.right)/2),y:Math.round((b.top+b.bottom)/2)};
- if(!Number.isInteger(w)||!Number.isInteger(h)||point.x<0||point.y<0||point.x>=w||point.y>=h)throw error('OUT_OF_BOUNDS');
- return {nodeRef:node.nodeRef,bounds:{...b},point};
+ return geometry;
 }
 const known=new Set(['INVALID_ARGUMENT','ACCESSIBILITY_UNAVAILABLE','UNSUPPORTED','CANCELLED','STALE_SNAPSHOT','WRONG_APPLICATION','TARGET_NOT_FOUND','TARGET_AMBIGUOUS','TARGET_NOT_ACTIONABLE','OUT_OF_BOUNDS','NODE_REQUIRED','NATIVE_REJECTED','INVALID_SNAPSHOT','PASSWORD_TARGET']);
 /** App-local primitive executor. Driver owns native completion, never business success. */

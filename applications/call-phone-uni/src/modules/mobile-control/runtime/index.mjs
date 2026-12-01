@@ -30,6 +30,18 @@ export class Runtime {
    started=true;
    if(combined.aborted)return failure('CANCELLED');
    if(this.paused)return failure('PAUSED');
+   if(this.rules.size){
+    let packageName=action.arguments?.packageName||action.arguments?.expectedPackage||expectedPackage;
+    if(!packageName){
+     const observed=await this.operator.execute({operation:'observe',arguments:{}},{signal:combined});
+     if(observed.status!=='completed')return observed;
+     packageName=observed.data.foregroundPackage;
+    }
+    const rule=this.appRule(packageName);
+    if(rule==='deny')return failure('APP_DENIED');
+    // Approval belongs to the bound outer permission workflow; never self-approve here.
+    if(rule==='confirm')return failure('NEEDS_CONFIRMATION');
+   }
    if(expectedPackage){
     const observed=await this.operator.execute({operation:'observe',arguments:{}},{signal:combined});
     if(observed.status!=='completed')return observed;
