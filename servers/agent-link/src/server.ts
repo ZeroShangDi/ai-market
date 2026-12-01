@@ -225,6 +225,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   let server: http.Server | null = null;
   let actualPort = port;
   let baseUrl = '';
+  let addressTimer: NodeJS.Timeout | undefined;
   let session = sessions.create();
 
   function fileType(mime: string): 'image' | 'audio' | 'file' {
@@ -281,7 +282,24 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     return pairing;
   }
 
-  const control = new PhoneControl(req => Boolean(auth(req)), path.join(dataDir, 'control-receipts.json'));
+  const control = new PhoneControl(req => Boolean(auth(req)), path.join(dataDir, 'control-receipts.json'), linkAddresses);
+
+  function linkAddresses() {
+    const localOnly = (host === '0.0.0.0' || host === '::') && baseUrl.startsWith('http://127.0.0.1:');
+    return { baseUrl: localOnly ? undefined : baseUrl, altBaseUrl: altBase, instance };
+  }
+
+  function refreshLinkAddress() {
+    const address = host === '0.0.0.0' || host === '::' ? lanAddress() : host;
+    const nextUrl = `http://${address.includes(':') ? `[${address}]` : address}:${actualPort}`;
+    if (nextUrl === baseUrl) return;
+    const previous = baseUrl;
+    baseUrl = nextUrl;
+    if (previous) {
+      control.publishAddresses();
+      log('info', `workbench-network:${baseUrl}`);
+    }
+  }
 
   function fileAuth(req: http.IncomingMessage, url: URL) {
     const pairing = auth(req);
@@ -324,6 +342,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   async function pairStatus() {
+    refreshLinkAddress();
     const pairing = store.pairing();
     const active = sessions.get();
     return {
@@ -346,6 +365,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   function pairPayload(): string {
+    refreshLinkAddress();
     // 用短的 http 链接，二维码密度低、普通扫码器也能识别；App 解析后取 origin 作为 base。
     const params = new URLSearchParams({
       v: '1',
@@ -446,6 +466,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         log('warn', `配对失败：${(result as any).error}`);
         return json(res, 400, result);
       }
+      refreshLinkAddress();
       control.disconnect();
       store.setPairing((result as any).pairing);
       touchPhone(req);
@@ -459,7 +480,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         instance,
         ...(altBase ? { altBaseUrl: altBase } : {}),
         agent: availableAgents()[0] || null,
-        baseUrl
+        baseUrl: linkAddresses().baseUrl
       });
     }
 
@@ -556,10 +577,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
 
     if (req.method === 'GET' && url.pathname === '/api/link/status') {
       const pairing = auth(req);
-      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED', instance });
       return json(res, 200, {
         ok: true,
         ...(await pairStatus()),
+        ...linkAddresses(),
         agents: availableAgents(),
         device: { name: pairing.name, pairedAt: pairing.pairedAt },
         cursor: cursor()
@@ -913,6 +935,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       server.on('upgrade', (req, socket, head) => {
         const pathname = new URL(req.url || '/', 'http://localhost').pathname;
         if (pathname !== '/api/control/socket') { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
+        refreshLinkAddress();
         control.upgrade(req, socket, head);
       });
       // 保留空闲连接供状态探测和消息请求复用，减少高延迟网络重复握手。
@@ -925,8 +948,9 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
           resolve();
         });
       });
-      const address = host === '0.0.0.0' || host === '::' ? lanAddress() : host;
-      baseUrl = `http://${address}:${actualPort}`;
+      refreshLinkAddress();
+      addressTimer = setInterval(refreshLinkAddress, 3000);
+      addressTimer.unref();
       return {
         port: actualPort,
         baseUrl,
@@ -944,6 +968,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     },
 
     async stop() {
+      clearInterval(addressTimer);
+      addressTimer = undefined;
       control.close();
       for (const waiter of waiters) clearTimeout(waiter.timer);
       waiters.clear();

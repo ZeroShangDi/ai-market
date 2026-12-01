@@ -5,6 +5,7 @@ import type { Duplex } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
+interface LinkAddresses { baseUrl?: string; altBaseUrl: string; instance: string }
 interface Device { deviceId: string; deviceEpoch: string; capabilities: string[]; connectedAt: number }
 interface Command { requestId: string; deviceId: string; deviceEpoch: string; expiresAt: string; call: unknown }
 interface RecordEntry { fingerprint: string; promise: Promise<any>; resolve: (result: any) => void; timer?: ReturnType<typeof setTimeout>; result?: any; command: Command }
@@ -17,7 +18,11 @@ export class PhoneControl {
   private socket?: WebSocket;
   private device?: Device;
   private readonly requests = new Map<string, RecordEntry>();
-  constructor(private readonly authenticate: (request: http.IncomingMessage) => boolean, private readonly journalFile: string) {
+  constructor(
+    private readonly authenticate: (request: http.IncomingMessage) => boolean,
+    private readonly journalFile: string,
+    private readonly addresses: () => LinkAddresses
+  ) {
     try {
       for (const row of JSON.parse(fs.readFileSync(journalFile, 'utf8'))) {
         if (!identifier(row.requestId) || typeof row.fingerprint !== 'string') continue;
@@ -37,6 +42,12 @@ export class PhoneControl {
     this.wss.handleUpgrade(req, socket, head, ws => this.connect(ws));
   }
   status() { return { connected: Boolean(this.socket && this.device), device: this.device || null }; }
+  publishAddresses() {
+    if (this.device && this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({ type: 'addresses', addresses: this.addresses() }));
+    }
+  }
+
   private connect(ws: WebSocket) {
     this.disconnect('CONNECTION_REPLACED');
     this.socket = ws;
@@ -58,7 +69,11 @@ export class PhoneControl {
         if (message.type !== 'hello' || !identifier(message.deviceId) || !identifier(message.epoch) || !Array.isArray(message.capabilities) || message.capabilities.length > 100 || message.capabilities.some((v: unknown) => !identifier(v))) { ws.close(1008, 'INVALID_HELLO'); return; }
         clearTimeout(helloTimer);
         this.device = { deviceId: message.deviceId, deviceEpoch: message.epoch, capabilities: message.capabilities, connectedAt: Date.now() };
-        ws.send(JSON.stringify({ type: 'ready', deviceId: message.deviceId, deviceEpoch: message.epoch }));
+        ws.send(JSON.stringify({ type: 'ready', deviceId: message.deviceId, deviceEpoch: message.epoch, addresses: this.addresses() }));
+        return;
+      }
+      if (message.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
         return;
       }
       if (message.type === 'result' && message.deviceEpoch === this.device.deviceEpoch && identifier(message.requestId)) {

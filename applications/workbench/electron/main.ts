@@ -265,7 +265,7 @@ async function diagnose() {
 
 async function refreshPair() {
   if (!link || !link.state.endpoint) throw new Error('配对服务未启动');
-  const response = await fetch(`${link.state.endpoint}/api/host/pair`, {
+  const response = await fetch(`${link.localEndpoint}/api/host/pair`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${link.token}` }
   });
@@ -277,7 +277,7 @@ async function refreshPair() {
 
 async function unpair() {
   if (!link || !link.state.endpoint) throw new Error('配对服务未启动');
-  const response = await fetch(`${link.state.endpoint}/api/host/unpair`, {
+  const response = await fetch(`${link.localEndpoint}/api/host/unpair`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${link.token}` }
   });
@@ -384,7 +384,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('workbench:phone-status', async () => {
     if (!link?.state.endpoint) return { phoneOnline: false, phoneTransport: 'offline' };
     try {
-      const response = await fetch(`${link.state.endpoint}/api/host/status`, { headers: { Authorization: `Bearer ${link.token}` }, signal: AbortSignal.timeout(4000) });
+      const response = await fetch(`${link.localEndpoint}/api/host/status`, { headers: { Authorization: `Bearer ${link.token}` }, signal: AbortSignal.timeout(4000) });
       if (!response.ok) throw new Error('配对状态不可用');
       const body = await response.json() as { phoneOnline?: boolean; phoneTransport?: 'lan' | 'public' | 'offline' };
       const status = { phoneOnline: Boolean(body.phoneOnline), phoneTransport: body.phoneOnline ? body.phoneTransport || 'offline' : 'offline' as const };

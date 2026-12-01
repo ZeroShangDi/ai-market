@@ -294,9 +294,13 @@ async function pairAgent(raw: string) {
     const claimed = await claimPair(payload, deviceName);
     const agents = (Array.isArray(claimed.agents) ? claimed.agents : [claimed.agent]).filter(agent => !agent.state || agent.state === 'ready');
     const altBaseUrl = claimed.altBaseUrl || payload.altBaseUrl;
+    const linkAddresses = { altBaseUrl, lanBaseUrl: claimed.baseUrl, linkInstance: claimed.instance };
+    const current = loadBindings().find(item => (claimed.instance && item.linkInstance === claimed.instance)
+      || item.baseUrl === payload.baseUrl || item.lanBaseUrl === payload.baseUrl);
+    const baseUrl = current?.baseUrl || payload.baseUrl;
     const now = Date.now();
-    for (const saved of loadBindings().filter(item => item.baseUrl === payload.baseUrl)) upsertBinding({ ...saved, token: claimed.token, hostEnabled: agents.some(agent => agent.id === saved.agentId), desktopName: claimed.desktop?.name || payload.name, altBaseUrl });
-    if (!agents.length) upsertBinding({ agentId: '__desktop__', name: payload.name, icon: '', baseUrl: payload.baseUrl, altBaseUrl, token: claimed.token, pairedAt: now, hostEnabled: false, desktopName: claimed.desktop?.name || payload.name });
+    for (const saved of loadBindings().filter(item => item.baseUrl === baseUrl)) upsertBinding({ ...saved, token: claimed.token, hostEnabled: agents.some(agent => agent.id === saved.agentId), desktopName: claimed.desktop?.name || payload.name, ...linkAddresses });
+    if (!agents.length) upsertBinding({ agentId: '__desktop__', name: payload.name, icon: '', baseUrl, ...linkAddresses, token: claimed.token, pairedAt: now, hostEnabled: false, desktopName: claimed.desktop?.name || payload.name });
     for (const agent of agents) {
       upsertBinding({
         agentId: agent.id,
@@ -304,8 +308,8 @@ async function pairAgent(raw: string) {
         hostEnabled: true,
         name: agent.name || payload.name,
         icon: agent.icon || payload.icon,
-        baseUrl: payload.baseUrl,
-        ...(altBaseUrl ? { altBaseUrl } : {}),
+        baseUrl,
+        ...linkAddresses,
         token: claimed.token,
         pairedAt: now,
         lastMessage: '已连接，点击开始聊天',
@@ -314,7 +318,7 @@ async function pairAgent(raw: string) {
     }
     bindings.value = loadBindings();
     const nextStatus = { ...statuses.value };
-    for (const agent of agents) nextStatus[bindingKey({ baseUrl: payload.baseUrl, agentId: agent.id })] = 'offline';
+    for (const agent of agents) nextStatus[bindingKey({ baseUrl, agentId: agent.id })] = 'offline';
     statuses.value = nextStatus;
     void refreshStatuses();
     uni.hideLoading();
