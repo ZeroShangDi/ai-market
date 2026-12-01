@@ -1,8 +1,9 @@
 import type { AgentLinkClient, IncomingMessage, ReplySource } from './agent-link.js';
-import type { DialogueAttachment, DialogueBackend } from './dialogue.js';
+import type { DialogueAttachment } from './dialogue.js';
 import type { AgentRegistry } from './agents.js';
 import type { VoiceTranscriber } from './voice.js';
 import type { TurnRouter, TurnKind } from './routing/index.js';
+import { loadConversationPlugin } from './conversation-plugin.js';
 import { cleanForSpeech } from './skills.js';
 
 const DEFAULT_MEDIA_TEXT: Record<string, string> = {
@@ -14,6 +15,7 @@ const DEFAULT_MEDIA_TEXT: Record<string, string> = {
 /** Chat envelope adapter. Media is downloaded and forwarded to the dialogue backend. */
 export class ChatService {
   private link: AgentLinkClient | null = null;
+  private readonly activity = new Map<string, { count: number; timer?: ReturnType<typeof setInterval>; updates: Promise<void> }>();
 
   constructor(
     private readonly agents: AgentRegistry,
@@ -34,12 +36,39 @@ export class ChatService {
     const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [] };
     const route = this.router ? await this.router.route(turn) : null;
     const entry = this.agents.get(agentId);
-    const backend = route?.target === 'agent' && entry.agent ? entry.agent : entry.dialogue;
-    const answer = await backend.reply(`[语音] ${text}`, [], { fromVoice: true, needsSearch: route?.needsSearch, needsTask: route?.needsTask });
-    return cleanForSpeech(answer);
+    const result = await loadConversationPlugin().run({ turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent });
+    return cleanForSpeech(result.text);
   }
 
   async handle(message: IncomingMessage): Promise<void> {
+    if (message.direction !== 'in') return;
+    const key = message.agent || '';
+    let lease = this.activity.get(key);
+    if (!lease) { lease = { count: 0, updates: Promise.resolve() }; this.activity.set(key, lease); }
+    const current = lease;
+    const publish = (state: 'thinking' | 'idle') => {
+      current.updates = current.updates.catch(() => {}).then(async () => {
+        try { await this.link?.setActivity?.(message.agent, state); } catch { /* Diagnostics cannot block the conversation. */ }
+      });
+      return current.updates;
+    };
+    current.count++;
+    if (current.count === 1) {
+      current.timer = setInterval(() => { void publish('thinking'); }, 30000);
+      await publish('thinking');
+    }
+    try { await this.handleTurn(message); }
+    finally {
+      current.count--;
+      if (current.count === 0) {
+        clearInterval(current.timer);
+        await publish('idle');
+        if (current.count === 0 && this.activity.get(key) === current) this.activity.delete(key);
+      }
+    }
+  }
+
+  private async handleTurn(message: IncomingMessage): Promise<void> {
     if (message.direction !== 'in') return;
     if (message.agent && !this.agents.has(message.agent)) {
       await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
@@ -48,16 +77,20 @@ export class ChatService {
     const type = message.type || 'text';
     const text = message.text.trim();
     let attachments: DialogueAttachment[] = [];
-    if (type !== 'text' && message.attachments?.length) {
+    if (message.attachments?.length) {
       try {
         for (const item of message.attachments) {
           const file = await this.link!.download(item.id);
           attachments.push({ buffer: file.buffer, name: item.name, mime: item.mime || file.mime });
         }
       } catch (error) {
-        await this.reply(`附件下载失败：${(error as Error).message.slice(0, 100)}`);
+        await this.reply(`附件下载失败：${(error as Error).message.slice(0, 100)}`, undefined, message.agent);
         return;
       }
+    }
+    if (type === 'audio' && attachments.length && !this.transcriber) {
+      await this.reply('语音识别服务未配置，请在电脑端配置语音服务或改用文字。', undefined, message.agent);
+      return;
     }
     let finalText = text;
     if (type === 'audio' && attachments.length && this.transcriber) {
@@ -65,7 +98,7 @@ export class ChatService {
         finalText = await this.transcriber.transcribe(attachments[0].buffer, attachments[0].mime);
         attachments = [];
       } catch (error) {
-        await this.reply(`语音转写失败：${(error as Error).message.slice(0, 100)}`);
+        await this.reply(`语音转写失败：${(error as Error).message.slice(0, 100)}`, undefined, message.agent);
         return;
       }
     }
@@ -74,30 +107,28 @@ export class ChatService {
       kind: (type === 'audio' ? 'voice' : type) as TurnKind,
       text: finalText || DEFAULT_MEDIA_TEXT[type] || '',
       fromVoice: type === 'audio',
-      attachments: message.attachments || []
+      attachments: attachments.length ? message.attachments || [] : []
     };
     const route = this.router ? await this.router.route(turn) : null;
     const entry = this.agents.get(message.agent);
+    let markedRead = false;
+    const onAccepted = async () => {
+      if (markedRead || !this.link) return;
+      try { await this.link.markRead([message.id]); markedRead = true; }
+      catch { /* Receipt delivery failure never changes backend execution or replays input. */ }
+    };
     try {
-      const usedAgent = route?.target === 'agent' && entry.agent ? entry.agent : null;
-      const backend = usedAgent || entry.dialogue;
-      const source = this.sourceFor(backend.name, usedAgent, route?.reason);
-      const answer = await backend.reply(
-        usedAgent && turn.fromVoice ? `[语音] ${turn.text}` : turn.text,
-        attachments,
-        { fromVoice: turn.fromVoice, needsSearch: route?.needsSearch, needsTask: route?.needsTask }
-      );
-      if (route?.reply === 'voice') await this.replyWithVoice(answer, source, entry.id);
-      else await this.reply(answer, source, entry.id);
+      const result = await loadConversationPlugin().run({
+        turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route,
+        direct: entry.dialogue, agent: entry.agent, onAccepted,
+        notify: (text) => this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement' }, entry.id)
+      });
+      const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
+      if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
+      else await this.reply(result.text, source, entry.id);
     } catch (error) {
       await this.reply(`我这边暂时没接上：${(error as Error).message.slice(0, 120)}`, undefined, entry.id);
     }
-  }
-
-  /** 按实际使用的后端标注来源；路由降级回 LLM 时不冒充桌面 Agent。 */
-  private sourceFor(backend: string, usedAgent: DialogueBackend | null, reason?: string): ReplySource {
-    const target = usedAgent || backend === 'dsh' || backend === 'cmb' ? 'agent' : 'direct';
-    return { target, backend, ...(reason ? { reason } : {}) };
   }
 
   private async reply(text: string, source?: ReplySource, agent?: string): Promise<void> {

@@ -8,9 +8,9 @@
         </view>
 
         <view class="peer">
-          <ChatAvatar :name="peer.name" :color="peer.color" :src="peer.avatar" :size="34" :radius="10" />
+          <ChatAvatar :name="peer.name" :color="peer.color" :src="peer.avatar" :fallback-src="peer.fallbackAvatar" :size="34" :radius="10" />
           <view class="peer-copy">
-            <text class="peer-name">{{ peer.name }}</text>
+            <view class="peer-title"><text class="peer-name">{{ peer.name }}</text><text v-if="thinking" class="thinking" aria-live="polite">思考中…</text></view>
             <view class="peer-meta">
               <view class="dot" :class="peer.status" />
               <text>{{ peer.typeLabel }} · {{ statusText(peer.status) }}</text>
@@ -133,6 +133,10 @@ import ChatEmojiPanel from '@/components/chat/ChatEmojiPanel.vue';
 import ChatMorePanel from '@/components/chat/ChatMorePanel.vue';
 import ChatVoiceOverlay from '@/components/chat/ChatVoiceOverlay.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
+import { agentAvatar } from '@/modules/agent-avatar';
+import { applyReadReceipts } from '@/modules/read-receipts';
+import { loadCallRecords, callRecordText } from '@/modules/call-history';
+import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { originText, statusText, type AgentStatus, type ChatMessage as ChatMessageItem, type MessageOrigin } from '@/types/chat';
 import {
@@ -141,8 +145,9 @@ import {
   AgentLinkError,
   fetchMessages,
   findBinding,
-  probeBinding,
-  removeBinding,
+  fetchLinkStatus,
+  bindingConnection,
+  removeDesktopBindings,
   sendMessage,
   unbindAgent,
   updateBinding,
@@ -157,7 +162,8 @@ const peer = ref({
   color: '#5b7cfa',
   typeLabel: '本地 Agent',
   status: 'checking' as AgentStatus,
-  avatar: ''
+  avatar: '',
+  fallbackAvatar: ''
 });
 
 const remote = ref<AgentLinkBinding | null>(null);
@@ -170,6 +176,7 @@ const recording = ref(false);
 const recordSeconds = ref(0);
 const holding = ref(false);
 const menuVisible = ref(false);
+const thinking = ref(false);
 
 const STATUS_INTERVAL = 10000;
 const BOTTOM_SLACK = 48;
@@ -177,6 +184,7 @@ const BOTTOM_SLACK = 48;
 let recordTimer: ReturnType<typeof setInterval> | undefined;
 let remoteTimer: ReturnType<typeof setTimeout> | undefined;
 let statusTimer: ReturnType<typeof setInterval> | undefined;
+let activityTimer: ReturnType<typeof setTimeout> | undefined;
 let bottomTimer: ReturnType<typeof setTimeout> | undefined;
 let statusBusy = false;
 let menuBusy = false;
@@ -186,6 +194,7 @@ let remotePolling = false;
 let remoteReady = false;
 let startY = 0;
 let recordCancelled = false;
+let recordingStartedAt = 0;
 let uid = 1000;
 let recorder: UniApp.RecorderManager | undefined;
 let recorderHooked = false;
@@ -214,7 +223,7 @@ const latestOrigin = computed<MessageOrigin | undefined>(() => {
 
 const routeLabel = computed(() => {
   const origin = latestOrigin.value;
-  return origin ? `最近：${originText(origin)}` : '自动路由';
+  return origin ? originText(origin) : '自动路由';
 });
 
 
@@ -233,7 +242,7 @@ onLoad((options = {}) => {
   setTimeout(measureMessagesView, 120);
 
   if (options.remote === '1') {
-    const binding = findBinding(options.agentId || '');
+    const binding = findBinding(options.agentId || '', options.baseUrl ? decodeURIComponent(options.baseUrl) : undefined);
     if (!binding) {
       uni.showToast({ title: '配对不存在，请重新扫码', icon: 'none' });
       setTimeout(() => uni.navigateBack(), 600);
@@ -246,7 +255,8 @@ onLoad((options = {}) => {
       color: binding.icon === 'dsh' ? '#e8eeff' : '#294fdb',
       typeLabel: '本地 Agent',
       status: 'checking',
-      avatar: binding.icon === 'dsh' ? '/static/agent-icons/dsh.png' : /^(data:image\/|https?:\/\/)/.test(binding.icon || '') ? binding.icon : ''
+      avatar: agentAvatar(binding, false),
+      fallbackAvatar: agentAvatar(binding, false)
     };
     void loadRemote();
     return;
@@ -257,6 +267,7 @@ onLoad((options = {}) => {
 
 onShow(() => {
   if (!remote.value) return;
+  mergeCallHistory();
   startRemotePolling();
   startStatusPolling();
 });
@@ -264,13 +275,15 @@ onShow(() => {
 onHide(() => {
   stopRemotePolling();
   stopStatusPolling();
+  cancelRecording();
 });
 
 onUnmounted(() => {
   if (keyboardHandler) (uni as any).offKeyboardHeightChange?.(keyboardHandler);
   clearTimeout(keyboardTimer);
   clearTimeout(bottomTimer);
-  stopRecordTimer();
+  cancelRecording();
+  audioPlayer?.destroy();
   stopRemotePolling();
   stopStatusPolling();
   blobUrls.forEach((url) => URL.revokeObjectURL(url));
@@ -286,20 +299,39 @@ function startStatusPolling() {
 function stopStatusPolling() {
   clearInterval(statusTimer);
   statusTimer = undefined;
+  clearTimeout(activityTimer);
+  activityTimer = undefined;
 }
 
 async function refreshStatus() {
   const binding = remote.value;
-  if (!binding || statusBusy) return;
+  if (!binding || statusBusy || !remoteVisible) return;
   statusBusy = true;
   try {
-    const state = await probeBinding(binding);
-    if (remote.value?.agentId !== binding.agentId) return;
-    peer.value.status = state === 'online' ? 'online' : 'offline';
+    const status = await fetchLinkStatus(binding);
+    if (remote.value?.agentId !== binding.agentId || remote.value?.baseUrl !== binding.baseUrl) return;
+    peer.value.status = bindingConnection(binding);
+    if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
+      const page = await fetchMessages(binding, 0);
+      applyReadReceipts(messages.value, page.messages);
+    }
+    thinking.value = isThinking(status.activityByAgent?.[binding.agentId]);
+    const agent = status.agents?.find(item => item.id === binding.agentId);
+    if (agent) {
+      binding.name = agent.name || binding.name;
+      binding.icon = agent.icon || '';
+      updateBinding(binding.agentId, { name: binding.name, icon: binding.icon }, binding.baseUrl);
+      peer.value.name = binding.name;
+    }
+    peer.value.avatar = agentAvatar(binding, true);
   } catch {
-    /* 保留上一次状态，等待下一轮心跳。 */
+    peer.value.status = 'offline';
+    peer.value.avatar = agentAvatar(binding, false);
+    thinking.value = false;
   } finally {
     statusBusy = false;
+    clearTimeout(activityTimer);
+    if (thinking.value && remoteVisible) activityTimer = setTimeout(() => void refreshStatus(), 2000);
   }
 }
 
@@ -322,14 +354,14 @@ function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatM
       id: row.id,
       side: row.direction === 'in' ? 'me' : 'other',
       time: row.at,
-      read: true,
+      read: row.read === true,
       ...(origin ? { origin } : {})
     } as ChatMessageItem;
     if (row.type === 'image' && attachment) {
       return { ...base, type: 'image', src: fileUrl(binding, attachment.id) };
     }
     if (row.type === 'audio' && attachment) {
-      return { ...base, type: 'voice', src: fileUrl(binding, attachment.id), duration: 1 };
+      return { ...base, type: 'voice', src: fileUrl(binding, attachment.id), duration: audioSeconds(row.duration) };
     }
     if (row.type === 'file' && attachment) {
       return { ...base, type: 'file', src: fileUrl(binding, attachment.id), name: attachment.name, size: attachment.size };
@@ -345,24 +377,46 @@ async function loadRemote() {
     const page = await fetchMessages(binding, 0);
     remoteAfter = page.cursor || 0;
     remoteReady = true;
-    peer.value.status = 'online';
+    peer.value.status = bindingConnection(binding);
     const allRows = page.messages || [];
     const rows = allRows.filter(isChatRow);
     if (rows.length) {
       messages.value = [{ id: 'remote-time', type: 'time', time: rows[0].at }, ...toChatMessages(rows, binding)];
       const last = rows[rows.length - 1];
-      updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at, unread: 0 });
+      updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at, unread: 0 }, binding.baseUrl);
     } else {
       messages.value = [{ id: 'remote-system', type: 'system', text: '已连接到本地 Agent，可以开始聊天了', time: Date.now() }];
     }
+    mergeCallHistory();
     scrollToBottom(120);
     startRemotePolling();
   } catch (error) {
     peer.value.status = 'offline';
     const message = error instanceof AgentLinkError ? `连接失败：${error.code}` : '连接失败';
     uni.showToast({ title: message, icon: 'none' });
-    messages.value = [{ id: 'remote-system', type: 'system', text: '暂时连不上本地 Agent，请确认同一 Wi-Fi 后重进', time: Date.now() }];
+    messages.value = [{ id: 'remote-system', type: 'system', text: '暂时连不上本地 Agent，请检查电脑和网络', time: Date.now() }];
+    mergeCallHistory();
   }
+}
+
+function mergeCallHistory() {
+  const binding = remote.value;
+  if (!binding) return;
+  const known = new Set(messages.value.map(item => item.id));
+  for (const record of loadCallRecords(binding)) {
+    if (!known.has(record.id)) messages.value.push({ id: record.id, type: 'call', side: 'me', text: callRecordText(record), time: record.startedAt, duration: record.duration });
+  }
+  messages.value.sort((a, b) => a.time - b.time);
+}
+
+function cancelRecording() {
+  recordCancelled = true;
+  holding.value = false;
+  recording.value = false;
+  stopRecordTimer();
+  if (h5Recorder?.state === 'recording') h5Recorder.stop();
+  else { h5Stream?.getTracks().forEach(track => track.stop()); h5Stream = undefined; }
+  try { recorder?.stop(); } catch { /* 录音尚未开始。 */ }
 }
 
 function startRemotePolling() {
@@ -388,7 +442,7 @@ async function pollRemote() {
     if (!remoteVisible) return;
     remoteRetryDelay = 1000;
     remoteAfter = Math.max(remoteAfter, page.cursor || 0);
-    peer.value.status = 'online';
+    peer.value.status = bindingConnection(binding);
     const incoming = page.messages || [];
     const known = new Set(messages.value.map((item) => item.id));
     const rows = incoming.filter(
@@ -397,7 +451,8 @@ async function pollRemote() {
     if (rows.length) {
       for (const message of toChatMessages(rows, binding)) messages.value.push(message);
       const last = rows[rows.length - 1];
-      updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at });
+      updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at }, binding.baseUrl);
+      void refreshStatus();
       if (stickToBottom) scrollToBottom();
     }
   } catch (error) {
@@ -482,14 +537,16 @@ async function sendText() {
   if (remote.value) {
     const binding = remote.value;
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    pushMessage({ type: 'text', side: 'me', text, read: true });
+    const local = pushMessage({ type: 'text', side: 'me', text, read: false });
     draft.value = '';
     panel.value = '';
     try {
       const result = await sendMessage(binding, text, clientId);
+      local.id = result.id;
+      activityTimer = setTimeout(() => void refreshStatus(), 400);
       remoteAfter = Math.max(remoteAfter, result.seq || 0);
-      updateBinding(binding.agentId, { lastMessage: text, lastAt: Date.now() });
-      peer.value.status = 'online';
+      updateBinding(binding.agentId, { lastMessage: text, lastAt: Date.now() }, binding.baseUrl);
+      peer.value.status = bindingConnection(binding);
     } catch {
       peer.value.status = 'offline';
       uni.showToast({ title: '发送失败，请检查局域网连接', icon: 'none' });
@@ -497,7 +554,7 @@ async function sendText() {
     return;
   }
 
-  pushMessage({ type: 'text', side: 'me', text, read: true });
+  pushMessage({ type: 'text', side: 'me', text, read: false });
   draft.value = '';
   panel.value = '';
 }
@@ -513,7 +570,7 @@ function deleteEmoji() {
 function startCall() {
   if (!remote.value) return;
   closePanels();
-  uni.navigateTo({ url: `/pages/call/voice?agentId=${encodeURIComponent(remote.value.agentId)}&name=${encodeURIComponent(peer.value.name)}` });
+  uni.navigateTo({ url: `/pages/call/voice?agentId=${encodeURIComponent(remote.value.agentId)}&baseUrl=${encodeURIComponent(remote.value.baseUrl)}&name=${encodeURIComponent(peer.value.name)}` });
 }
 
 function toggleVoice() {
@@ -537,10 +594,11 @@ function closePanels() {
 function startRecordTimer() {
   stopRecordTimer();
   recordSeconds.value = 0;
+  recordingStartedAt = Date.now();
   recordCancelled = false;
   recordTimer = setInterval(() => {
-    recordSeconds.value += 1;
-    if (recordSeconds.value >= 60) stopRecordTimer();
+    recordSeconds.value = recordingSeconds(recordingStartedAt);
+    if (recordSeconds.value >= 60) onHoldEnd();
   }, 1000);
 }
 
@@ -555,12 +613,15 @@ function getRecorder(): UniApp.RecorderManager | undefined {
   try {
     recorder ||= uni.getRecorderManager();
     if (recorder && !recorderHooked) {
+      recorder.onStart(() => { if (holding.value) startRecordTimer(); else { recordCancelled = true; recorder?.stop(); } });
       recorder.onStop((result) => {
         stopRecordTimer();
         if (recordCancelled) return;
         const path = result.tempFilePath;
         if (!path) return;
-        void sendVoice(path, Math.max(1, recordSeconds.value));
+        recording.value = false;
+        holding.value = false;
+        void sendVoice(path, audioSeconds(result.duration ? result.duration / 1000 : undefined) || recordingSeconds(recordingStartedAt));
       });
       recorder.onError(() => {
         stopRecordTimer();
@@ -581,7 +642,6 @@ function onHoldStart(event: any) {
   recording.value = true;
   startY = event.touches?.[0]?.clientY || 0;
   recordCancelled = false;
-  startRecordTimer();
 
   // #ifdef H5
   void beginRecording(null as unknown as UniApp.RecorderManager);
@@ -625,13 +685,14 @@ async function beginRecording(manager: UniApp.RecorderManager) {
 async function beginH5Recording() {
   try {
     h5Stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!holding.value) { h5Stream.getTracks().forEach(track => track.stop()); h5Stream = undefined; return; }
     h5Chunks = [];
     h5Recorder = new MediaRecorder(h5Stream);
     h5Recorder.ondataavailable = (event) => {
       if (event.data.size > 0) h5Chunks.push(event.data);
     };
     h5Recorder.onstop = () => {
-      const duration = Math.max(1, recordSeconds.value);
+      const duration = recordingSeconds(recordingStartedAt);
       const chunks = [...h5Chunks];
       h5Chunks = [];
       h5Stream?.getTracks().forEach((track) => track.stop());
@@ -643,6 +704,7 @@ async function beginH5Recording() {
       void sendVoice(url, duration, 'audio/webm');
     };
     h5Recorder.start();
+    startRecordTimer();
   } catch {
     holding.value = false;
     recording.value = false;
@@ -659,6 +721,7 @@ function onHoldMove(event: any) {
     recording.value = false;
     recordCancelled = true;
     stopRecordTimer();
+    cancelRecording();
   }
 }
 
@@ -697,9 +760,9 @@ function pickImage(source: 'album' | 'camera') {
     success: (result) => {
       const path = result.tempFilePaths?.[0];
       if (!path) return;
-      pushMessage({ type: 'image', side: 'me', src: path, read: true });
+      const local = pushMessage({ type: 'image', side: 'me', src: path, read: false });
       panel.value = '';
-      void sendRemoteAttachment(path, 'image', 'image.jpg', 'image/jpeg');
+      void sendRemoteAttachment(path, 'image', 'image.jpg', 'image/jpeg', local);
     }
   });
   // #endif
@@ -718,9 +781,9 @@ function pickH5Image() {
     reader.onload = () => {
       const path = String(reader.result || '');
       if (!path) return;
-      pushMessage({ type: 'image', side: 'me', src: path, read: true });
+      const local = pushMessage({ type: 'image', side: 'me', src: path, read: false });
       panel.value = '';
-      void sendRemoteAttachment(path, 'image', file.name || 'image.jpg', file.type || 'image/jpeg');
+      void sendRemoteAttachment(path, 'image', file.name || 'image.jpg', file.type || 'image/jpeg', local);
     };
     reader.readAsDataURL(file);
   }, { once: true });
@@ -736,9 +799,9 @@ function pickFile() {
       const file = result.tempFiles?.[0];
       if (!file) return;
       const path = file.path || file.tempFilePath;
-      pushMessage({ type: 'file', side: 'me', name: file.name || '未命名文件', size: file.size || 0, src: path, read: true });
+      const local = pushMessage({ type: 'file', side: 'me', name: file.name || '未命名文件', size: file.size || 0, src: path, read: false });
       panel.value = '';
-      if (path) void sendRemoteAttachment(path, 'file', file.name || 'file', file.type || 'application/octet-stream');
+      if (path) void sendRemoteAttachment(path, 'file', file.name || 'file', file.type || 'application/octet-stream', local);
     }
   });
   // #endif
@@ -747,31 +810,35 @@ function pickFile() {
   // #endif
 }
 
-async function sendRemoteAttachment(path: string, type: 'image' | 'audio' | 'file', name: string, mime: string) {
+async function sendRemoteAttachment(path: string, type: 'image' | 'audio' | 'file', name: string, mime: string, local: ChatMessageItem) {
   const binding = remote.value;
   if (!binding) return;
   try {
     const attachment = await uploadAttachment(binding, path, name, mime);
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type });
+    local.id = result.id;
+    activityTimer = setTimeout(() => void refreshStatus(), 400);
     remoteAfter = Math.max(remoteAfter, result.seq || 0);
-    updateBinding(binding.agentId, { lastMessage: type === 'image' ? '[图片]' : type === 'audio' ? '[语音]' : `[文件] ${name}`, lastAt: Date.now() });
+    updateBinding(binding.agentId, { lastMessage: type === 'image' ? '[图片]' : type === 'audio' ? '[语音]' : `[文件] ${name}`, lastAt: Date.now() }, binding.baseUrl);
   } catch {
     uni.showToast({ title: '附件发送失败，请检查连接', icon: 'none' });
   }
 }
 
 async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
-  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: true });
+  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false });
   const binding = remote.value;
   if (!binding) return;
   try {
     const attachment = await uploadAttachment(binding, path, mime === 'audio/webm' ? 'voice.webm' : 'voice.mp3', mime);
     local.src = fileUrl(binding, attachment.id);
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio' });
+    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio', duration });
+    local.id = result.id;
+    activityTimer = setTimeout(() => void refreshStatus(), 400);
     remoteAfter = Math.max(remoteAfter, result.seq || 0);
-    updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() });
+    updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
   } catch {
     uni.showToast({ title: '语音发送失败，请检查连接', icon: 'none' });
   }
@@ -805,13 +872,15 @@ async function unbindRemote() {
     success: async (result) => {
       if (!result.confirm || menuBusy) return;
       menuBusy = true;
+      stopRemotePolling();
+      stopStatusPolling();
       uni.showLoading({ title: '正在解绑…', mask: true });
       try {
         await unbindAgent(binding);
       } catch {
         /* 桌面端可能已先解绑，本地仍然清理 */
       }
-      removeBinding(binding.agentId);
+      removeDesktopBindings(binding);
       uni.hideLoading();
       menuBusy = false;
       uni.showToast({ title: '已解绑', icon: 'none' });
@@ -822,6 +891,7 @@ async function unbindRemote() {
 
 function onLongPress(message: ChatMessageItem) {
   if (message.type === 'time' || message.type === 'system') return;
+  if (message.type === 'call') return;
   uni.showActionSheet({
     itemList: ['复制', '删除'],
     success: ({ tapIndex }) => {
@@ -843,7 +913,12 @@ function previewImage(message: ChatMessageItem) {
 function playVoice(message: ChatMessageItem) {
   if (!message.src) return;
   audioPlayer?.stop();
+  audioPlayer?.destroy();
   audioPlayer = uni.createInnerAudioContext();
+  const player = audioPlayer;
+  const updateDuration = () => { const duration = audioSeconds(player.duration); if (duration) message.duration = duration; };
+  player.onCanplay(updateDuration);
+  player.onTimeUpdate(updateDuration);
   audioPlayer.src = message.src;
   audioPlayer.play();
 }
@@ -917,6 +992,8 @@ function back() {
   flex-direction: column;
   gap: 2px;
 }
+.peer-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.thinking { flex-shrink: 0; font-size: 11px; color: #98a2b3; font-weight: 400; }
 .peer-name {
   font-size: 16px;
   font-weight: 500;
@@ -950,7 +1027,7 @@ function back() {
   border-radius: 50%;
   background: #98a2b3;
 }
-.dot.online {
+.dot.online, .dot.lan, .dot.public {
   background: #12b76a;
 }
 .dot.checking {

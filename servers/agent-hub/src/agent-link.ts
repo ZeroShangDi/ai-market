@@ -33,6 +33,7 @@ interface ClientOptions {
   hostToken: string;
   cursorFile: string;
   onMessage: (message: IncomingMessage) => Promise<void> | void;
+  maxConcurrent?: number;
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
 
@@ -47,6 +48,10 @@ export class AgentLinkClient {
   private running = false;
   private stopped = false;
   private loop: Promise<void> | null = null;
+  private pollAbort: AbortController | null = null;
+  private readonly tasks = new Set<Promise<void>>();
+  private readonly accepted = new Map<string, { id: string; seq: number; agent?: string }>();
+  private readonly maxConcurrent: number;
 
   constructor(options: ClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
@@ -54,9 +59,11 @@ export class AgentLinkClient {
     this.cursorFile = options.cursorFile;
     this.onMessage = options.onMessage;
     this.log = options.log || (() => {});
+    this.maxConcurrent = Math.max(2, Math.min(16, options.maxConcurrent || 8));
     try {
-      const raw = JSON.parse(fs.readFileSync(this.cursorFile, 'utf8')) as { cursor?: unknown };
+      const raw = JSON.parse(fs.readFileSync(this.cursorFile, 'utf8')) as { cursor?: unknown; inFlight?: Array<{ id: string; seq: number; agent?: string }> };
       this.cursor = Number(raw.cursor) || 0;
+      for (const item of raw.inFlight || []) if (item.id && Number.isFinite(item.seq)) this.accepted.set(item.id, item);
     } catch {
       this.cursor = 0;
     }
@@ -71,52 +78,89 @@ export class AgentLinkClient {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.pollAbort?.abort();
     await this.loop?.catch(() => {});
+    await Promise.allSettled([...this.tasks]);
     this.running = false;
   }
 
   private saveCursor(): void {
-    try {
-      fs.mkdirSync(path.dirname(this.cursorFile), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(this.cursorFile, JSON.stringify({ cursor: this.cursor }), { mode: 0o600 });
-    } catch (error) {
-      this.log('warn', `cursor save failed: ${(error as Error).message}`);
-    }
+    fs.mkdirSync(path.dirname(this.cursorFile), { recursive: true, mode: 0o700 });
+    const temporary = `${this.cursorFile}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify({ cursor: this.cursor, inFlight: [...this.accepted.values()] }), { mode: 0o600 });
+    fs.renameSync(temporary, this.cursorFile);
+  }
+
+  private dispatch(message: IncomingMessage): void {
+    // Checkpoint acceptance before any side effect. A crash must never replay an uncertain write.
+    const previous = this.cursor;
+    this.cursor = Math.max(this.cursor, message.seq);
+    this.accepted.set(message.id, { id: message.id, seq: message.seq, ...(message.agent ? { agent: message.agent } : {}) });
+    try { this.saveCursor(); }
+    catch (error) { this.cursor = previous; this.accepted.delete(message.id); throw error; }
+    let task: Promise<void>;
+    task = Promise.resolve().then(() => this.onMessage(message)).catch(error => {
+      this.log('error', `message handler failed: ${(error as Error).message}`);
+    }).finally(() => {
+      this.tasks.delete(task);
+      this.accepted.delete(message.id);
+      try { this.saveCursor(); } catch { this.log('warn', 'message completion checkpoint failed; interrupted work will not be replayed'); }
+    });
+    this.tasks.add(task);
   }
 
   private async run(): Promise<void> {
+    this.pollAbort = new AbortController();
+    const signal = this.pollAbort.signal;
     try {
-      const status = await fetch(`${this.baseUrl}/api/host/status`, { headers: { Authorization: `Bearer ${this.hostToken}` } });
+      const status = await fetch(`${this.baseUrl}/api/host/status`, { headers: { Authorization: `Bearer ${this.hostToken}` }, signal });
       if (status.ok) {
         const body = await status.json() as { cursor?: number };
         if (typeof body.cursor === 'number' && this.cursor > body.cursor) {
           this.cursor = 0;
+          this.accepted.clear();
           this.saveCursor();
         }
       }
     } catch {
       // Inbox polling below will report the real connection error.
     }
+    // Restarted accepted work is uncertain. Report it, but never execute it a second time.
+    for (const item of [...this.accepted.values()]) {
+      if (this.stopped) break;
+      try { await this.send('上次处理被中断，结果需要核对；不会自动重新执行，请查看原会话。', [], undefined, item.agent); }
+      catch { this.log('warn', 'interrupted work notification failed'); }
+      this.accepted.delete(item.id);
+    }
+    try { this.saveCursor(); } catch { this.log('warn', 'startup checkpoint failed'); }
     while (!this.stopped) {
       try {
+        while (!this.stopped && this.tasks.size >= this.maxConcurrent) await Promise.race(this.tasks);
+        if (this.stopped) break;
         const response = await fetch(`${this.baseUrl}/api/host/inbox?after=${this.cursor}&timeout=20000`, {
-          headers: { Authorization: `Bearer ${this.hostToken}` }
+          headers: { Authorization: `Bearer ${this.hostToken}` }, signal
         });
         if (!response.ok) throw new Error(`inbox ${response.status}`);
         const body = await response.json() as { messages?: IncomingMessage[]; cursor?: number };
         for (const message of body.messages || []) {
-          try {
-            await this.onMessage(message);
-          } catch (error) {
-            this.log('error', `message handler failed: ${(error as Error).message}`);
-          }
+          while (!this.stopped && this.tasks.size >= this.maxConcurrent) await Promise.race(this.tasks);
+          if (this.stopped) break;
+          if (message.seq <= this.cursor) continue;
+          this.dispatch(message);
         }
-        this.cursor = Math.max(this.cursor, Number(body.cursor) || 0);
-        this.saveCursor();
+        if (!this.stopped) {
+          this.cursor = Math.max(this.cursor, Number(body.cursor) || 0);
+          this.saveCursor();
+        }
       } catch (error) {
         if (!this.stopped) {
           this.log('warn', `agent-link poll failed: ${(error as Error).message}`);
-          await new Promise((resolve) => setTimeout(resolve, 2000));
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(done, 2000);
+            function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }
+            signal.addEventListener('abort', done, { once: true });
+            if (signal.aborted) done();
+          });
         }
       }
     }
@@ -133,6 +177,22 @@ export class AgentLinkClient {
       body: JSON.stringify({ agents })
     });
     if (!response.ok) throw new Error(`setAgents failed ${response.status}`);
+  }
+
+  async markRead(ids: string[]): Promise<void> {
+    const response = await fetch(`${this.baseUrl}/api/host/read`, {
+      method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }), signal: AbortSignal.timeout(3000)
+    });
+    if (!response.ok) throw new Error(`read receipt ${response.status}`);
+  }
+
+  async setActivity(agent: string | undefined, state: 'thinking' | 'idle'): Promise<void> {
+    const response = await fetch(`${this.baseUrl}/api/host/activity`, {
+      method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent, state }), signal: AbortSignal.timeout(1500)
+    });
+    if (!response.ok) throw new Error(`activity ${response.status}`);
   }
 
   async send(text: string, attachments: string[] = [], source?: ReplySource, agent?: string): Promise<void> {

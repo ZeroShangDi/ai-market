@@ -1,4 +1,4 @@
-export type AgentStatus = 'checking' | 'online' | 'offline' | 'busy';
+export type AgentStatus = 'checking' | 'online' | 'offline' | 'busy' | 'lan' | 'public';
 
 export interface AgentConversation {
   id: string;
@@ -14,9 +14,12 @@ export interface AgentConversation {
   unread: number;
   /** 是否来自局域网配对的本地 Agent */
   remote?: boolean;
+  agentId?: string;
+  baseUrl?: string;
+  desktopName?: string;
 }
 
-export type ChatMessageType = 'text' | 'image' | 'voice' | 'video' | 'file' | 'time' | 'system';
+export type ChatMessageType = 'text' | 'image' | 'voice' | 'video' | 'file' | 'time' | 'system' | 'call';
 
 export interface MessageOrigin {
   target: 'direct' | 'agent';
@@ -40,6 +43,8 @@ export interface ChatMessage {
 }
 
 export function statusText(status: AgentStatus): string {
+  if (status === 'lan') return '局域网';
+  if (status === 'public') return '公网';
   if (status === 'checking') return '连接中';
   if (status === 'online') return '在线';
   if (status === 'busy') return '忙碌';
@@ -48,6 +53,7 @@ export function statusText(status: AgentStatus): string {
 
 export function originText(origin?: MessageOrigin): string {
   if (!origin) return '';
+  if (origin.reason === 'acknowledgement') return '处理中';
   if (origin.target === 'agent') return '桌面 Agent';
   return '直连 LLM';
 }

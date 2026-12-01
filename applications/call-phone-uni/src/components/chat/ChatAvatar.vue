@@ -1,6 +1,6 @@
 <template>
   <view class="chat-avatar" :style="boxStyle">
-    <image v-if="src" class="avatar-img" :src="src" mode="aspectFit" />
+    <image v-if="imageSrc" class="avatar-img" :src="imageSrc" @error="imageFailed = true" mode="aspectFit" />
     <text v-else class="initial" :style="textStyle">{{ initial }}</text>
     <view v-if="online" class="online" />
     <view v-if="badge > 0" class="badge">{{ badge > 99 ? '99+' : badge }}</view>
@@ -8,13 +8,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 const props = withDefaults(
   defineProps<{
     name: string;
     src?: string;
     color?: string;
+    fallbackSrc?: string;
     size?: number;
     radius?: number;
     badge?: number;
@@ -23,12 +24,15 @@ const props = withDefaults(
   { src: '', color: '#4267f5', size: 48, radius: 14, badge: 0, online: false }
 );
 
+const imageFailed = ref(false);
+watch(() => props.src, () => { imageFailed.value = false; });
+const imageSrc = computed(() => imageFailed.value ? props.fallbackSrc || '' : props.src);
 const initial = computed(() => (props.name ? props.name.slice(0, 1) : '?'));
 const boxStyle = computed(() => ({
   width: `${props.size}px`,
   height: `${props.size}px`,
   borderRadius: `${props.radius}px`,
-  background: `linear-gradient(135deg, ${props.color}, ${shade(props.color, -18)})`
+  background: imageSrc.value ? 'transparent' : `linear-gradient(135deg, ${props.color}, ${shade(props.color, -18)})`
 }));
 const textStyle = computed(() => ({ fontSize: `${Math.round(props.size * 0.42)}px` }));
 

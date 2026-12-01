@@ -38,16 +38,18 @@ test('replies carry direct or desktop agent source metadata', async () => {
   await chat.handle(message('查一下天气', 'm2'));
   assert.deepEqual(sent.map((item) => item.source), [
     { target: 'direct', backend: 'llm', reason: 'direct-text' },
+    { target: 'agent', backend: 'router', reason: 'acknowledgement' },
     { target: 'agent', backend: 'dsh', reason: 'search' }
   ]);
-  assert.deepEqual(sent.map((item) => item.agent), ['dsh', 'dsh']);
+  assert.deepEqual(sent.map((item) => item.agent), ['dsh', 'dsh', 'dsh']);
 });
 
-test('routing to agent without an agent backend is reported as direct', async () => {
+test('routing to an unavailable agent does not fabricate tool results using the fast model', async () => {
   const { chat, sent } = setup({ withAgent: false });
   await chat.handle(message('查一下天气', 'm3'));
-  assert.equal(sent[0].source.target, 'direct');
-  assert.equal(sent[0].source.backend, 'llm');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /桌面 Agent 尚未就绪/);
+  assert.equal(sent[0].source, undefined);
 });
 
 test('same link routes to the agent named on the message', async () => {

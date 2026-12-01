@@ -1,7 +1,7 @@
 <template>
   <view class="page"><PromptHost />
     <view class="wrap">
-      <MobileHeader title="Agent 消息" action-icon-name="add" action-label="添加 Agent" @action="addAgent" />
+      <MobileHeader title="" action-icon-name="add" action-label="添加 Agent" @action="addAgent" />
 
       <view class="search">
         <AppIcon name="search" :size="17" color="#8b95a8" />
@@ -15,15 +15,18 @@
         <view
           v-for="item in filtered"
           :key="item.id"
-          class="row"
+          class="conversation"
           role="button"
           :aria-label="`打开与${item.name}的会话`"
           @tap="openChat(item)"
         >
+          <view v-if="desktopCount > 1 && item.groupStart" class="desktop-heading">{{ item.desktopName }} · {{ item.groupCount }}</view>
+          <view class="row">
           <ChatAvatar
             :name="item.name"
             :color="item.color"
             :src="item.avatar"
+            :fallback-src="agentAvatar({ agentId: item.agentId || '' }, false)"
             :size="48"
             :radius="15"
             :badge="item.unread"
@@ -40,6 +43,7 @@
               <text class="status">{{ statusText(item.status) }}</text>
             </view>
             <text class="preview">{{ item.lastMessage }}</text>
+          </view>
           </view>
         </view>
 
@@ -61,10 +65,13 @@ import TabBar from '@/components/TabBar.vue';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
+import { agentAvatar } from '@/modules/agent-avatar';
 import { friendlyTime } from '@/components/chat/format';
 import { statusText, type AgentConversation, type AgentStatus } from '@/types/chat';
 import {
   AgentLinkError,
+  bindingKey,
+  bindingConnection,
   claimPair,
   fetchLinkStatus,
   loadBindings,
@@ -89,7 +96,7 @@ onShow(() => {
   pageVisible = true;
   bindings.value = loadBindings();
   for (const binding of bindings.value) {
-    if (!statuses.value[binding.agentId]) statuses.value[binding.agentId] = 'checking';
+    if (!statuses.value[bindingKey(binding)]) statuses.value[bindingKey(binding)] = 'offline';
   }
   void refreshStatuses();
   if (!statusTimer) statusTimer = setInterval(() => void refreshStatuses(), STATUS_INTERVAL);
@@ -113,14 +120,17 @@ async function refreshStatuses() {
   const targets = bindings.value;
   try {
     const results = await Promise.all(
-      targets.map(async (binding) => ({ agentId: binding.agentId, state: await probeBinding(binding) }))
+      targets.map(async (binding) => ({ key: bindingKey(binding), binding, state: await probeBinding(binding) }))
     );
     if (!pageVisible) return;
     const next = { ...statuses.value };
-    for (const { agentId, state } of results) next[agentId] = state === 'online' ? 'online' : 'offline';
+    for (const { key, binding, state } of results) next[key] = state === 'online' ? bindingConnection(binding) : 'offline';
     statuses.value = next;
-    await syncAgents(targets.filter(binding => !results.some(result => result.agentId === binding.agentId && result.state === 'invalid')));
+    await syncAgents(targets.filter(binding => !results.some(result => result.key === bindingKey(binding) && result.state === 'invalid')));
     bindings.value = loadBindings();
+    for (const binding of bindings.value) {
+      if (results.some(result => result.binding.baseUrl === binding.baseUrl && result.state === 'online')) statuses.value[bindingKey(binding)] = bindingConnection(binding);
+    }
   } catch {
     /* 本轮探测失败时保留上一次状态，等待下一轮。 */
   } finally {
@@ -138,15 +148,15 @@ async function syncAgents(targets: AgentLinkBinding[]) {
     try {
       const status = await fetchLinkStatus(source);
       if (!Array.isArray(status.agents)) continue;
-      const enabled = new Set(status.agents.map(agent => agent.id));
+      const enabled = new Set(status.agents.filter(agent => !agent.state || agent.state === 'ready').map(agent => agent.id));
       for (const saved of loadBindings().filter(item => item.baseUrl === source.baseUrl)) {
         const visible = enabled.has(saved.agentId);
-        if ((saved.hostEnabled !== false) !== visible) {
-          upsertBinding({ ...saved, hostEnabled: visible });
+        if ((saved.hostEnabled !== false) !== visible || saved.desktopName !== (status.desktop?.name || saved.desktopName)) {
+          upsertBinding({ ...saved, hostEnabled: visible, desktopName: status.desktop?.name || saved.desktopName });
           changed = true;
         }
       }
-      for (const agent of status.agents) {
+      for (const agent of status.agents.filter(agent => enabled.has(agent.id))) {
         const existing = loadBindings().find(
           (item) => item.agentId === agent.id && item.baseUrl === source.baseUrl
         );
@@ -155,6 +165,7 @@ async function syncAgents(targets: AgentLinkBinding[]) {
             ...source,
             agentId: agent.id,
             hostEnabled: true,
+            desktopName: status.desktop?.name || source.desktopName,
             name: agent.name || agent.id,
             icon: agent.icon || '',
             token: source.token,
@@ -164,7 +175,7 @@ async function syncAgents(targets: AgentLinkBinding[]) {
           });
           changed = true;
         } else if (existing.name !== agent.name || existing.icon !== (agent.icon || '')) {
-          updateBinding(existing.agentId, { name: agent.name || existing.name, icon: agent.icon || existing.icon });
+          updateBinding(existing.agentId, { name: agent.name || existing.name, icon: agent.icon || '' }, existing.baseUrl);
           changed = true;
         }
       }
@@ -175,39 +186,43 @@ async function syncAgents(targets: AgentLinkBinding[]) {
   if (changed) bindings.value = loadBindings();
 }
 
-function avatarOf(icon: string): string {
-  if (!icon) return '';
-  if (icon === 'dsh') return '/static/agent-icons/dsh.png';
-  return /^(data:image\/|https?:\/\/)/.test(icon) ? icon : '';
-}
-
-const conversations = computed<AgentConversation[]>(() =>
-  bindings.value.filter(binding => binding.hostEnabled !== false).map((binding) => ({
-    id: `remote-${binding.agentId}`,
-    name: binding.name,
+const desktopCount = computed(() => new Set(bindings.value.filter(item => item.hostEnabled !== false).map(item => item.baseUrl)).size);
+const conversations = computed(() => {
+  const visible = bindings.value.filter(binding => binding.hostEnabled !== false);
+  const groups = new Map<string, AgentLinkBinding[]>();
+  for (const binding of visible) {
+    const rows = groups.get(binding.baseUrl) || [];
+    rows.push(binding);
+    groups.set(binding.baseUrl, rows);
+  }
+  return [...groups.values()].flatMap(rows => rows.map((binding, index) => ({
+    id: bindingKey(binding), agentId: binding.agentId, baseUrl: binding.baseUrl,
+    name: binding.name, desktopName: binding.desktopName || binding.baseUrl.replace(/^https?:\/\//, ''),
+    groupStart: index === 0, groupCount: rows.length,
     color: '#e8eeff',
-    avatar: avatarOf(binding.icon || ''),
-    typeLabel: '本地 Agent',
-    status: statuses.value[binding.agentId] || 'checking',
+    avatar: agentAvatar(binding, ['lan', 'public', 'online'].includes(statuses.value[bindingKey(binding)] || '')),
+    typeLabel: '本地 Agent', status: statuses.value[bindingKey(binding)] || 'offline' as AgentStatus,
     lastMessage: binding.lastMessage || '已连接，点击开始聊天',
-    time: binding.lastAt || binding.pairedAt,
-    unread: binding.unread || 0,
-    remote: true
-  }))
-);
+    time: binding.lastAt || binding.pairedAt, unread: binding.unread || 0, remote: true
+  })));
+});
 
 const filtered = computed(() => {
   const keyword = query.value.trim().toLowerCase();
-  if (!keyword) return conversations.value;
-  return conversations.value.filter((item) =>
-    `${item.name}${item.typeLabel}${item.lastMessage}`.toLowerCase().includes(keyword)
-  );
+  const rows = keyword ? conversations.value.filter(item =>
+    `${item.name}${item.desktopName}${item.typeLabel}${item.lastMessage}`.toLowerCase().includes(keyword)
+  ) : conversations.value;
+  const seen = new Set<string>();
+  return rows.map(item => {
+    const groupStart = !seen.has(item.baseUrl);
+    seen.add(item.baseUrl);
+    return { ...item, groupStart, groupCount: rows.filter(row => row.baseUrl === item.baseUrl).length };
+  });
 });
 
 function openChat(item: AgentConversation) {
   if (item.remote) {
-    const agentId = item.id.startsWith('remote-') ? item.id.slice(7) : '';
-    if (agentId) uni.navigateTo({ url: `/pages/agent/chat?remote=1&agentId=${encodeURIComponent(agentId)}` });
+    if (item.agentId && item.baseUrl) uni.navigateTo({ url: `/pages/agent/chat?remote=1&agentId=${encodeURIComponent(item.agentId)}&baseUrl=${encodeURIComponent(item.baseUrl)}` });
     return;
   }
   item.unread = 0;
@@ -277,12 +292,16 @@ async function pairAgent(raw: string) {
     uni.showLoading({ title: '正在连接…', mask: true });
     const deviceName = uni.getSystemInfoSync().deviceModel || '手机';
     const claimed = await claimPair(payload, deviceName);
-    const agents = claimed.agents?.length ? claimed.agents : [claimed.agent];
+    const agents = (Array.isArray(claimed.agents) ? claimed.agents : [claimed.agent]).filter(agent => !agent.state || agent.state === 'ready');
     const altBaseUrl = claimed.altBaseUrl || payload.altBaseUrl;
     const now = Date.now();
+    for (const saved of loadBindings().filter(item => item.baseUrl === payload.baseUrl)) upsertBinding({ ...saved, token: claimed.token, hostEnabled: agents.some(agent => agent.id === saved.agentId), desktopName: claimed.desktop?.name || payload.name, altBaseUrl });
+    if (!agents.length) upsertBinding({ agentId: '__desktop__', name: payload.name, icon: '', baseUrl: payload.baseUrl, altBaseUrl, token: claimed.token, pairedAt: now, hostEnabled: false, desktopName: claimed.desktop?.name || payload.name });
     for (const agent of agents) {
       upsertBinding({
         agentId: agent.id,
+        desktopName: claimed.desktop?.name || payload.name,
+        hostEnabled: true,
         name: agent.name || payload.name,
         icon: agent.icon || payload.icon,
         baseUrl: payload.baseUrl,
@@ -295,12 +314,12 @@ async function pairAgent(raw: string) {
     }
     bindings.value = loadBindings();
     const nextStatus = { ...statuses.value };
-    for (const agent of agents) nextStatus[agent.id] = 'checking';
+    for (const agent of agents) nextStatus[bindingKey({ baseUrl: payload.baseUrl, agentId: agent.id })] = 'offline';
     statuses.value = nextStatus;
     void refreshStatuses();
     uni.hideLoading();
     uni.showToast({
-      title: agents.length > 1 ? `已连接 ${agents.length} 个 Agent` : `已连接 ${agents[0]?.name || payload.name}`,
+      title: !agents.length ? '已配对，电脑暂无可用 Agent' : agents.length > 1 ? `已连接 ${agents.length} 个 Agent` : `已连接 ${agents[0]?.name || payload.name}`,
       icon: 'none'
     });
   } catch (error) {
@@ -352,6 +371,7 @@ async function pairAgent(raw: string) {
   align-items: center;
   justify-content: center;
 }
+.desktop-heading { padding: 14px 15px 4px; font-size: 12px; color: #8791a4; }
 .list {
   margin-top: 12px;
   background: #fff;
@@ -423,7 +443,7 @@ async function pairAgent(raw: string) {
   background: #98a2b3;
   flex-shrink: 0;
 }
-.dot.online {
+.dot.online, .dot.lan, .dot.public {
   background: #12b76a;
 }
 .dot.busy {

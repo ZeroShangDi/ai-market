@@ -25,6 +25,9 @@ _trash/           待删备份，忽略提交
 
 ### 待办
 
+- [快慢路由与统一记忆边界](issues/conversation-routing-memory-2026-12-01.md)
+- [手机通话内容与附件草稿评估](issues/mobile-chat-followups-2026-12-01.md)
+
 - [多应用入口边界](issues/multi-app-entry-boundaries-issue.md)
 - [实时语音与桌宠](issues/pet-realtime-voice-issue.md)
 - [Work 对话页体验](issues/work-conversation-experience.md)

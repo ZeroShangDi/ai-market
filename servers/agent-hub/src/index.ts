@@ -10,7 +10,7 @@ import { CmbAdapter } from './adapters/cmb.js';
 import { ChatService } from './chat.js';
 import { createVoiceTranscriber } from './voice.js';
 import { createRouter } from './routing/index.js';
-import { CmbDialogue, EchoDialogue, LlmDialogue, type DialogueBackend } from './dialogue.js';
+import { CmbDialogue, LlmDialogue, UnconfiguredDialogue, type DialogueBackend } from './dialogue.js';
 import { DshAdapter } from './adapters/dsh.js';
 import { DshConnectorAdapter } from './adapters/dsh-connector.js';
 import { AgentRegistry, type AgentEntry } from './agents.js';
@@ -66,12 +66,12 @@ function cmbDialogue(entry: string): CmbDialogue | null {
 }
 
 /** 一个 Agent 一套后端；同一种传输只写一次，Agent 只是配置行。 */
-function buildConfiguredEntry(config: AgentConfig, fallbackLlm: LlmDialogue | null): AgentEntry {
+export function buildConfiguredEntry(config: AgentConfig): AgentEntry {
   const id = String(config.id || '').trim().slice(0, 40);
   const base = {
     id,
     name: String(config.name || id).slice(0, 40),
-    icon: String(config.icon || id).slice(0, 200),
+    icon: String(config.icon || id).slice(0, String(config.icon || '').startsWith('data:image/') ? 2 * 1024 * 1024 : 2048),
     kind: config.kind || 'cmb',
     ...(config.workspace ? { workspace: config.workspace } : {}),
     ...(config.character ? { character: config.character } : {})
@@ -82,23 +82,23 @@ function buildConfiguredEntry(config: AgentConfig, fallbackLlm: LlmDialogue | nu
       const token = process.env.CMB_CONTROLLER_TOKEN || '';
       if (!endpoint || !token) throw new Error('CMB 控制器未启动');
       const dialogue = new ControllerDialogue({ endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
-      return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue, agent: dialogue };
+      return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
     case 'cmb': {
       const dialogue = cmbDialogue(String(config.entry || 'desktop'));
-      if (dialogue) return { ...base, dialogue, agent: dialogue };
+      if (dialogue) return { ...base, dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
       break;
     }
     case 'dsh-connector': {
       const dialogue = new DshConnectorAdapter(undefined, { workspace: config.workspace });
-      return { ...base, dialogue, agent: dialogue };
+      return { ...base, dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
     case 'dsh-cli': {
       const dialogue = new DshAdapter({ cwd: config.workspace });
-      return { ...base, dialogue, agent: dialogue };
+      return { ...base, dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
   }
-  const fallback = fallbackLlm || new EchoDialogue();
+  const fallback = llmDialogue() || new UnconfiguredDialogue();
   return { ...base, dialogue: fallback, agent: null };
 }
 
@@ -107,7 +107,7 @@ function legacyEntry(): AgentEntry {
   const llm = llmDialogue();
   const cmbReady = process.env.HUB_AGENT === 'cmb' && process.env.CMB_BASE_URL && process.env.CMB_COOKIE && process.env.CMB_CSRF;
   const cmb = cmbReady ? cmbDialogue(process.env.CMB_ENTRY || 'desktop') : null;
-  const dialogue: DialogueBackend = cmb || llm || new EchoDialogue();
+  const dialogue: DialogueBackend = llm || new UnconfiguredDialogue();
   const agent: DialogueBackend | null = process.env.HUB_AGENT_BACKEND === 'cmb'
     ? null
     : process.env.HUB_DSH_BACKEND === 'cli'
@@ -119,20 +119,19 @@ function legacyEntry(): AgentEntry {
     icon: 'dsh',
     kind: cmb ? 'cmb' : 'dsh-connector',
     dialogue,
-    agent: cmb ? null : agent
+    agent: cmb || agent
   };
 }
 
-function buildRegistry(): AgentRegistry {
-  const raw = process.env.HUB_AGENTS || '';
+function buildRegistry(configuredAgents?: AgentConfig[]): AgentRegistry {
+  const raw = configuredAgents ? JSON.stringify(configuredAgents) : process.env.HUB_AGENTS || '';
   if (raw.trim()) {
     try {
       const list = JSON.parse(raw) as AgentConfig[];
       if (Array.isArray(list)) {
-        const fallbackLlm = llmDialogue();
         const entries = list
           .filter((item) => item && item.id)
-          .map((item) => buildConfiguredEntry(item, fallbackLlm));
+          .map((item) => buildConfiguredEntry(item));
         return new AgentRegistry(entries);
       }
     } catch (error) {
@@ -143,12 +142,14 @@ function buildRegistry(): AgentRegistry {
 }
 
 async function main() {
-  const registry = buildRegistry();
+  const configuredAgents: AgentConfig[] | undefined = process.argv.includes('--agents-stdin')
+    ? await require('../../agent-link/bin/startup-config.cjs').readAgentConfig() : undefined;
+  const registry = buildRegistry(configuredAgents);
   const voiceUrl = process.env.VOICE_SERVICE_URL || '';
   const voiceToken = process.env.VOICE_HOST_TOKEN || '';
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
-  const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model }) : undefined;
+  const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model, timeoutMs: 8000 }) : undefined;
   const chat = new ChatService(registry, transcriber, createRouter(intentLlm));
   let link: AgentLinkClient | null = null;
   const hub = createHubServer({
@@ -166,11 +167,11 @@ async function main() {
           const current = registry.get(config.id);
           if (current.workspace === config.workspace && current.kind === config.kind && current.controllerProvider === config.entry) {
             current.name = String(config.name || config.id).slice(0, 40);
-            current.icon = String(config.icon || config.id).slice(0, 200);
+            current.icon = String(config.icon || config.id).slice(0, String(config.icon || '').startsWith('data:image/') ? 2 * 1024 * 1024 : 2048);
             return current;
           }
         }
-        return buildConfiguredEntry(config, llmDialogue());
+        return buildConfiguredEntry(config);
       });
       registry.replace(entries);
       await link?.setAgents(registry.list());
@@ -215,7 +216,7 @@ async function main() {
       for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) {
         const provider = registry.get(entry.id).controllerProvider || entry.id;
         const client = (value.clients || []).find((item: any) => item.id === provider);
-        registry.setState(entry.id, client?.available ? 'ready' : 'stopped');
+        registry.setState(entry.id, client?.installed && client?.connected && client?.available ? 'ready' : 'stopped');
       }
     } catch {
       for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) registry.setState(entry.id, 'error');
@@ -235,4 +236,7 @@ async function main() {
   }
 }
 
-void main();
+if (require.main === module) void main().catch(error => {
+  console.error(error instanceof Error ? error.message : 'Agent Hub 启动失败');
+  process.exitCode = 1;
+});

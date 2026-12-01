@@ -65,3 +65,64 @@ test('a controller that sends the first message during creation is not sent a du
     return { id: 'session-1', answer: { text: 'first answer', fingerprint: 'message-1', complete: true, failed: false }, messages: [], waitingForInput: false };
   });
 });
+
+test('passive status/history reads use only the bound session without activating or sending', async () => {
+  const actions = [];
+  await fixture(async config => {
+    fs.writeFileSync(config.sessionFile, JSON.stringify({ id: 'existing', workspace: config.workspace }));
+    const dialogue = new ControllerDialogue(config);
+    assert.equal((await dialogue.read('status')).view.waitingForInput, true);
+    assert.equal((await dialogue.read('history')).view.messages[0].text, 'original request');
+    assert.deepEqual(actions, ['session.read', 'session.read']);
+  }, request => {
+    actions.push(request.action);
+    assert.equal(request.sessionId, 'existing');
+    return { id: 'existing', waitingForInput: true, messages: [{ role: 'user', text: 'original request' }], answer: { text: '', complete: false, failed: false } };
+  });
+});
+
+test('acceptance receipts follow confirmed sends and remain unset while queued', async () => {
+  let turn = 0, reads = 0, firstAccepted = false, secondAccepted = false;
+  await fixture(async config => {
+    const dialogue = new ControllerDialogue(config);
+    const first = dialogue.reply('first', [], { onAccepted: async () => { firstAccepted = true; } });
+    const second = dialogue.reply('second', [], { onAccepted: async () => { secondAccepted = true; } });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(firstAccepted, true); assert.equal(secondAccepted, false);
+    await Promise.all([first, second]);
+    assert.equal(secondAccepted, true);
+  }, request => {
+    if (request.action === 'session.create') return { id: 'existing', initialMessageSent: false };
+    if (request.action === 'session.prepare') return { prepared: true };
+    if (request.action === 'session.send') { turn++; reads = 0; return { ok: true }; }
+    reads++;
+    return { id: 'existing', messages: [], waitingForInput: false, answer: { fingerprint: String(turn), text: 'answer', failed: false, complete: reads > 1 } };
+  });
+});
+
+test('unknown or rejected sends never confirm backend acceptance', async () => {
+  for (const result of [{ status: 'unknown', message: 'unknown' }, { error: 'rejected' }]) {
+    let accepted = 0;
+    await fixture(async config => {
+      await assert.rejects(new ControllerDialogue(config).reply('write', [], { onAccepted: async () => { accepted++; } }));
+      assert.equal(accepted, 0);
+    }, request => {
+      if (request.action === 'session.create') return { id: 'existing' };
+      if (request.action === 'session.prepare') return {};
+      if (request.action === 'session.send') return result;
+      return { id: 'existing', messages: [], waitingForInput: false, answer: { fingerprint: '', text: '', failed: false, complete: false } };
+    });
+  }
+});
+
+test('create-with-initial-message confirms acceptance before waiting for final result', async () => {
+  let accepted = 0;
+  await fixture(async config => {
+    assert.equal(await new ControllerDialogue(config).reply('first', [], { onAccepted: async () => { accepted++; } }), 'answer');
+    assert.equal(accepted, 1);
+  }, request => {
+    if (request.action === 'session.create') return { id: 'existing', initialMessageSent: true };
+    assert.equal(accepted, 1);
+    return { id: 'existing', messages: [], waitingForInput: false, answer: { fingerprint: 'done', text: 'answer', failed: false, complete: true } };
+  });
+});

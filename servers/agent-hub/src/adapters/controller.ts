@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DialogueAttachment, DialogueBackend } from '../dialogue.js';
+import type { DialogueAttachment, DialogueBackend, DialogueMeta } from '../dialogue.js';
 import { AgentControlClient, waitForReply, waitForSession } from '../agent-control.js';
 
 export class ControllerDialogue implements DialogueBackend {
@@ -15,18 +15,24 @@ export class ControllerDialogue implements DialogueBackend {
       if (saved.workspace === config.workspace && typeof saved.id === 'string') this.sessionId = saved.id;
     } catch { /* First connection. */ }
   }
-  reply(text: string, attachments: DialogueAttachment[] = []): Promise<string> {
-    const operation = this.queue.catch(() => {}).then(() => this.run(text, attachments));
+  /** Passive reads never create, activate or send to a session. */
+  async read(query: 'status' | 'history'): Promise<unknown> {
+    if (!this.sessionId) return { kind: 'unbound', query };
+    return { kind: 'session', query, view: await this.control.readSession(this.sessionId) };
+  }
+  reply(text: string, attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
+    const operation = this.queue.catch(() => {}).then(() => this.run(text, attachments, meta));
     this.queue = operation;
     return operation;
   }
-  private async run(text: string, attachments: DialogueAttachment[]): Promise<string> {
+  private async run(text: string, attachments: DialogueAttachment[], meta: DialogueMeta): Promise<string> {
     let initialMessageSent = false;
     if (!this.sessionId) {
       if (attachments.length && this.config.createRequiresMessage) throw new Error('此 Agent 首次会话请先发送文字，建立会话后再发送图片');
       const created = await this.control.createSession('手机陪伴', text);
       this.sessionId = created.id;
       initialMessageSent = created.initialMessageSent;
+      if (initialMessageSent) await meta.onAccepted?.();
       fs.mkdirSync(path.dirname(this.config.sessionFile), { recursive: true, mode: 0o700 });
       fs.writeFileSync(this.config.sessionFile, JSON.stringify({ id: this.sessionId, workspace: this.config.workspace }), { mode: 0o600 });
     }
@@ -34,7 +40,10 @@ export class ControllerDialogue implements DialogueBackend {
     const baseline = initialMessageSent ? '' : (await waitForSession(this.control, this.sessionId)).answer.fingerprint;
     const ids = [];
     for (const attachment of attachments) ids.push(await this.control.upload(this.sessionId, attachment));
-    if (!initialMessageSent) await this.control.sendMessage(this.sessionId, text, ids);
+    if (!initialMessageSent) {
+      await this.control.sendMessage(this.sessionId, text, ids);
+      await meta.onAccepted?.();
+    }
     return (await waitForReply(this.control, this.sessionId, baseline)).answer.text;
   }
 }

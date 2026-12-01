@@ -2,6 +2,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { createPhoneLink } from '../dist/index.js';
+import startupConfig from './startup-config.cjs';
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`);
@@ -18,8 +19,11 @@ const voiceHostToken = arg('voice-host-token', process.env.VOICE_HOST_TOKEN || '
 const echo = process.argv.includes('--echo');
 const publicUrl = arg('public-url', process.env.AGENT_LINK_PUBLIC_URL || '');
 const desktopName = arg('desktop-name', process.env.AGENT_LINK_DESKTOP_NAME || 'AI Market Workbench');
-let agents = [];
-try {
+let agents;
+if (process.argv.includes('--agents-stdin')) {
+  try { agents = await startupConfig.readAgentConfig(); }
+  catch (error) { console.error(error.message); process.exit(1); }
+} else try {
   const raw = arg('agents', process.env.AGENT_LINK_AGENTS || '');
   if (raw) agents = JSON.parse(raw);
 } catch {

@@ -18,13 +18,13 @@ function normalizeAgents(input: AgentDescriptor[] | undefined, fallbackName = 'd
     rows.push({
       id,
       name: String(item.name || id).trim().slice(0, 40) || id,
-      icon: String(item.icon || id).slice(0, 200),
+      icon: String(item.icon || id).slice(0, String(item.icon || '').startsWith('data:image/') ? 2 * 1024 * 1024 : 2048),
       ...(item.kind ? { kind: String(item.kind).slice(0, 20) } : {}),
       state: item.state === 'stopped' || item.state === 'error' ? item.state : 'ready',
       ...(item.detail ? { detail: String(item.detail).slice(0, 200) } : {})
     });
   }
-  if (rows.length) return rows;
+  if (input !== undefined) return rows;
   return [{ id: 'dsh', name: fallbackName, icon: fallbackIcon, state: 'ready' }];
 }
 
@@ -58,7 +58,7 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
     'Content-Length': Buffer.byteLength(data),
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Agent-Link-Transport',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
   });
   res.end(data);
@@ -73,13 +73,13 @@ function html(res: http.ServerResponse, status: number, body: string): void {
   res.end(body);
 }
 
-function readBody(req: http.IncomingMessage): Promise<any> {
+function readBody(req: http.IncomingMessage, limit = MAX_BODY): Promise<any> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(Object.assign(new Error('BODY_TOO_LARGE'), { code: 'BODY_TOO_LARGE' }));
         req.destroy();
         return;
@@ -192,9 +192,12 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   const instance = loadInstance(dataDir);
   const store = new PhoneStore(path.join(dataDir, 'phone-link.json')).load();
   store.ensureAgents(normalizeAgents(undefined, agentName, agentIcon));
-  let agents = providedAgents && providedAgents.length
+  let agents = providedAgents !== undefined
     ? store.setAgents(normalizeAgents(providedAgents, agentName, agentIcon))
     : store.agents();
+
+  // Keep the complete host directory internally; advertise only usable entries to phones.
+  const availableAgents = () => agents.filter(item => !item.state || item.state === 'ready');
   const altBase = publicUrl && /^https?:\/\//i.test(publicUrl) ? publicUrl.replace(/\/+$/, '') : '';
 
   function defaultAgent(): string {
@@ -253,6 +256,16 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   let phoneLastSeen = 0;
+  let phoneTransport: 'lan' | 'public' | 'offline' = 'offline';
+  const activityByAgent: Record<string, { state: 'thinking' | 'idle'; updatedAt: number }> = {};
+  function touchPhone(req: http.IncomingMessage) {
+    phoneLastSeen = Date.now();
+    const transport = req.headers['x-agent-link-transport'];
+    if (transport === 'lan' || transport === 'public') phoneTransport = transport;
+    else if (altBase && req.headers.host === new URL(altBase).host) phoneTransport = 'public';
+    else if (baseUrl && req.headers.host === new URL(baseUrl).host) phoneTransport = 'lan';
+    else phoneTransport = 'offline';
+  }
   function notifyBinding() {
     const pairing = store.pairing();
     log('info', `workbench-binding:${JSON.stringify({ paired: Boolean(pairing), device: pairing ? { name: pairing.name, pairedAt: pairing.pairedAt } : null })}`);
@@ -263,7 +276,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const pairing = store.pairing();
     if (!token || !pairing) return null;
     if (!safeEqual(sessions.verify(token), pairing.tokenHash)) return null;
-    phoneLastSeen = Date.now();
+    touchPhone(req);
     return pairing;
   }
 
@@ -312,6 +325,10 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const active = sessions.get();
     return {
       phoneOnline: Boolean(pairing) && Date.now() - phoneLastSeen < 45000,
+      phoneTransport: Boolean(pairing) && Date.now() - phoneLastSeen < 45000 ? phoneTransport : 'offline',
+      activityByAgent: Object.fromEntries(Object.entries(activityByAgent).map(([id, activity]) => [id,
+        activity.state === 'thinking' && Date.now() - activity.updatedAt > 120000
+          ? { state: 'idle', updatedAt: activity.updatedAt } : activity])),
       paired: Boolean(pairing),
       device: pairing ? { name: pairing.name, pairedAt: pairing.pairedAt } : null,
       code: active?.code || null,
@@ -332,7 +349,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       c: session.code,
       s: session.secret,
       n: desktopName,
-      i: agents[0]?.icon || agentIcon,
+      // Custom images travel in the authenticated directory, never inside a QR payload.
+      i: /^(dsh|codex|claude)$/.test(agents[0]?.icon || '') ? agents[0].icon : agentIcon,
       ...(altBase ? { alt: altBase } : {})
     });
     return `${baseUrl}/p?${params.toString()}`;
@@ -366,7 +384,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Agent-Link-Transport',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
         'Access-Control-Max-Age': '600'
       });
@@ -425,17 +443,17 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         return json(res, 400, result);
       }
       store.setPairing((result as any).pairing);
-      phoneLastSeen = Date.now();
+      touchPhone(req);
       notifyBinding();
       log('info', `手机已绑定：${(result as any).pairing.name}`);
       return json(res, 200, {
         ok: true,
         token: result.token,
         desktop: { name: desktopName },
-        agents,
+        agents: availableAgents(),
         instance,
         ...(altBase ? { altBaseUrl: altBase } : {}),
-        agent: { id: result.pairing.id, name: agents[0]?.name || agentName, icon: agents[0]?.icon || agentIcon },
+        agent: availableAgents()[0] || null,
         baseUrl
       });
     }
@@ -537,6 +555,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 200, {
         ok: true,
         ...(await pairStatus()),
+        agents: availableAgents(),
         device: { name: pairing.name, pairedAt: pairing.pairedAt },
         cursor: cursor()
       });
@@ -580,8 +599,9 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (!text && !attachments.length) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
       if (text.length > MAX_TEXT) return json(res, 413, { ok: false, error: 'TEXT_TOO_LONG' });
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
-      const agent = resolveAgent(body.agent);
-      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent });
+      const agent = body.agent ? String(body.agent).trim().slice(0, 40) : defaultAgent();
+      if (!availableAgents().some(item => item.id === agent)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
+      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent, ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       log('info', `收到手机消息 #${message.seq}`);
       flushHostWaiters();
       json(res, 200, { ok: true, id: message.id, seq: message.seq });
@@ -672,9 +692,27 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 200, { ok: true });
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/host/agents') {
+    if (req.method === 'POST' && url.pathname === '/api/host/read') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
+      if (!Array.isArray(body.ids) || body.ids.length > 100 || body.ids.some((id: unknown) => typeof id !== 'string')) return json(res, 400, { ok: false, error: 'INVALID_IDS' });
+      store.markRead(body.ids);
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/host/activity') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const body = await readBody(req);
+      const agent = String(body.agent || '');
+      if (!agents.some(item => item.id === agent)) return json(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+      if (body.state !== 'thinking' && body.state !== 'idle') return json(res, 400, { ok: false, error: 'INVALID_STATE' });
+      activityByAgent[agent] = { state: body.state, updatedAt: Date.now() };
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/host/agents') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const body = await readBody(req, 12 * 1024 * 1024);
       agents = store.setAgents(Array.isArray(body.agents) && body.agents.length === 0 ? [] : normalizeAgents(Array.isArray(body.agents) ? body.agents : [], agentName, agentIcon));
       log('info', `Agent 列表更新：${agents.map((item) => item.id).join(', ')}`);
       return json(res, 200, { ok: true, agents });
@@ -692,7 +730,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const source = replySource(body.source);
       const agent = resolveAgent(body.agent);
-      const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}) });
+      const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       flushWaiters();
       return json(res, 200, { ok: true, id: message.id, seq: message.seq });
     }

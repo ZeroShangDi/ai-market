@@ -20,8 +20,9 @@ export interface ServiceState {
   pairUrl?: string;
   detail?: string;
   pair?: PairInfo;
-  agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+  agents?: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>;
   phoneOnline?: boolean;
+  phoneTransport?: 'lan' | 'public' | 'offline';
   paired?: boolean;
   device?: { name: string; pairedAt: number } | null;
 }
@@ -80,7 +81,7 @@ export function startAgentLink(
     publicUrl?: string;
     onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
-    agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+    agents?: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>;
   } = {}
 ): LinkHandle {
   const entry = path.join(repoRoot, 'servers', 'agent-link', 'bin', 'agent-link.js');
@@ -104,15 +105,19 @@ export function startAgentLink(
   const voiceUrl = voice?.url || process.env.VOICE_PUBLIC_URL || '';
   const voiceToken = voice?.token || process.env.VOICE_HOST_TOKEN || '';
   if (voiceUrl && voiceToken) voiceArgs.push('--voice-url', voiceUrl, '--voice-host-token', voiceToken);
-  const linkPort = options.port || 34120;
+  const linkPort = options.port ?? 34120;
   const dataArgs = options.dataDir ? ['--data-dir', options.dataDir] : [];
-  const agentArgs = options.agents ? ['--agents', JSON.stringify(options.agents)] : [];
+  const agentArgs = options.agents ? ['--agents-stdin'] : [];
   const publicArgs = options.publicUrl ? ['--public-url', options.publicUrl] : [];
   const nameArgs = options.desktopName ? ['--desktop-name', options.desktopName] : [];
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.agents) { delete env.AGENT_LINK_AGENTS; delete env.HUB_AGENTS; }
   child = spawn(process.execPath, [entry, '--port', String(linkPort), '--host-token', token, ...dataArgs, ...agentArgs, ...publicArgs, ...nameArgs, ...voiceArgs], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    stdio: ['ignore', 'pipe', 'pipe']
+    env,
+    stdio: ['pipe', 'pipe', 'pipe']
   });
+  child.stdin?.on('error', () => { /* Process startup failure is reported by its error/exit listener. */ });
+  child.stdin?.end(options.agents ? JSON.stringify({ agents: options.agents }) : undefined);
   handle.state = { status: 'starting' };
   const lines = readline.createInterface({ input: child.stdout! });
   lines.on('line', (line) => {
@@ -137,7 +142,7 @@ export function startAgentLink(
         const value = JSON.parse(info[1]) as {
           baseUrl?: string; altBaseUrl?: string; instance?: string; code?: string;
           expiresAt?: number; payload?: string; qr?: string;
-          agents?: Array<{ id: string; name: string; icon: string; kind?: string }>;
+          agents?: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>;
           phoneOnline?: boolean;
   paired?: boolean;
           device?: { name: string; pairedAt: number } | null;
@@ -270,6 +275,7 @@ export function startHub(
   options: {
     port?: number;
     token?: string;
+    dataDir?: string;
     agents?: unknown[];
     onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
@@ -309,14 +315,18 @@ export function startHub(
     env.CMB_CONTROLLER_URL = options.controller.endpoint;
     env.CMB_CONTROLLER_TOKEN = options.controller.token;
   }
-  if (options.agents) env.HUB_AGENTS = JSON.stringify(options.agents);
+  if (options.agents) { delete env.HUB_AGENTS; delete env.AGENT_LINK_AGENTS; }
   if (options.desktopName) env.HUB_DESKTOP_NAME = options.desktopName;
   if (options.cmb?.baseUrl) env.CMB_BASE_URL = options.cmb.baseUrl;
   if (options.cmb?.cookie) env.CMB_COOKIE = options.cmb.cookie;
   if (options.cmb?.csrf) env.CMB_CSRF = options.cmb.csrf;
   if (options.cmb?.project) env.CMB_PROJECT = options.cmb.project;
 
-  child = spawn(process.execPath, [entry, '--port', String(options.port || 0), '--host-token', token], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const agentArgs = options.agents ? ['--agents-stdin'] : [];
+  const dataArgs = options.dataDir ? ['--data-dir', options.dataDir] : [];
+  child = spawn(process.execPath, [entry, '--port', String(options.port || 0), '--host-token', token, ...agentArgs, ...dataArgs], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stdin?.on('error', () => { /* Process startup failure is reported by its exit listener. */ });
+  child.stdin?.end(options.agents ? JSON.stringify({ agents: options.agents }) : undefined);
   handle.state = { status: 'starting' };
   let buffer = '';
   const timer = setTimeout(() => {

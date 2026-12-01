@@ -1,4 +1,5 @@
-import type { LlmClient, ChatTurn } from './llm.js';
+import type { LlmClient } from './llm.js';
+import { loadConversationPlugin } from './conversation-plugin.js';
 import type { CmbAdapter } from './adapters/cmb.js';
 
 export interface DialogueAttachment {
@@ -9,6 +10,7 @@ export interface DialogueAttachment {
 
 export interface DialogueMeta {
   fromVoice?: boolean;
+  onAccepted?: () => Promise<void>;
   needsSearch?: boolean;
   needsTask?: boolean;
 }
@@ -16,6 +18,8 @@ export interface DialogueMeta {
 export interface DialogueBackend {
   readonly name: string;
   reply(text: string, attachments?: DialogueAttachment[], meta?: DialogueMeta): Promise<string>;
+  read?(query: 'status' | 'history'): Promise<unknown>;
+  summarize?(text: string, prompt: string): Promise<string>;
 }
 
 export class EchoDialogue implements DialogueBackend {
@@ -26,21 +30,20 @@ export class EchoDialogue implements DialogueBackend {
   }
 }
 
-const SYSTEM = `你是用户的桌面搭档。用自然简短的中文回复，通常一到三句，不用 Markdown。
-不要声称执行了未执行的操作，没有结果时不要编造。`;
+/** No silent desktop fallback when the fast model is missing. */
+export class UnconfiguredDialogue implements DialogueBackend {
+  readonly name = 'unconfigured';
+  async reply(): Promise<string> { throw new Error('请先在工作台设置中配置快速模型，普通对话不会自动转发给桌面 Agent'); }
+}
 
 export class LlmDialogue implements DialogueBackend {
   readonly name = 'llm';
-  private readonly history: ChatTurn[] = [{ role: 'system', content: SYSTEM }];
-
   constructor(private readonly llm: LlmClient) {}
-
-  async reply(text: string): Promise<string> {
-    this.history.push({ role: 'user', content: text });
-    const answer = await this.llm.complete(this.history);
-    this.history.push({ role: 'assistant', content: answer });
-    if (this.history.length > 20) this.history.splice(1, this.history.length - 20);
-    return answer;
+  async reply(text: string, _attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
+    return this.llm.complete([{ role: 'system', content: loadConversationPlugin().directPrompt }, { role: 'user', content: text }], meta.onAccepted);
+  }
+  async summarize(text: string, prompt: string): Promise<string> {
+    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: text.slice(0, 16000) }]);
   }
 }
 
@@ -60,6 +63,7 @@ export class CmbDialogue implements DialogueBackend {
     }
     const baseline = this.lastReply;
     await this.cmb.send({ sessionId: this.sessionId, prompt: text, attachments: ids });
+    await meta.onAccepted?.();
     const answer = await this.cmb.waitForReply(this.sessionId, baseline);
     this.lastReply = answer;
     return answer;

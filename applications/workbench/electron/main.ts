@@ -121,7 +121,7 @@ async function startAll(): Promise<void> {
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
         desktopName: settings.desktopName,
-        agents: enabledAgents(settings).map((agent) => ({ id: agent.id, name: agent.name, icon: agent.icon, kind: agent.kind }))
+        agents: enabledAgents(settings).map((agent) => ({ id: agent.id, name: agent.name, icon: agent.icon, kind: agent.kind, state: agent.connected && agent.available ? 'ready' : 'stopped' }))
       }
     );
     debug('link spawned');
@@ -382,13 +382,19 @@ app.whenReady().then(async () => {
   ipcMain.handle('workbench:character:actions', (_event, id: string) => characterActions(repoRoot, id));
   ipcMain.handle('workbench:character:save', (_event, id: string, patch: unknown) => saveCharacter(repoRoot, id, patch as any));
   ipcMain.handle('workbench:phone-status', async () => {
-    if (!link?.state.endpoint) return false;
+    if (!link?.state.endpoint) return { phoneOnline: false, phoneTransport: 'offline' };
     try {
       const response = await fetch(`${link.state.endpoint}/api/host/status`, { headers: { Authorization: `Bearer ${link.token}` }, signal: AbortSignal.timeout(4000) });
-      if (!response.ok) return false;
-      const body = await response.json() as { phoneOnline?: boolean };
-      return Boolean(body.phoneOnline);
-    } catch { return false; }
+      if (!response.ok) throw new Error('配对状态不可用');
+      const body = await response.json() as { phoneOnline?: boolean; phoneTransport?: 'lan' | 'public' | 'offline' };
+      const status = { phoneOnline: Boolean(body.phoneOnline), phoneTransport: body.phoneOnline ? body.phoneTransport || 'offline' : 'offline' as const };
+      Object.assign(link.state, status);
+      return status;
+    } catch {
+      const status = { phoneOnline: false, phoneTransport: 'offline' as const };
+      Object.assign(link.state, status);
+      return status;
+    }
   });
   ipcMain.handle('workbench:pair:refresh', () => refreshPair());
   ipcMain.handle('workbench:pair:unpair', () => unpair());

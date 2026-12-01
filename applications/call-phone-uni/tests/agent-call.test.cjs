@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 function callPage(permission) {
   let load, hide, events;
+  const records = [];
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
   let source = fs.readFileSync(path.join(__dirname, '../src/pages/call/voice.vue'), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
   source = source.replace(/\/\/ #ifdef H5[\s\S]*?\/\/ #endif/g, '');
@@ -15,13 +16,14 @@ function callPage(permission) {
     vue: { ref: value => { const ref = { value }; refs.push(ref); return ref; }, computed: fn => ({ get value() { return fn(); } }), onUnmounted() {} },
     '@dcloudio/uni-app': { onLoad: fn => { load = fn; }, onHide: fn => { hide = fn; } },
     '@/components/chat/ChatIcon.vue': {}, '@/components/chat/format': { clock: String },
+    '@/modules/call-history': { saveCallRecord: record => { records.push(record); return true; } },
     '@/modules/device-readiness': { requestRuntimePermissions: permission },
     '@/modules/voice/native-agent': { closeVoice: () => { counters.closes++; }, controlVoice: value => controls.push(value), openInlineVoice: (_url, fn) => { counters.opens++; events = fn; } },
-    '@/services/agent-link': { AgentLinkError: class extends Error {}, findBinding: id => ({ agentId: id }), requestVoiceSession: async () => { counters.sessions++; return { url: 'https://voice.example/?ticket=test' }; } }
+    '@/services/agent-link': { AgentLinkError: class extends Error {}, findBinding: id => ({ agentId: id, baseUrl: 'http://desktop.test' }), requestVoiceSession: async () => { counters.sessions++; return { url: 'https://voice.example/?ticket=test' }; } }
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
     { exports, require: id => modules[id], uni: { navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval });
-  return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, actions: exports.callControls };
+  return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, actions: exports.callControls };
 }
 
 test('hanging up during microphone permission never requests a ticket or opens audio later', async () => {
@@ -44,4 +46,25 @@ test('native call controls reach the media engine and only connected starts call
   assert.equal(page.controls[1].muted, true);
   assert.equal(page.controls[2].speaker, false);
   page.hide(); assert.equal(connected.value, false);
+});
+
+
+test('completed call saves one local record even when hide follows hangup', async () => {
+  const page = callPage(async () => {});
+  await page.load();
+  page.emit('connected');
+  page.hide(); page.hide();
+  assert.equal(page.records.length, 1);
+  assert.equal(page.records[0].outcome, 'completed');
+  assert.equal(page.records[0].agentId, 'codex');
+  assert.equal(page.records[0].baseUrl, 'http://desktop.test');
+});
+
+test('failed call saves a failed record without claiming it connected', async () => {
+  const page = callPage(async () => {});
+  await page.load(); page.emit('error'); page.hide();
+  assert.equal(page.records.length, 1);
+  assert.equal(page.records[0].outcome, 'failed');
+  assert.equal(page.records[0].duration, 0);
+  assert.equal(page.records[0].connectedAt, undefined);
 });

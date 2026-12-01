@@ -12,6 +12,7 @@
       :name="message.side === 'me' ? meName : peer.name"
       :color="message.side === 'me' ? meColor : peer.color"
       :src="message.side === 'me' ? '' : peer.avatar"
+      :fallback-src="message.side === 'me' ? '' : peer.fallbackAvatar"
       :size="34"
       :radius="10"
     />
@@ -36,11 +37,16 @@
         :style="{ width: voiceWidth(message.duration || 1) }"
         @tap="$emit('play-voice', message)"
       >
-        <text v-if="message.side === 'me'" class="duration">{{ message.duration }}"</text>
+        <text v-if="message.side === 'me' && message.duration" class="duration">{{ message.duration }}"</text>
         <view class="wave" :class="{ reverse: message.side === 'me' }">
           <view class="bar b1" /><view class="bar b2" /><view class="bar b3" />
         </view>
-        <text v-if="message.side !== 'me'" class="duration">{{ message.duration }}"</text>
+        <text v-if="message.side !== 'me' && message.duration" class="duration">{{ message.duration }}"</text>
+      </view>
+
+      <view v-else-if="message.type === 'call'" class="bubble call-record" :class="{ self: message.side === 'me' }">
+        <ChatIcon name="phone" :size="18" color="#68778e" />
+        <text class="text">{{ message.text }}</text>
       </view>
 
       <view v-else-if="message.type === 'video'" class="msg-video" @tap="$emit('play-video', message)">
@@ -69,7 +75,7 @@
         <text>{{ originText(message.origin) }}</text>
       </view>
 
-      <view v-if="message.side === 'me' && message.read" class="read-tip"><text>已读</text></view>
+      <view v-if="message.side === 'me' && message.type !== 'call'" class="read-tip"><text>{{ message.read ? '已读' : '未读' }}</text></view>
     </view>
   </view>
 </template>
@@ -83,7 +89,7 @@ import { chatTime, clock, fileSize } from './format';
 withDefaults(
   defineProps<{
     message: ChatMessage;
-    peer: { name: string; color: string; avatar?: string };
+    peer: { name: string; color: string; avatar?: string; fallbackAvatar?: string };
     meName?: string;
     meColor?: string;
   }>(),
@@ -171,6 +177,8 @@ function voiceWidth(duration: number): string {
   gap: 8px;
   justify-content: space-between;
 }
+.call-record { gap: 8px; }
+.call-record .text { font-size: 13px; }
 .duration {
   font-size: 13px;
   color: #465268;

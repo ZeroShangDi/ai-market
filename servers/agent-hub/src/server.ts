@@ -30,13 +30,13 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-function readBody(req: http.IncomingMessage): Promise<any> {
+function readBody(req: http.IncomingMessage, maxBody = MAX_BODY): Promise<any> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > maxBody) {
         reject(Object.assign(new Error('BODY_TOO_LARGE'), { code: 'BODY_TOO_LARGE' }));
         req.destroy();
         return;
@@ -101,7 +101,7 @@ export function createHubServer(options: HubOptions) {
     if (url.pathname === '/api/host/agents' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!options.configureAgents) return json(res, 404, { ok: false, error: 'NOT_SUPPORTED' });
-      const body = await readBody(req);
+      const body = await readBody(req, 12 * 1024 * 1024);
       if (!Array.isArray(body.agents) || body.agents.length > 100 || body.agents.some((item: any) => !item || !/^[a-z0-9_-]{1,40}$/i.test(item.id))) return json(res, 400, { ok: false, error: 'INVALID_AGENTS' });
       await options.configureAgents(body.agents);
       return json(res, 200, { ok: true, agents: options.agents?.() || [] });

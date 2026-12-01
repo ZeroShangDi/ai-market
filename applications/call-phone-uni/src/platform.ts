@@ -36,7 +36,7 @@ export async function signIn(username:string,password:string,captchaVerification
 if(!settings.baseUrl)throw new Error('请先设置服务器地址');
 // #endif
 await client.login(username,password,captchaVerification);session.identity=client.identity;}
-export async function signOut(){await client.logout();session.identity=null;uni.reLaunch({url:'/pages/index/index'});}
+export async function signOut(){await client.logout();session.identity=null;uni.reLaunch({url:'/pages/agent/index'});}
 export function requireSession(){return !!session.identity;}
 export function openLogin(destination?:string){const pages=getCurrentPages();if(pages[pages.length-1]?.route==='pages/login/index')return;uni.navigateTo({url:loginUrl(destination)});}
 

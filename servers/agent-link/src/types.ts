@@ -72,6 +72,8 @@ export interface StoredMessage {
   status?: PairingStatus | 'answered';
   questions?: PromptQuestion[];
   attachments?: Attachment[];
+  /** 音频时长，单位秒；旧记录允许缺失。 */
+  duration?: number;
   source?: ReplySource;
   device?: string;
   /** 消息归属的 Agent；v2 起必填，旧数据迁移为默认 Agent */

@@ -19,6 +19,7 @@ export interface PairAgent {
   id: string;
   name: string;
   icon?: string;
+  state?: 'ready' | 'stopped' | 'error';
 }
 
 export interface AgentLinkBinding {
@@ -27,6 +28,7 @@ export interface AgentLinkBinding {
   icon: string;
   baseUrl: string;
   altBaseUrl?: string;
+  desktopName?: string;
   token: string;
   pairedAt: number;
   /** 宿主停用时隐藏好友，保留配对以便重新启用后自动恢复。 */
@@ -71,6 +73,7 @@ export interface RemoteMessage {
   text: string;
   at: number;
   read: boolean;
+  duration?: number;
   type?: 'text' | 'image' | 'audio' | 'file' | 'approval' | 'approval-result' | 'question' | 'question-result';
   approvalId?: string;
   requestId?: string;
@@ -144,7 +147,7 @@ export function parsePairPayload(raw: string): PairPayload | null {
 
 function request<T>(
   url: string,
-  options: { method?: 'GET' | 'POST'; data?: unknown; token?: string; timeout?: number } = {}
+  options: { method?: 'GET' | 'POST'; data?: unknown; token?: string; timeout?: number; transport?: 'lan' | 'public' } = {}
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     uni.request({
@@ -154,6 +157,7 @@ function request<T>(
       timeout: options.timeout || 15000,
       header: {
         'Content-Type': 'application/json',
+        ...(options.transport ? { 'X-Agent-Link-Transport': options.transport } : {}),
         ...(options.token ? { Authorization: `Bearer ${options.token}` } : {})
       },
       success(response) {
@@ -194,8 +198,13 @@ function saveBindings(list: AgentLinkBinding[]) {
   uni.setStorageSync(STORAGE_KEY, list);
 }
 
-export function findBinding(agentId: string): AgentLinkBinding | undefined {
-  return loadBindings().find((item) => item.agentId === agentId);
+export function bindingKey(binding: Pick<AgentLinkBinding, 'baseUrl' | 'agentId'>): string {
+  return `${normalizeBase(binding.baseUrl)}#${binding.agentId}`;
+}
+
+export function findBinding(agentId: string, baseUrl?: string): AgentLinkBinding | undefined {
+  const matches = loadBindings().filter(item => item.agentId === agentId && (!baseUrl || normalizeBase(item.baseUrl) === normalizeBase(baseUrl)));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function upsertBinding(binding: AgentLinkBinding) {
@@ -207,23 +216,41 @@ export function upsertBinding(binding: AgentLinkBinding) {
   saveBindings(list);
 }
 
-export function updateBinding(agentId: string, patch: Partial<AgentLinkBinding>) {
-  const list = loadBindings().map((item) => (item.agentId === agentId ? { ...item, ...patch } : item));
-  saveBindings(list);
+export function updateBinding(agentId: string, patch: Partial<AgentLinkBinding>, baseUrl?: string) {
+  const binding = findBinding(agentId, baseUrl);
+  if (!binding) return;
+  saveBindings(loadBindings().map(item => bindingKey(item) === bindingKey(binding) ? { ...item, ...patch } : item));
 }
 
-export function removeBinding(agentId: string) {
-  saveBindings(loadBindings().filter((item) => item.agentId !== agentId));
+export function removeBinding(agentId: string, baseUrl?: string) {
+  const binding = findBinding(agentId, baseUrl);
+  if (binding) saveBindings(loadBindings().filter(item => bindingKey(item) !== bindingKey(binding)));
+}
+
+/** Unbinding a desktop removes its directory, while preserving another desktop's same Agent IDs. */
+export function removeDesktopBindings(binding: AgentLinkBinding) {
+  saveBindings(loadBindings().filter(item => !(item.baseUrl === binding.baseUrl && item.token === binding.token)));
 }
 
 export async function claimPair(
   payload: PairPayload,
   deviceName: string
-): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string }> {
-  return request(`${payload.baseUrl}/api/pair/claim`, {
-    method: 'POST',
-    data: { code: payload.code, secret: payload.secret, deviceName }
-  });
+): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; desktop?: { name?: string } }> {
+  const bases = [payload.baseUrl, ...(payload.altBaseUrl && payload.altBaseUrl !== payload.baseUrl ? [payload.altBaseUrl] : [])];
+  let last: unknown;
+  for (const base of bases) {
+    try {
+      const result = await request<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; desktop?: { name?: string } }>(`${base}/api/pair/claim`, {
+        method: 'POST', transport: transportOf(base), data: { code: payload.code, secret: payload.secret, deviceName }
+      });
+      preferredBases.set(result.token, base);
+      return result;
+    } catch (error) {
+      last = error;
+      if (error instanceof AgentLinkError && error.status) throw error;
+    }
+  }
+  throw last;
 }
 
 export type BindingProbe = 'online' | 'offline' | 'invalid';
@@ -232,9 +259,19 @@ export type BindingProbe = 'online' | 'offline' | 'invalid';
 /** 优先局域网，失败再试外网；401 直接返回，不切通道。 */
 const preferredBases = new Map<string, string>();
 
+function transportOf(base: string): 'lan' | 'public' {
+  const host = /^https?:\/\/([^/:]+)/i.exec(base)?.[1] || '';
+  return /^(localhost$|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(host) || /\.local$/i.test(host) ? 'lan' : 'public';
+}
+
+export function bindingConnection(binding: AgentLinkBinding): 'lan' | 'public' | 'offline' {
+  const base = preferredBases.get(binding.token);
+  return base ? transportOf(base) : 'offline';
+}
+
 function bindingBases(binding: AgentLinkBinding): string[] {
   const list = [normalizeBase(binding.baseUrl)];
-  const alt = normalizeBase(binding.altBaseUrl || 'http://100.87.254.68:34120');
+  const alt = normalizeBase(binding.altBaseUrl || '');
   if (alt && !list.includes(alt)) list.push(alt);
   const preferred = preferredBases.get(binding.token);
   return preferred && list.includes(preferred) ? [preferred, ...list.filter(base => base !== preferred)] : list;
@@ -248,7 +285,7 @@ async function bindingRequest<T>(
   let last: unknown;
   for (const base of bindingBases(binding)) {
     try {
-      const result = await request<T>(`${base}${path}`, { ...options, token: binding.token, timeout: options.timeout || 30000 });
+      const result = await request<T>(`${base}${path}`, { ...options, token: binding.token, transport: transportOf(base), timeout: options.timeout || 30000 });
       preferredBases.set(binding.token, base);
       return result;
     } catch (error) {
@@ -269,6 +306,7 @@ export interface LinkStatus {
   altBaseUrl?: string;
   desktop?: { name?: string };
   device?: { name?: string; pairedAt?: number } | null;
+  activityByAgent?: Record<string, { state: 'thinking' | 'idle'; updatedAt: number }>;
 }
 
 /** 读取这台桌面的 Agent 列表；用于自动长出新增好友、同步改名换头像。 */
@@ -305,7 +343,7 @@ export async function sendMessage(
   binding: AgentLinkBinding,
   text: string,
   clientId: string,
-  options: { attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file' } = {}
+  options: { attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
 ): Promise<{ id: string; seq: number }> {
   return bindingRequest(binding, '/api/messages', {
     method: 'POST',
@@ -314,7 +352,8 @@ export async function sendMessage(
       text,
       clientId,
       type: options.type || (options.attachments?.length ? 'file' : 'text'),
-      attachments: options.attachments || []
+      attachments: options.attachments || [],
+      ...(options.duration ? { duration: options.duration } : {})
     }
   });
 }
@@ -367,7 +406,7 @@ function readBase64(path: string): Promise<string> {
 }
 
 export function fileUrl(binding: AgentLinkBinding, id: string): string {
-  return `${binding.baseUrl}/api/files/${id}?token=${encodeURIComponent(binding.token)}`;
+  return `${bindingBases(binding)[0]}/api/files/${id}?token=${encodeURIComponent(binding.token)}`;
 }
 
 export async function uploadAttachment(
@@ -379,11 +418,11 @@ export async function uploadAttachment(
   // #ifdef APP-PLUS
   return new Promise<AgentAttachment>((resolve, reject) => {
     uni.uploadFile({
-      url: `${binding.baseUrl}/api/files`,
+      url: `${bindingBases(binding)[0]}/api/files`,
       filePath: path,
       name: 'file',
       timeout: 60000,
-      header: { Authorization: `Bearer ${binding.token}` },
+      header: { Authorization: `Bearer ${binding.token}`, 'X-Agent-Link-Transport': transportOf(bindingBases(binding)[0]) },
       success(response) {
         try {
           const body = JSON.parse(String(response.data || '{}'));
@@ -438,7 +477,7 @@ export async function answerQuestion(
 }
 
 export async function unbindAgent(binding: AgentLinkBinding): Promise<void> {
-  await request(`${binding.baseUrl}/api/unbind`, { method: 'POST', token: binding.token });
+  await bindingRequest(binding, '/api/unbind', { method: 'POST' });
 }
 
 export function pairErrorText(error: AgentLinkError): string {

@@ -81,3 +81,7 @@ link.send('收到，我在。');
 ## 测试
 
 `npm test` 使用 vitest，覆盖消息/长轮询、审批与问题接口、页面 key、状态探测与解绑。
+
+## 宿主启动配置
+
+宿主可传 `--agents-stdin`，通过标准输入发送一次 `{ "agents": [...] }` JSON 并关闭管道，避免多个自定义头像超过系统 argv/env 大小限制。显式空数组表示不发布任何 Agent；最大 12 MiB，5 秒内未读完明确失败。未指定此开关时不读取标准输入，继续兼容 `--agents` 与 `AGENT_LINK_AGENTS`。共享解析器位于 `bin/startup-config.cjs`，`agent-hub` 使用相同协议并保留 `HUB_AGENTS` 兼容入口。

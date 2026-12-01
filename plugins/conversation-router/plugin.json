@@ -1,0 +1,1 @@
+{"id":"conversation-router","name":"快慢对话路由","version":"0.1.0","entry":"flow.cjs","capabilities":["conversation.route","conversation.reply","conversation.read"]}

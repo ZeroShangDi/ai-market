@@ -62,6 +62,7 @@ import { onHide, onLoad } from '@dcloudio/uni-app';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
 import { closeVoice, controlVoice, openInlineVoice } from '@/modules/voice/native-agent';
+import { saveCallRecord } from '@/modules/call-history';
 import { AgentLinkError, findBinding, requestVoiceSession } from '@/services/agent-link';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 
@@ -75,6 +76,11 @@ const errorText = ref('');
 const transcript = ref('');
 const activity = ref('');
 let ended = false;
+let callBinding: { baseUrl: string; agentId: string } | undefined;
+let startedAt = 0;
+let connectedAt: number | undefined;
+let callSaved = false;
+let callId = '';
 let connectionTimer: ReturnType<typeof setTimeout> | undefined;
 
 let tickTimer: ReturnType<typeof setInterval> | undefined;
@@ -96,11 +102,14 @@ onLoad(async (options = {}) => {
     errorText.value = '当前版本不支持接听来电';
     return;
   }
-  const binding = options.agentId ? findBinding(options.agentId) : undefined;
+  const binding = options.agentId ? findBinding(options.agentId, options.baseUrl ? decodeURIComponent(options.baseUrl) : undefined) : undefined;
   if (!binding) {
     errorText.value = '未找到配对的 Agent';
     return;
   }
+  callBinding = binding;
+  startedAt = Date.now();
+  callId = `call-${startedAt}-${Math.random().toString(36).slice(2, 10)}`;
   try {
     await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
     if (ended) return;
@@ -149,11 +158,12 @@ onUnmounted(() => hangup(false));
 function markConnected() {
   if (ended) return;
   clearTimeout(connectionTimer);
+  connectedAt ||= Date.now();
   connected.value = true;
   h5stream?.getAudioTracks().forEach(track => { track.enabled = !muted.value; });
   controlVoice({ muted: muted.value, speaker: speaker.value });
   errorText.value = '';
-  if (!tickTimer) tickTimer = setInterval(() => { seconds.value += 1; }, 1000);
+  if (!tickTimer) tickTimer = setInterval(() => { seconds.value = Math.floor((Date.now() - connectedAt!) / 1000); }, 1000);
 }
 
 async function startH5Call(url: string) {
@@ -256,6 +266,16 @@ function reject() {
 }
 
 function hangup(goBack = true) {
+  if (!callSaved && callBinding && startedAt) {
+    callSaved = true;
+    const endedAt = Date.now();
+    const duration = connectedAt ? Math.max(0, Math.floor((endedAt - connectedAt) / 1000)) : 0;
+    const saved = saveCallRecord({
+      ...callBinding, id: callId, startedAt, connectedAt, endedAt, duration,
+      outcome: errorText.value ? 'failed' : connectedAt ? 'completed' : 'cancelled'
+    });
+    if (!saved) uni.showToast({ title: '通话记录保存失败', icon: 'none' });
+  }
   ended = true;
   clearTimeout(connectionTimer);
   clearInterval(tickTimer);

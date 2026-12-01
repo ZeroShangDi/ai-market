@@ -35,6 +35,8 @@ Workbench 会尝试启动 `servers/voice/.venv/bin/python -m voice_service.serve
 - agent-hub / agent-link / voice 以独立进程运行，通过 localhost + token 通信
 - 本壳不包含任务、路由、审批等业务逻辑
 
+工作台向 `agent-link` 与 `agent-hub` 传递 Agent 目录时使用显式 `--agents-stdin` 协议，将 `{ "agents": [...] }` 作为标准输入后关闭管道。自定义头像不再放入启动参数或环境变量；读取上限 12 MiB、超时 5 秒，普通 CLI 启动不会等待标准输入。原有参数与环境变量入口继续兼容。
+
 ## CMB 统一控制器
 
 工作台启动 `plugins/cmb-controller`，复用 CMB 的本地客户端管理和会话接口。三款 Agent 共用自动扫描、启用和真实连接状态，不需要填写网页 Cookie 或 CSRF。Agent 开关决定接入启停，停用不退出原客户端。账号登录、系统权限和初始化仍遵循 CMB 提示。

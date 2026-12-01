@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AgentLinkClient } from '../dist/agent-link.js';
+import { ChatService } from '../dist/chat.js';
+import { AgentRegistry } from '../dist/agents.js';
+import { TurnRouter, RuleTextIntentRouter } from '../dist/routing/index.js';
+
+const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+async function until(check) { for (let i = 0; i < 100; i++) { if (check()) return; await new Promise(r => setTimeout(r, 5)); } assert.fail('condition not reached'); }
+const message = (seq, text) => ({ id: `m${seq}`, seq, direction: 'in', text, agent: 'codex', at: Date.now() });
+
+async function fixture(run, initial = null) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-concurrent-'));
+  const cursorFile = path.join(dir, 'cursor.json');
+  if (initial) fs.writeFileSync(cursorFile, JSON.stringify(initial));
+  const inbox = [], output = [], activity = [];
+  let inboxRequests = 0;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://local');
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {};
+    let value = {};
+    if (url.pathname === '/api/host/status') value = { cursor: Math.max(100, ...inbox.map(m => m.seq)) };
+    if (url.pathname === '/api/host/inbox') {
+      inboxRequests++;
+      const rows = inbox.filter(m => m.seq > Number(url.searchParams.get('after')));
+      if (!rows.length) await new Promise(r => setTimeout(r, 10));
+      value = { messages: rows, cursor: rows.length ? rows.at(-1).seq : Number(url.searchParams.get('after')) };
+    }
+    if (url.pathname === '/api/host/send') output.push(body);
+    if (url.pathname === '/api/host/activity') activity.push(body.state);
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try { await run({ baseUrl, cursorFile, inbox, output, activity, requests: () => inboxRequests }); }
+  finally { server.closeAllConnections(); await new Promise(r => server.close(r)); fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('slow desktop work does not block later read-only progress or fast chat; thinking remains leased', async () => {
+  await fixture(async ({ baseUrl, cursorFile, inbox, output, activity }) => {
+    const slow = deferred(), started = deferred();
+    let writes = 0;
+    const agent = { name: 'cmb', reply: async () => { writes++; started.resolve(); await slow.promise; return '慢任务完成'; }, read: async () => ({ kind: 'session', query: 'status', view: { messages: [], waitingForInput: false, answer: { failed: false, complete: false, text: '' } } }) };
+    const direct = { name: 'llm', reply: async () => '快速回答' };
+    const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null, new TurnRouter(new RuleTextIntentRouter()));
+    const client = new AgentLinkClient({ baseUrl, cursorFile, hostToken: 'test', onMessage: message => chat.handle(message), maxConcurrent: 4 }); chat.attach(client);
+    inbox.push(message(1, '部署项目')); client.start();
+    await started.promise;
+    inbox.push(message(2, '查询任务进度'), message(3, '你好'));
+    await until(() => output.some(m => m.text === '快速回答') && output.some(m => m.text.includes('尚未返回完整结果')));
+    assert.equal(writes, 1);
+    assert.equal(activity.at(-1), 'thinking');
+    const checkpoint = JSON.parse(fs.readFileSync(cursorFile));
+    assert.equal(checkpoint.cursor, 3); assert.ok(checkpoint.inFlight.some(m => m.id === 'm1'));
+    let stopped = false; const stopping = client.stop().then(() => { stopped = true; });
+    await new Promise(r => setTimeout(r, 15)); assert.equal(stopped, false);
+    slow.resolve(); await stopping;
+    assert.equal(activity.at(-1), 'idle');
+    assert.deepEqual(JSON.parse(fs.readFileSync(cursorFile)).inFlight, []);
+  });
+});
+
+test('concurrency is bounded and interrupted accepted writes are reported without replay', async () => {
+  await fixture(async ({ baseUrl, cursorFile, inbox, output }) => {
+    const gates = [], calls = [];
+    let running = 0, peak = 0;
+    const client = new AgentLinkClient({ baseUrl, cursorFile, hostToken: 'test', maxConcurrent: 2, onMessage: async m => {
+      calls.push(m.id); running++; peak = Math.max(peak, running); const gate = deferred(); gates.push(gate); await gate.promise; running--;
+    } });
+    inbox.push(message(1, 'old uncertain'), message(2, 'next'), message(3, 'another'), message(4, 'last'));
+    client.start();
+    await until(() => gates.length === 2);
+    assert.deepEqual(calls, ['m2', 'm3']); assert.equal(peak, 2);
+    assert.match(output[0].text, /不会自动重新执行/);
+    gates[0].resolve(); await until(() => gates.length === 3);
+    assert.equal(peak, 2); assert.deepEqual(calls, ['m2', 'm3', 'm4']);
+    gates[1].resolve(); gates[2].resolve(); await client.stop();
+  }, { cursor: 1, inFlight: [{ id: 'm1', seq: 1, agent: 'codex' }] });
+});

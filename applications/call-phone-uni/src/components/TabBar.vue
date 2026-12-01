@@ -35,9 +35,9 @@ const tabs = [
   {
     key: "agent",
     label: "Agent",
-    path: "/pages/contacts/index",
-    icon: "message",
-    activeIcon: "message",
+    path: "/pages/agent/index",
+    icon: "ai",
+    activeIcon: "ai",
   },
   {
     key: "workbench",

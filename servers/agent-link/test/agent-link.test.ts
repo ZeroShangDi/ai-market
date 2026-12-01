@@ -197,6 +197,56 @@ describe('agent-link 多 Agent（一条链路）', () => {
     expect(status.instance).toBeTruthy();
   });
 
+  it('手机目录只发布实际就绪的 Agent，主机保留完整目录且头像不截断', async () => {
+    const icon = 'data:image/png;base64,' + 'A'.repeat(70000);
+    await fetch(`${started.baseUrl}/api/host/agents`, {
+      method: 'POST', headers: hostHeaders(), body: JSON.stringify({ agents: [
+        { id: 'dsh', name: 'DSH', icon, state: 'ready' },
+        { id: 'codex', name: 'Codex', icon: 'codex', state: 'stopped' },
+        { id: 'claude', name: 'Claude', icon: 'claude', state: 'error' }
+      ] })
+    });
+    const status = await (await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() })).json();
+    expect(status.agents.map((item: { id: string }) => item.id)).toEqual(['dsh']);
+    expect(status.agents[0].icon).toBe(icon);
+    expect(link.agents()).toHaveLength(3);
+    const unavailable = await fetch(`${started.baseUrl}/api/messages`, {
+      method: 'POST', headers: headers(), body: JSON.stringify({ agent: 'codex', text: 'hello' })
+    });
+    expect(unavailable.status).toBe(409);
+  });
+
+  it('显式空目录重启后不恢复旧好友，扫码仍可绑定但不生成兜底 Agent', async () => {
+    await link.stop();
+    link = createPhoneLink({ dataDir, port: 0, host: '127.0.0.1', agents: [] });
+    started = await link.start();
+    expect(link.agents()).toEqual([]);
+    const payload = new URL(started.payload);
+    const paired = await (await fetch(`${started.baseUrl}/api/pair/claim`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: payload.searchParams.get('c'), secret: payload.searchParams.get('s'), deviceName: 'phone' })
+    })).json();
+    expect(paired.agents).toEqual([]);
+    expect(paired.agent).toBeNull();
+  });
+
+  it('网络状态依据手机实际请求通道切换，主机活动状态受认证保护', async () => {
+    await fetch(`${started.baseUrl}/api/link/status`, { headers: { ...headers(), 'X-Agent-Link-Transport': 'public' } });
+    const hostStatus = async () => (await fetch(`${started.baseUrl}/api/host/status`, { headers: hostHeaders() })).json();
+    expect((await hostStatus()).phoneTransport).toBe('public');
+    const activity = (authenticated: boolean, state: string) => fetch(`${started.baseUrl}/api/host/activity`, {
+      method: 'POST', headers: authenticated ? hostHeaders() : headers(), body: JSON.stringify({ agent: 'dsh', state })
+    });
+    expect((await activity(false, 'thinking')).status).toBe(401);
+    expect((await activity(true, 'thinking')).status).toBe(200);
+    let status = await (await fetch(`${started.baseUrl}/api/link/status`, { headers: { ...headers(), 'X-Agent-Link-Transport': 'lan' } })).json();
+    expect(status.phoneTransport).toBe('lan');
+    expect(status.activityByAgent.dsh.state).toBe('thinking');
+    await activity(true, 'idle');
+    status = await (await fetch(`${started.baseUrl}/api/link/status`, { headers: headers() })).json();
+    expect(status.activityByAgent.dsh.state).toBe('idle');
+  });
+
   it('同一连接下消息按 Agent 隔离', async () => {
     await fetch(`${started.baseUrl}/api/messages`, {
       method: 'POST', headers: headers(), body: JSON.stringify({ text: '给 codex 的', agent: 'codex' })

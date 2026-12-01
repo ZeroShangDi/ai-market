@@ -1,0 +1,92 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { TurnRouter, RuleTextIntentRouter, LlmTextIntentRouter } from '../dist/routing/index.js';
+import { ChatService } from '../dist/chat.js';
+import { AgentRegistry } from '../dist/agents.js';
+import { LlmDialogue } from '../dist/dialogue.js';
+import { buildConfiguredEntry } from '../dist/index.js';
+
+const router = new TurnRouter(new RuleTextIntentRouter());
+const turn = (text, extra = {}) => ({ kind: 'text', text, fromVoice: false, attachments: [], ...extra });
+
+test('text and transcribed speech share routing; attachments cannot enter fast text mode', async () => {
+  for (const [text, target] of [['你好', 'direct'], ['解释一下光合作用', 'direct'], ['查询任务进度', 'read'], ['翻看上次聊天记录', 'read'], ['继续上次的任务', 'agent'], ['搜索今天的天气', 'agent']]) {
+    const textRoute = await router.route(turn(text));
+    const voiceRoute = await router.route(turn(text, { kind: 'voice', fromVoice: true }));
+    assert.equal(textRoute.target, target, text);
+    assert.equal(voiceRoute.target, target, text);
+    assert.equal(voiceRoute.reply, 'voice');
+  }
+  assert.equal((await router.route(turn('你好', { attachments: [{ name: 'a.png', mime: 'image/png' }] }))).target, 'agent');
+});
+
+test('invalid semantic output falls back; explicit status and tasks cannot be overruled', async () => {
+  const semantic = new LlmTextIntentRouter({ complete: async () => '{"target":"direct"}' });
+  assert.equal((await semantic.route('你好')).target, 'direct');
+  assert.equal((await semantic.route('查询任务进度')).target, 'read');
+  assert.equal((await semantic.route('部署这个项目')).target, 'agent');
+});
+
+test('configured desktop entries have a separate fast backend and require fast model configuration', async () => {
+  const old = { ...process.env };
+  try {
+    process.env.CMB_CONTROLLER_URL = 'http://127.0.0.1:1';
+    process.env.CMB_CONTROLLER_TOKEN = 'test';
+    delete process.env.HUB_LLM_URL; delete process.env.HUB_LLM_MODEL; delete process.env.HUB_LLM_API_KEY;
+    const entry = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
+    assert.notEqual(entry.dialogue, entry.agent);
+    assert.equal(entry.dialogue.name, 'unconfigured');
+    await assert.rejects(entry.dialogue.reply('你好'), /配置快速模型/);
+    process.env.HUB_LLM_URL = 'http://127.0.0.1:1'; process.env.HUB_LLM_MODEL = 'fast'; process.env.HUB_LLM_API_KEY = 'test';
+    const first = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
+    const second = buildConfiguredEntry({ id: 'deepseek', kind: 'cmb-controller' });
+    assert.equal(first.dialogue.name, 'llm');
+    assert.notEqual(first.dialogue, second.dialogue);
+  } finally { for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key]; Object.assign(process.env, old); }
+});
+
+test('fast chat is stateless and does not leak earlier messages or other agent results', async () => {
+  const calls = [];
+  const backend = new LlmDialogue({ complete: async messages => { calls.push(messages); return 'ok'; } });
+  await backend.reply('secret-first'); await backend.reply('second');
+  assert.equal(calls[1].length, 2);
+  assert.equal(calls[1][1].content, 'second');
+  assert.ok(!JSON.stringify(calls[1]).includes('secret-first'));
+});
+
+test('read-only query avoids reply/send, and acknowledgement remains distinct from final reply', async () => {
+  const sent = [], activity = [], prompts = [];
+  const direct = { name: 'llm', reply: async () => 'fast', summarize: async text => `摘要：${text}` };
+  const agent = { name: 'cmb', reply: async text => { prompts.push(text); return '真实结果'; }, read: async query => `只读${query}` };
+  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null, router);
+  chat.attach({ send: async (text, attachments, source) => sent.push({ text, source }), setActivity: async (id, state) => activity.push(state) });
+  await chat.handle({ id: '1', agent: 'codex', direction: 'in', text: '查询任务进度' });
+  assert.equal(sent[0].text, '只读status'); assert.equal(prompts.length, 0);
+  await chat.handle({ id: '2', agent: 'codex', direction: 'in', text: '部署这个项目' });
+  assert.equal(sent[1].source.reason, 'acknowledgement');
+  assert.equal(sent[2].text, '摘要：真实结果');
+  assert.equal(sent[2].source.target, 'agent');
+  assert.match(prompts[0], /权限确认/); assert.match(prompts[0], /部署这个项目/);
+  assert.deepEqual(activity, ['thinking', 'idle', 'thinking', 'idle']);
+});
+
+test('short audio transcription enters text intent without forwarding the original recording', async () => {
+  const calls = [], sent = [];
+  const direct = { name: 'llm', reply: async (text, files) => { calls.push({ text, files }); return '你好'; } };
+  const agent = { name: 'cmb', reply: async () => { throw new Error('must not reach desktop'); } };
+  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), { transcribe: async () => '你好', synthesize: async () => { throw new Error('text fallback'); } }, router);
+  chat.attach({ send: async text => sent.push(text), download: async () => ({ buffer: Buffer.from('audio'), mime: 'audio/webm' }) });
+  await chat.handle({ id: 'a', agent: 'codex', direction: 'in', type: 'audio', text: '', attachments: [{ id: 'file', name: 'voice.webm', mime: 'audio/webm' }] });
+  assert.deepEqual(calls, [{ text: '你好', files: [] }]);
+  assert.deepEqual(sent, ['你好']);
+});
+
+test('short audio without ASR is rejected instead of being silently sent to a desktop agent', async () => {
+  const sent = [], activity = [];
+  const backend = { name: 'cmb', reply: async () => { throw new Error('must not execute'); } };
+  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: backend, agent: backend }]), null, router);
+  chat.attach({ send: async text => sent.push(text), setActivity: async (id, state) => activity.push(state), download: async () => ({ buffer: Buffer.from('audio'), mime: 'audio/webm' }) });
+  await chat.handle({ id: 'a', agent: 'codex', direction: 'in', type: 'audio', text: '', attachments: [{ id: 'file', name: 'voice.webm', mime: 'audio/webm' }] });
+  assert.match(sent[0], /语音识别服务未配置/);
+  assert.deepEqual(activity, ['thinking', 'idle']);
+});

@@ -144,8 +144,8 @@ function agentsPage() {
     ? `<div class="device">
         <span class="phone">▤</span>
         <div style="flex:1">
-          <b>${esc(link.device?.name || '已连接的手机')}</b><span>${link.phoneOnline ? '在线' : '离线'}</span>
-          <span>${link.pair?.altBaseUrl ? '局域网优先，外出时走外网地址' : '局域网连接'} · 配对一直保留，重启不用重扫</span>
+          <b>${esc(link.device?.name || '已连接的手机')}</b><span>${link.phoneOnline && link.phoneTransport === 'public' ? '公网' : link.phoneOnline && link.phoneTransport === 'lan' ? '局域网' : '离线'}</span>
+          <span>配对一直保留，重启不用重扫</span>
         </div>
         <button class="btn small ghost" data-act="unpair">断开</button>
       </div>`
@@ -836,7 +836,7 @@ let statusRefreshing = false;
 setInterval(async () => {
   if (statusRefreshing || !state.info || state.page !== 'agents' || !$('#agent-drawer').hidden) return;
   statusRefreshing = true;
-  try { state.info.link.phoneOnline = await api.phoneStatus(); renderPage(); } catch { /* Keep the last visible state. */ }
+  try { Object.assign(state.info.link, await api.phoneStatus()); renderPage(); } catch { /* Keep the last visible state. */ }
   finally { statusRefreshing = false; }
 }, 10000);
 
