@@ -25,6 +25,12 @@ _trash/           待删备份，忽略提交
 
 ### 待办
 
+- [无障碍真机验证与架构核对](issues/accessibility-validation-2026-12-01.md)
+
+- [核心交流技能约定](issues/core-communication-skill-2026-12-01.md)
+
+- [后续七项开发待办与优先级](issues/development-priorities-2026-12-01.md)
+
 - [快慢路由与统一记忆边界](issues/conversation-routing-memory-2026-12-01.md)
 - [手机通话内容与附件草稿评估](issues/mobile-chat-followups-2026-12-01.md)
 
