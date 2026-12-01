@@ -44,10 +44,10 @@ const link = createPhoneLink({
   port,
   host,
   log: (_level, message) => {
-    if (message.startsWith('workbench-binding:')) console.log(message);
+    if (/^workbench-(binding|network):/.test(message)) console.log(message);
   },
   onMessage: async (message) => {
-    console.log(`[agent-link] 收到手机消息 #${message.seq}: ${message.text}`);
+    console.log(`[agent-link] 收到手机消息 #${message.seq}: ${JSON.stringify(message.text)}`);
     if (echo) link.send(`收到：${message.text}`);
   }
 });

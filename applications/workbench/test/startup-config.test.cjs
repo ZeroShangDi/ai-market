@@ -51,7 +51,7 @@ test('多张大头像经工作台真实服务启动与重启完整保留，不�
     while (hub.state.status === 'starting' && Date.now() < until) await delay(20);
     assert.equal(link.state.status, 'running', link.state.detail);
     assert.equal(hub.state.status, 'running', hub.state.detail);
-    const linkStatus = await (await fetch(`${link.state.endpoint}/api/host/status`, {
+    const linkStatus = await (await fetch(`${link.localEndpoint}/api/host/status`, {
       headers: { Authorization: `Bearer ${link.token}` }
     })).json();
     const hubStatus = await (await fetch(`${hub.state.endpoint}/api/host/agents`, {

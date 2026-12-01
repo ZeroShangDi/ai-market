@@ -29,6 +29,9 @@ export interface AgentLinkBinding {
   baseUrl: string;
   altBaseUrl?: string;
   desktopName?: string;
+  /** Keep the original pairing address as the key for existing chats and call history. */
+  lanBaseUrl?: string;
+  linkInstance?: string;
   token: string;
   pairedAt: number;
   /** 宿主停用时隐藏好友，保留配对以便重新启用后自动恢复。 */
@@ -95,7 +98,7 @@ export class AgentLinkError extends Error {
   code: string;
   status: number;
 
-  constructor(code: string, status = 0) {
+  constructor(code: string, status = 0, readonly instance?: string) {
     super(code);
     this.code = code;
     this.status = status;
@@ -166,7 +169,7 @@ function request<T>(
           resolve(body as T);
           return;
         }
-        reject(new AgentLinkError(body?.error || `HTTP_${response.statusCode}`, response.statusCode));
+        reject(new AgentLinkError(body?.error || `HTTP_${response.statusCode}`, response.statusCode, body?.instance));
       },
       fail(error) {
         reject(new AgentLinkError(error.errMsg || 'NETWORK_ERROR'));
@@ -212,7 +215,8 @@ export function upsertBinding(binding: AgentLinkBinding) {
   const list = loadBindings().filter(
     (item) => !(item.baseUrl === binding.baseUrl && item.agentId === binding.agentId)
   );
-  list.unshift(binding);
+  const saved = loadBindings().find(item => item.token === binding.token);
+  list.unshift(saved ? { ...binding, lanBaseUrl: saved.lanBaseUrl, altBaseUrl: saved.altBaseUrl, linkInstance: saved.linkInstance } : binding);
   saveBindings(list);
 }
 
@@ -235,12 +239,12 @@ export function removeDesktopBindings(binding: AgentLinkBinding) {
 export async function claimPair(
   payload: PairPayload,
   deviceName: string
-): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; desktop?: { name?: string } }> {
+): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; baseUrl?: string; instance?: string; desktop?: { name?: string } }> {
   const bases = [payload.baseUrl, ...(payload.altBaseUrl && payload.altBaseUrl !== payload.baseUrl ? [payload.altBaseUrl] : [])];
   let last: unknown;
   for (const base of bases) {
     try {
-      const result = await request<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; desktop?: { name?: string } }>(`${base}/api/pair/claim`, {
+      const result = await request<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; baseUrl?: string; instance?: string; desktop?: { name?: string } }>(`${base}/api/pair/claim`, {
         method: 'POST', transport: transportOf(base), data: { code: payload.code, secret: payload.secret, deviceName }
       });
       preferredBases.set(result.token, base);
@@ -269,12 +273,60 @@ export function bindingConnection(binding: AgentLinkBinding): 'lan' | 'public' |
   return base ? transportOf(base) : 'offline';
 }
 
-function bindingBases(binding: AgentLinkBinding): string[] {
-  const list = [normalizeBase(binding.baseUrl)];
-  const alt = normalizeBase(binding.altBaseUrl || '');
+export function currentLinkBinding(binding: AgentLinkBinding): AgentLinkBinding | undefined {
+  return loadBindings().find(item => item.token === binding.token && item.baseUrl === binding.baseUrl);
+}
+
+export function bindingBases(binding: AgentLinkBinding): string[] {
+  const saved = currentLinkBinding(binding) || binding;
+  const list = [normalizeBase(saved.lanBaseUrl || saved.baseUrl)];
+  const alt = normalizeBase(saved.altBaseUrl || '');
   if (alt && !list.includes(alt)) list.push(alt);
   const preferred = preferredBases.get(binding.token);
   return preferred && list.includes(preferred) ? [preferred, ...list.filter(base => base !== preferred)] : list;
+}
+
+interface AdvertisedAddresses {
+  baseUrl?: unknown;
+  altBaseUrl?: unknown;
+  instance?: unknown;
+}
+
+function advertisedUrl(value: unknown, allowPath = false): string | undefined {
+  if (typeof value !== 'string') return;
+  const url = normalizeBase(value);
+  const match = /^https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::[0-9]+)?(\/[^?#\s\\]*)?$/i.exec(url);
+  if (match && (allowPath || !match[1])) return url;
+}
+
+/** Only call with addresses from an authenticated response for this pairing. */
+export function saveLinkAddresses(binding: AgentLinkBinding, addresses: AdvertisedAddresses) {
+  const rows = loadBindings();
+  const saved = rows.find(item => item.baseUrl === binding.baseUrl && item.token === binding.token);
+  if (!saved) return;
+  const instance = typeof addresses.instance === 'string' ? addresses.instance : undefined;
+  if (instance && saved.linkInstance && instance !== saved.linkInstance) return;
+  const lan = advertisedUrl(addresses.baseUrl);
+  const alt = addresses.altBaseUrl === '' ? '' : advertisedUrl(addresses.altBaseUrl, true);
+  const updates = {
+    lanBaseUrl: lan || saved.lanBaseUrl,
+    altBaseUrl: alt ?? saved.altBaseUrl,
+    linkInstance: instance || saved.linkInstance
+  };
+  if (Object.entries(updates).every(([key, value]) => saved[key as keyof typeof updates] === value)) return;
+  try {
+    saveBindings(rows.map(item => item.token === binding.token ? { ...item, ...updates } : item));
+  } catch {
+    // An authenticated connection remains usable if local configuration could not be saved.
+  }
+}
+
+export function rememberLinkAddress(binding: AgentLinkBinding, base: string) {
+  preferredBases.set(binding.token, base);
+}
+
+export function forgetLinkAddress(binding: AgentLinkBinding, base?: string) {
+  if (!base || preferredBases.get(binding.token) === base) preferredBases.delete(binding.token);
 }
 
 async function bindingRequest<T>(
@@ -282,20 +334,42 @@ async function bindingRequest<T>(
   path: string,
   options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number } = {}
 ): Promise<T> {
+  const saved = currentLinkBinding(binding) || binding;
+  const bases = bindingBases(saved);
   let last: unknown;
-  for (const base of bindingBases(binding)) {
+  for (const base of bases) {
     try {
       const result = await request<T>(`${base}${path}`, { ...options, token: binding.token, transport: transportOf(base), timeout: options.timeout || 30000 });
-      preferredBases.set(binding.token, base);
+      rememberLinkAddress(binding, base);
+      if (path === '/api/link/status') {
+        const current = currentLinkBinding(binding);
+        if (current && current.lanBaseUrl === saved.lanBaseUrl && current.altBaseUrl === saved.altBaseUrl) {
+          saveLinkAddresses(binding, result as AdvertisedAddresses);
+        }
+      }
       return result;
     } catch (error) {
-      last = error;
-      if (preferredBases.get(binding.token) === base) preferredBases.delete(binding.token);
+      forgetLinkAddress(binding, base);
       if (error instanceof AgentLinkError && error.status === 401) {
-        // 同一配对令牌代表同一电脑环境；旧请求不能删除重新扫码后的新绑定。
-        saveBindings(loadBindings().filter(item => item.token !== binding.token));
-        throw error;
-      }
+        const sameHost = saved.linkInstance && error.instance === saved.linkInstance;
+        const legacyHost = !saved.linkInstance && (bases.length === 1 || base === saved.altBaseUrl);
+        if (!sameHost && !legacyHost && saved.linkInstance && !error.instance && path !== '/api/link/status') {
+          try {
+            await request(`${base}/api/link/status`, { token: binding.token, timeout: 6000, transport: transportOf(base) });
+          } catch (probe) {
+            if (probe instanceof AgentLinkError && probe.status === 401 && probe.instance === saved.linkInstance) {
+              saveBindings(loadBindings().filter(item => item.token !== binding.token));
+              throw probe;
+            }
+          }
+        }
+        if (sameHost || legacyHost) {
+          saveBindings(loadBindings().filter(item => item.token !== binding.token));
+          throw error;
+        }
+        // The previous LAN address may have been reassigned. Try the remaining known route.
+        last = new AgentLinkError('NETWORK_ERROR');
+      } else last = error;
     }
   }
   throw last instanceof Error ? last : new AgentLinkError('NETWORK_ERROR');

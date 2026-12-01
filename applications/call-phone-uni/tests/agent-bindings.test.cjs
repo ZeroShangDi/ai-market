@@ -63,3 +63,47 @@ test('解绑设备同时清理该电脑的所有好友，不影响另一台电�
   assert.equal(api.loadBindings().length, 1);
   assert.equal(api.loadBindings()[0].token, 'b');
 });
+
+test('旧局域网地址已被占用时，从备用地址恢复原配对并保存新地址', async () => {
+  const backup = 'https://desktop.example.com';
+  const newLan = 'http://192.168.2.6:34120';
+  const { api, requests } = client(request => {
+    if (request.url.startsWith(first.baseUrl)) {
+      request.success({ statusCode: 401, data: { error: 'UNAUTHORIZED', instance: 'other-desktop' } });
+    } else {
+      request.success({ statusCode: 200, data: { baseUrl: newLan, altBaseUrl: backup, instance: 'desktop-a' } });
+    }
+  });
+  const binding = { ...first, altBaseUrl: backup, linkInstance: 'desktop-a' };
+  api.upsertBinding(binding);
+  api.upsertBinding({ ...binding, agentId: 'claude' });
+  api.upsertBinding(second);
+
+  assert.equal(await api.probeBinding(binding), 'online');
+  assert.deepEqual(requests.map(item => item.url), [first.baseUrl, backup].map(base => base + '/api/link/status'));
+  assert.equal(api.bindingKey(api.findBinding('codex', first.baseUrl)), api.bindingKey(first));
+  assert.equal(api.findBinding('claude', first.baseUrl).lanBaseUrl, newLan);
+  assert.equal(api.findBinding('codex', second.baseUrl).lanBaseUrl, undefined);
+
+  api.upsertBinding({ ...binding, name: '最新名称' });
+  api.forgetLinkAddress(binding);
+  await api.fetchLinkStatus(binding);
+  assert.equal(requests.at(-1).url, newLan + '/api/link/status');
+});
+
+test('切网时所有已知地址暂时离线仍保留配对，同一工作台明确撤销时才移除', async () => {
+  let revoked = false;
+  const backup = 'https://desktop.example.com';
+  const { api } = client(request => {
+    if (revoked && request.url.startsWith(backup)) {
+      request.success({ statusCode: 401, data: { error: 'UNAUTHORIZED', instance: 'desktop-a' } });
+    } else request.fail({ errMsg: 'NETWORK_ERROR' });
+  });
+  const binding = { ...first, altBaseUrl: backup, linkInstance: 'desktop-a' };
+  api.upsertBinding(binding);
+  assert.equal(await api.probeBinding(binding), 'offline');
+  assert.equal(api.loadBindings().length, 1);
+  revoked = true;
+  assert.equal(await api.probeBinding(binding), 'invalid');
+  assert.equal(api.loadBindings().length, 0);
+});

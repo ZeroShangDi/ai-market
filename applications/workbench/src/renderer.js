@@ -824,9 +824,11 @@ api.onInfoChanged((info) => {
 
 api.onLinkChanged((link) => {
   if (!state.info) return;
+  const addressChanged = state.info.link.endpoint !== link.endpoint;
   state.info.link = link;
   renderAll();
   if (link.paired) closeQr();
+  else if (addressChanged && !$('#qr-modal').hidden) void openQr();
 });
 
 // 服务和网络可在启动后改变，独立复检，不依赖当前页面或手机绑定状态。
