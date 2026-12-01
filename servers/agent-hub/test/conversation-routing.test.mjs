@@ -66,7 +66,9 @@ test('read-only query avoids reply/send, and acknowledgement remains distinct fr
   assert.equal(sent[1].source.reason, 'acknowledgement');
   assert.equal(sent[2].text, '摘要：真实结果');
   assert.equal(sent[2].source.target, 'agent');
-  assert.match(prompts[0], /权限确认/); assert.match(prompts[0], /部署这个项目/);
+  assert.deepEqual(prompts, ['部署这个项目']);
+  await chat.voiceTurn('重新说一遍，刚才没听清。', 'codex');
+  assert.deepEqual(prompts, ['部署这个项目', '重新说一遍，刚才没听清。']);
   assert.deepEqual(activity, ['thinking', 'idle', 'thinking', 'idle']);
 });
 

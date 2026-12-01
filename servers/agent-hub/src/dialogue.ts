@@ -55,7 +55,6 @@ export class CmbDialogue implements DialogueBackend {
   constructor(private readonly cmb: CmbAdapter) {}
 
   async reply(text: string, attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
-    if (meta.fromVoice) text = `[语音转写] ${text}`;
     this.sessionId ||= (await this.cmb.createSession({ title: '手机陪伴' })).id;
     const ids: string[] = [];
     for (const attachment of attachments) {
