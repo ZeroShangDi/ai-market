@@ -9,6 +9,14 @@ export function openInlineVoice(url: string, callback: (event: string) => void) 
   native.openInlineVoice(url, callback);
 }
 
+export function supportsInlineVoiceLan() {
+  return typeof native.openInlineVoiceLan === 'function';
+}
+
+export function openInlineVoiceLan(url: string, host: string, port: number, callback: (event: string) => void) {
+  native.openInlineVoiceLan(url, host, port, callback);
+}
+
 export function closeVoice() {
   native.closeVoice();
 }

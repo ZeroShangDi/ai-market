@@ -310,7 +310,7 @@ describe('agent-link 多 Agent（一条链路）', () => {
     const address = voice.address() as { port: number };
     await link.stop();
     link = createPhoneLink({ dataDir, port: 0, host: '127.0.0.1',
-      voiceUrl: `http://127.0.0.1:${address.port}`, voiceHostToken: 'host-secret-test-only',
+      voiceUrl: 'http://voice.example.invalid:48093', voiceLocalPort: address.port, voiceHostToken: 'host-secret-test-only',
       agents: [{ id: 'dsh', name: 'DSH', icon: 'dsh' }, { id: 'codex', name: 'Codex', icon: 'codex' }, { id: 'disabled', name: 'Disabled', icon: 'codex', state: 'stopped' }]
     });
     started = await link.start();
@@ -327,7 +327,7 @@ describe('agent-link 多 Agent（一条链路）', () => {
       expect(response.status).toBe(200);
       expect(received.body.agent).toBe('codex');
       expect(received.authorization).toBe('Bearer host-secret-test-only');
-      expect((await response.json()).url).toContain('ticket=signed-call-ticket');
+      expect((await response.json()).url).toBe('http://voice.example.invalid:48093/?ticket=signed-call-ticket');
     } finally { await new Promise<void>(resolve => voice.close(() => resolve())); }
   });
 

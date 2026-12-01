@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -170,6 +171,46 @@ function safeEqual(a: unknown, b: unknown): boolean {
   return timingSafeEqual(left, right);
 }
 
+async function requestVoiceTicket(url: URL, token: string, agent: string, localPort: number) {
+  const payload = JSON.stringify({ tenant: '0', user: '0', device: '0', agent });
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const signal = AbortSignal.timeout(12000);
+  if (!localPort) {
+    const response = await fetch(url, { method: 'POST', headers, body: payload, signal });
+    const body = await response.json() as { ticket?: string };
+    if (!response.ok || !body.ticket) throw new Error(`voice ${response.status}`);
+    return body.ticket;
+  }
+
+  const transport = url.protocol === 'https:' ? https : http;
+  return new Promise<string>((resolve, reject) => {
+    const request = transport.request(url, {
+      method: 'POST',
+      hostname: '127.0.0.1',
+      port: localPort,
+      servername: url.hostname,
+      headers: { ...headers, 'Content-Length': Buffer.byteLength(payload) },
+      signal
+    }, async response => {
+      try {
+        let raw = '';
+        response.setEncoding('utf8');
+        for await (const chunk of response) {
+          raw += chunk;
+          if (raw.length > 8192) throw new Error('voice response too large');
+        }
+        const body = JSON.parse(raw) as { ticket?: string };
+        if (response.statusCode !== 200 || !body.ticket) throw new Error(`voice ${response.statusCode}`);
+        resolve(body.ticket);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    request.on('error', reject);
+    request.end(payload);
+  });
+}
+
 /**
  * 局域网配对与消息服务（宿主无关，DSH 插件只负责注入/回传）。
  */
@@ -187,6 +228,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     log = () => {},
     hostToken: providedHostToken,
     voiceUrl = '',
+    voiceLocalPort = 0,
     voiceHostToken = ''
   } = options;
   const hostToken = providedHostToken || randomBytes(24).toString('base64url');
@@ -622,15 +664,12 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const selected = typeof input.agent === 'string' ? input.agent : defaultAgent();
       if (!agents.some(item => item.id === selected && item.state !== 'stopped' && item.state !== 'error')) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
       try {
-        const response = await fetch(`${voiceUrl.replace(/\/$/, '')}/session`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${voiceHostToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tenant: '0', user: '0', device: '0', agent: selected }),
-          signal: AbortSignal.timeout(12000)
+        const base = voiceUrl.replace(/\/$/, '');
+        const ticket = await requestVoiceTicket(new URL(`${base}/session`), voiceHostToken, selected, voiceLocalPort);
+        return json(res, 200, {
+          ok: true, ticket, url: `${base}/?ticket=${encodeURIComponent(ticket)}`,
+          ...(input.transport === 'lan' && voiceLocalPort && base.startsWith('https://') ? { lanPort: voiceLocalPort } : {})
         });
-        const body = await response.json() as { ticket?: string };
-        if (!response.ok || !body.ticket) throw new Error(`voice ${response.status}`);
-        return json(res, 200, { ok: true, ticket: body.ticket, url: `${voiceUrl.replace(/\/$/, '')}/?ticket=${encodeURIComponent(body.ticket)}` });
       } catch (error: any) {
         log('warn', `语音会话失败：${error.message}`);
         return json(res, 502, { ok: false, error: 'VOICE_UNAVAILABLE' });

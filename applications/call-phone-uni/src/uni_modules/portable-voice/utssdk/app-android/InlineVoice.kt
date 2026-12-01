@@ -19,7 +19,7 @@ object InlineVoice {
     private var release: (() -> Unit)? = null
     val running: Boolean get() = release != null
     fun close() { main.post { release?.invoke() } }
-    fun open(activity: Activity?, address: String, callback: (String) -> Unit) {
+    fun open(activity: Activity?, address: String, callback: (String) -> Unit, lanHost: String? = null, lanPort: Int = 0) {
         main.post {
             if (activity == null || activity.isFinishing || running || VoiceSurface.hasAppSurface || VoiceDesktopService.running) {
                 callback("error"); return@post
@@ -63,8 +63,8 @@ object InlineVoice {
                 }
                 activity.application.registerActivityLifecycleCallbacks(lifecycle)
                 // The existing desktop query mode starts the same browser audio engine automatically.
-                browser = VoiceBrowser(activity, address, true) { event ->
-                    if (event == "error" || event == "closed") { if (event == "error") send(event); close() }
+                browser = VoiceBrowser(activity, address, true, lanHost, lanPort, inline = true) { event ->
+                    if (event == "error" || event == "closed" || event == "microphone-error") { if (event != "closed") send(event); close() }
                     else send(event)
                 }
                 browser!!.view.setBackgroundColor(Color.TRANSPARENT)

@@ -16,6 +16,7 @@ const dataDir = arg('data-dir', path.join(os.homedir(), '.dsh', 'agent-link'));
 const hostToken = arg('host-token', process.env.AGENT_LINK_HOST_TOKEN || undefined);
 const voiceUrl = arg('voice-url', process.env.VOICE_PUBLIC_URL || '');
 const voiceHostToken = arg('voice-host-token', process.env.VOICE_HOST_TOKEN || '');
+const voiceLocalPort = Number(arg('voice-local-port', '0'));
 const echo = process.argv.includes('--echo');
 const publicUrl = arg('public-url', process.env.AGENT_LINK_PUBLIC_URL || '');
 const desktopName = arg('desktop-name', process.env.AGENT_LINK_DESKTOP_NAME || 'AI Market Workbench');
@@ -34,6 +35,7 @@ const link = createPhoneLink({
   dataDir,
   hostToken,
   voiceUrl,
+  voiceLocalPort,
   voiceHostToken,
   agentName: name,
   desktopName,

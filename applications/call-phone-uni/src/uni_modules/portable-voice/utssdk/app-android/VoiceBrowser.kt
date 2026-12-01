@@ -8,11 +8,12 @@ import android.webkit.*
 import org.json.JSONObject
 
 /** One browser session for either the App surface or the foreground desktop service. */
-class VoiceBrowser(context: Context, address: String, desktop: Boolean, private val emit: (String) -> Unit) {
+class VoiceBrowser(context: Context, address: String, desktop: Boolean, lanHost: String? = null, lanPort: Int = 0, private val inline: Boolean = false, private val emit: (String) -> Unit) {
     val view = WebView(context)
     private val main = Handler(Looper.getMainLooper())
     private var released = false
     private val origin = Uri.parse(address)
+    private val lan = lanHost?.let { VoiceLanRoute(origin, it, lanPort) }
     private fun allowed(uri: Uri) = uri.scheme == "https" && uri.host == origin.host && uri.port == origin.port && uri.userInfo == null
     init {
         require(origin.scheme == "https" && !origin.host.isNullOrBlank() && origin.userInfo == null)
@@ -29,6 +30,8 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, private 
                 main.post { if (!released) emit(JSONObject().put("type", "transcript").put("role", role).put("text", text).toString()) }
             }
             @JavascriptInterface fun capabilities(): String = "plugin-host-v1"
+            @JavascriptInterface fun hasLanRoute(): Boolean = lan != null
+            @JavascriptInterface fun lanOffer(payload: String): String = lan?.offer(payload) ?: ""
             @JavascriptInterface fun task(payload: String) {
                 if (payload.length > 10000) return
                 main.post { if (!released) emit(payload) }
@@ -38,12 +41,16 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, private 
                 main.post { if (!released) emit(JSONObject().put("type", "activity").put("state", value).toString()) }
             }
             @JavascriptInterface fun state(value: String) {
-                if (value !in listOf("connected", "closed", "error")) return
-                main.post { if (!released) emit(value) }
+                if (value !in listOf("connected", "closed", "error", "microphone-error")) return
+                main.post { if (!released) emit(if (value == "microphone-error" && !inline) "error" else value) }
             }
         }, "PortableVoice")
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest) = !allowed(request.url)
+            override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val route = lan ?: return null
+                return route.resource(request, allowed(request.url))
+            }
             override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) { if (request.isForMainFrame && !released) emit("error") }
             override fun onReceivedHttpError(v: WebView, request: WebResourceRequest, response: WebResourceResponse) { if (request.isForMainFrame && response.statusCode >= 400 && !released) emit("error") }
             override fun onReceivedSslError(v: WebView, handler: SslErrorHandler, error: android.net.http.SslError) { handler.cancel(); if (!released) emit("error") }
@@ -65,6 +72,7 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, private 
     fun close() {
         if (released) return
         released = true
+        lan?.close()
         view.removeJavascriptInterface("PortableVoice")
         view.stopLoading(); view.loadUrl("about:blank"); view.onPause(); view.removeAllViews(); view.destroy()
     }

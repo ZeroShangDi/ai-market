@@ -42,7 +42,16 @@
   async function start() {
     timer = setTimeout(fail, 30000);
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      } catch (_) {
+        if (!closed) {
+          label.textContent = '无法使用麦克风';
+          state(bridge.hasLanRoute ? 'microphone-error' : 'error');
+          close();
+        }
+        return;
+      }
       if (closed) { stream.getTracks().forEach(track => track.stop()); return; }
       pc = new RTCPeerConnection({ iceServers: [] });
       stream.getTracks().forEach(track => pc.addTrack(track, stream));
@@ -72,13 +81,19 @@
         });
       });
       if (closed) return;
-      const response = await fetch('/offer', {
-        method: 'POST', headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }),
-        signal: AbortSignal.timeout(20000)
-      });
-      if (!response.ok) throw new Error('offer failed');
-      const answer = await response.json();
+      const offer = JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp });
+      let answer;
+      if (bridge.hasLanRoute?.()) {
+        answer = JSON.parse(bridge.lanOffer(offer));
+      } else {
+        const response = await fetch('/offer', {
+          method: 'POST', headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
+          body: offer,
+          signal: AbortSignal.timeout(20000)
+        });
+        if (!response.ok) throw new Error('offer failed');
+        answer = await response.json();
+      }
       if (!closed) await pc.setRemoteDescription(answer);
     } catch (_) { if (!closed) fail(); }
   }

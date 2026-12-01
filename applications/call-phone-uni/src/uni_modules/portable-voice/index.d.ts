@@ -8,3 +8,5 @@ export function confirmTask(prompt: string, callback: (confirmed: boolean) => vo
 export function deliverTask(payload: string): void;
 
 export function openInlineVoice(url: string, callback: (event: string) => void): void;
+
+export function openInlineVoiceLan(url: string, host: string, port: number, callback: (event: string) => void): void;

@@ -449,9 +449,12 @@ export async function uploadAttachment(
 }
 
 export async function requestVoiceSession(
-  binding: AgentLinkBinding
-): Promise<{ ticket: string; url: string }> {
-  return bindingRequest(binding, '/api/voice/session', { method: 'POST', data: { agent: binding.agentId }, timeout: 15000 });
+  binding: AgentLinkBinding,
+  preferLan = false
+): Promise<{ ticket: string; url: string; lanPort?: number }> {
+  return bindingRequest(binding, '/api/voice/session', {
+    method: 'POST', data: { agent: binding.agentId, ...(preferLan ? { transport: 'lan' } : {}) }, timeout: 15000
+  });
 }
 
 export async function decideApproval(

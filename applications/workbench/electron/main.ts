@@ -107,14 +107,14 @@ async function startAll(): Promise<void> {
     currentHubToken = hubToken;
     const hubPort = 34200;
     if (settings.voice.enabled && process.env.WORKBENCH_SKIP_VOICE !== '1') {
-      voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken, settings: settings.voice });
+      voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken, settings: settings.voice, publicUrl: voicePublicUrl });
     }
     debug('voice started, starting link');
     const linkDataDir = process.env.WORKBENCH_LINK_DATA_DIR || path.join(app.getPath('userData'), 'agent-link');
     try { fs.mkdirSync(linkDataDir, { recursive: true, mode: 0o700 }); } catch { /* 由服务自己报错 */ }
     link = startAgentLink(
       repoRoot,
-      { url: voicePublicUrl, token: voice?.token },
+      { url: voicePublicUrl, token: voice?.token, localPort: voice?.localPort },
       {
         onBindingChanged: (state) => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:link-changed', state); },
         port: settings.network.port,

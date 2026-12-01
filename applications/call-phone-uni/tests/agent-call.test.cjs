@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
-function callPage(permission) {
+function callPage(permission, lanHost = '') {
   let load, hide, events;
-  const records = [];
+  const records = [], routes = [], listeners = [];
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
   let source = fs.readFileSync(path.join(__dirname, '../src/pages/call/voice.vue'), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
   source = source.replace(/\/\/ #ifdef H5[\s\S]*?\/\/ #endif/g, '');
@@ -18,12 +18,12 @@ function callPage(permission) {
     '@/components/chat/ChatIcon.vue': {}, '@/components/chat/format': { clock: String },
     '@/modules/call-history': { saveCallRecord: record => { records.push(record); return true; } },
     '@/modules/device-readiness': { requestRuntimePermissions: permission },
-    '@/modules/voice/native-agent': { closeVoice: () => { counters.closes++; }, controlVoice: value => controls.push(value), openInlineVoice: (_url, fn) => { counters.opens++; events = fn; } },
-    '@/services/agent-link': { AgentLinkError: class extends Error {}, findBinding: id => ({ agentId: id, baseUrl: 'http://desktop.test' }), requestVoiceSession: async () => { counters.sessions++; return { url: 'https://voice.example/?ticket=test' }; } }
+    '@/modules/voice/native-agent': { closeVoice: () => { counters.closes++; }, controlVoice: value => controls.push(value), supportsInlineVoiceLan: () => Boolean(lanHost), openInlineVoiceLan: (_url, host, port, fn) => { counters.opens++; routes.push({host, port}); listeners.push(fn); events = fn; }, openInlineVoice: (_url, fn) => { counters.opens++; listeners.push(fn); events = fn; } },
+    '@/services/agent-link': { AgentLinkError: class extends Error {}, findBinding: id => ({ agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }), requestVoiceSession: async (_binding, preferLan) => { counters.sessions++; return { url: 'https://voice.example/?ticket=' + counters.sessions, ...(preferLan ? { lanPort: 48093 } : {}) }; } }
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
     { exports, require: id => modules[id], uni: { navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval });
-  return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, actions: exports.callControls };
+  return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, routes, listeners, actions: exports.callControls };
 }
 
 test('hanging up during microphone permission never requests a ticket or opens audio later', async () => {
@@ -67,4 +67,32 @@ test('failed call saves a failed record without claiming it connected', async ()
   assert.equal(page.records[0].outcome, 'failed');
   assert.equal(page.records[0].duration, 0);
   assert.equal(page.records[0].connectedAt, undefined);
+});
+
+
+test('LAN failure closes the attempt and obtains one fresh ticket for the fallback', async () => {
+  const page = callPage(async () => {}, '192.168.27.152');
+  await page.load();
+  assert.deepEqual(page.routes, [{host: '192.168.27.152', port: 48093}]);
+  page.emit('error');
+  page.listeners[0]('closed');
+  page.listeners[0]('connected');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.counters.sessions, 2);
+  assert.equal(page.counters.closes, 1);
+  assert.equal(page.counters.opens, 2);
+  assert.equal(page.refs[2].value, false);
+  page.emit('connected');
+  page.hide();
+  assert.equal(page.records.length, 1);
+  assert.equal(page.records[0].outcome, 'completed');
+});
+
+test('an established LAN call failure does not redial', async () => {
+  const page = callPage(async () => {}, '192.168.27.152');
+  await page.load();
+  page.emit('connected');
+  page.emit('error');
+  assert.equal(page.counters.sessions, 1);
+  assert.equal(page.records.length, 1);
 });

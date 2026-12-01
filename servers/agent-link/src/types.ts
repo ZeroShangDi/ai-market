@@ -137,6 +137,7 @@ export interface PhoneLinkOptions {
   hostToken?: string;
   /** HTTPS base URL of servers/voice, e.g. https://host.ts.net:48083 */
   voiceUrl?: string;
+  voiceLocalPort?: number;
   voiceHostToken?: string;
 }
 

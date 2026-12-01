@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, X509Certificate } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -74,7 +74,7 @@ function readEnvFile(file: string): Record<string, string> {
 
 export function startAgentLink(
   repoRoot: string,
-  voice?: { url?: string; token?: string },
+  voice?: { url?: string; token?: string; localPort?: number },
   options: {
     dataDir?: string;
     port?: number;
@@ -105,6 +105,7 @@ export function startAgentLink(
   const voiceUrl = voice?.url || process.env.VOICE_PUBLIC_URL || '';
   const voiceToken = voice?.token || process.env.VOICE_HOST_TOKEN || '';
   if (voiceUrl && voiceToken) voiceArgs.push('--voice-url', voiceUrl, '--voice-host-token', voiceToken);
+  if (voice?.localPort) voiceArgs.push('--voice-local-port', String(voice.localPort));
   const linkPort = options.port ?? 34120;
   const dataArgs = options.dataDir ? ['--data-dir', options.dataDir] : [];
   const agentArgs = options.agents ? ['--agents-stdin'] : [];
@@ -199,6 +200,7 @@ export function startAgentLink(
 export interface VoiceHandle {
   state: ServiceState;
   token: string;
+  localPort?: number;
   stop(): Promise<void>;
 }
 
@@ -220,7 +222,7 @@ export function voiceProviderEnvironment(repoRoot: string, settings: VoiceSettin
   return result;
 }
 
-export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string; settings?: VoiceSettings } = {}): VoiceHandle {
+export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string; settings?: VoiceSettings; publicUrl?: string } = {}): VoiceHandle {
   const python = process.env.VOICE_PYTHON || path.join(repoRoot, 'servers', 'voice', '.venv', 'bin', 'python');
   const token = randomBytes(24).toString('base64url');
   let child: ChildProcess | undefined;
@@ -233,6 +235,15 @@ export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToke
   const key = process.env.VOICE_TLS_KEY || path.join(repoRoot, 'servers', 'voice', '.local', 'key.pem');
   const providerEnv = voiceProviderEnvironment(repoRoot, options.settings, { ...readEnvFile(process.env.VOICE_ENV_FILE || path.join(repoRoot, 'servers', 'voice', '.env')), ...process.env });
   const port = process.env.VOICE_PORT || String(options.settings?.port || 48093);
+  if (options.publicUrl && exists(cert) && exists(key)) {
+    try {
+      const url = new URL(options.publicUrl);
+      const certificate = new X509Certificate(fs.readFileSync(cert));
+      if (url.protocol === 'https:' && url.pathname === '/' && certificate.checkHost(url.hostname)) {
+        handle.localPort = Number(port);
+      }
+    } catch { /* Continue with the configured voice URL if the local certificate cannot be used. */ }
+  }
   child = spawn(python, ['-m', 'voice_service.server'], {
     cwd: path.join(repoRoot, 'servers', 'voice'),
     env: {
