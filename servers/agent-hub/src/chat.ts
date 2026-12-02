@@ -32,11 +32,24 @@ export class ChatService {
     return this.router ? this.router.route(turn) : null;
   }
 
-  async voiceTurn(text: string, agentId?: string): Promise<string> {
+  async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal): Promise<string> {
     const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [] };
     const route = this.router ? await this.router.route(turn) : null;
     const entry = this.agents.get(agentId);
-    const result = await loadConversationPlugin().run({ turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent });
+    let pending = '', spoken = 0;
+    const emit = async (value: string) => {
+      const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
+      if (clean) { spoken += clean.length; await onText?.(clean); }
+    };
+    const receive = onText ? async (chunk: string) => {
+      pending += chunk;
+      // Keep incomplete Markdown constructs together before applying the speech guard.
+      if ((pending.match(/```/g)?.length || 0) % 2 || /\[[^\]]*$|\]\([^)]*$/.test(pending)) return;
+      const stop = Math.max(pending.lastIndexOf('。'), pending.lastIndexOf('！'), pending.lastIndexOf('？'), pending.lastIndexOf('\n'));
+      if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
+    } : undefined;
+    const result = await loadConversationPlugin().run({ turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent, onText: receive, signal });
+    if (pending) await emit(pending);
     return cleanForSpeech(result.text);
   }
 

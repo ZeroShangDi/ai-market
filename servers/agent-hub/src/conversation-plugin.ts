@@ -12,6 +12,8 @@ interface ConversationPlugin {
     route: RouteDecision | null;
     direct: DialogueBackend;
     agent: DialogueBackend | null;
+    onText?: (text: string) => Promise<void>;
+    signal?: AbortSignal;
     onAccepted?: () => Promise<void>;
     notify?: (text: string) => Promise<void>;
   }): Promise<{ text: string; backend: string; target: 'direct' | 'agent' }>;

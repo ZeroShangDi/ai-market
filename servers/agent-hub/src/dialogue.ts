@@ -9,6 +9,8 @@ export interface DialogueAttachment {
 }
 
 export interface DialogueMeta {
+  onText?: (text: string) => Promise<void>;
+  signal?: AbortSignal;
   fromVoice?: boolean;
   onAccepted?: () => Promise<void>;
   needsSearch?: boolean;
@@ -40,7 +42,9 @@ export class LlmDialogue implements DialogueBackend {
   readonly name = 'llm';
   constructor(private readonly llm: LlmClient) {}
   async reply(text: string, _attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
-    return this.llm.complete([{ role: 'system', content: loadConversationPlugin().directPrompt }, { role: 'user', content: text }], meta.onAccepted);
+    const messages = [{ role: 'system' as const, content: loadConversationPlugin().directPrompt }, { role: 'user' as const, content: text }];
+    if (meta.onText) return this.llm.stream(messages, meta.onText, meta.signal);
+    return this.llm.complete(messages, meta.onAccepted);
   }
   async summarize(text: string, prompt: string): Promise<string> {
     return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: text.slice(0, 16000) }]);

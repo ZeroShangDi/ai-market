@@ -12,7 +12,7 @@ interface HubOptions {
   host?: string;
   port?: number;
   version?: string;
-  voiceTurn?: (text: string, agentId?: string) => Promise<string>;
+  voiceTurn?: (text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
   agents?: () => unknown[];
@@ -135,9 +135,26 @@ export function createHubServer(options: HubOptions) {
       if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!options.voiceTurn) return json(res, 503, { ok: false, error: 'VOICE_TURN_UNAVAILABLE' });
       try {
-        const body = await readBody(req) as { text?: string; agent?: string };
+        const body = await readBody(req) as { text?: string; agent?: string; stream?: boolean };
         const text = String(body.text || '').trim();
         if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
+        if (body.stream) {
+          const controller = new AbortController();
+          res.on('close', () => controller.abort());
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
+          res.flushHeaders();
+          const write = async (event: unknown) => {
+            controller.signal.throwIfAborted();
+            res.write(JSON.stringify(event) + '\n');
+          };
+          try {
+            const answer = await options.voiceTurn(text, body.agent, chunk => write({ type: 'delta', text: chunk }), controller.signal);
+            await write({ type: 'done', text: answer });
+          } catch {
+            if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error: 'VOICE_TURN_FAILED' }) + '\n');
+          } finally { res.end(); }
+          return;
+        }
         return json(res, 200, { ok: true, text: await options.voiceTurn(text, body.agent) });
       } catch (error: any) {
         return json(res, 502, { ok: false, error: error.message || 'VOICE_TURN_FAILED' });

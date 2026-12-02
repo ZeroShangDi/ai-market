@@ -1,0 +1,94 @@
+"""Exercise the hub media boundary without loading native audio/model dependencies."""
+import __future__
+import ast
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+
+class Frame:
+    def __init__(self, text=''):
+        self.text = text
+
+
+class Processor:
+    def __init__(self):
+        self.frames = []
+
+    async def process_frame(self, frame, direction):
+        pass
+
+    async def push_frame(self, frame, direction):
+        self.frames.append(frame)
+
+
+class HubStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def run_stream(self, events, legacy=None):
+        namespace = {'FrameProcessor': Processor, 'FrameDirection': SimpleNamespace(DOWNSTREAM=1), 'json': json}
+        for name in ['TranscriptionFrame', 'TextFrame', 'LLMFullResponseStartFrame', 'LLMFullResponseEndFrame']:
+            namespace[name] = type(name, (Frame,), {})
+        connection = SimpleNamespace(events=[], send_app_message=lambda event: connection.events.append(event))
+        test = self
+
+        class Response:
+            headers = {'content-type': 'application/json' if legacy is not None else 'application/x-ndjson'}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            def raise_for_status(self):
+                pass
+
+            async def aread(self):
+                return json.dumps({'text': legacy}).encode()
+
+            async def aiter_lines(self):
+                for index, event in enumerate(events):
+                    if index == 1:
+                        test.assertTrue(any(type(f).__name__ == 'TextFrame' for f in processor.frames), 'first sentence must precede stream completion')
+                    yield json.dumps(event)
+
+        class Client(Response):
+            def __init__(self, **kwargs):
+                pass
+
+            def stream(self, method, url, **kwargs):
+                test.assertEqual(kwargs['json']['agent'], 'selected')
+                test.assertTrue(kwargs['json']['stream'])
+                return Response()
+
+        namespace['httpx'] = SimpleNamespace(AsyncClient=Client)
+        tree = ast.parse((Path(__file__).parents[1] / 'src/voice_service/pipeline.py').read_text())
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'HubDialogue')
+        exec(compile(ast.Module(body=[cls], type_ignores=[]), 'pipeline.py', 'exec', flags=__future__.annotations.compiler_flag), namespace)
+        processor = namespace['HubDialogue'](connection, 'http://hub', 'test', 'selected')
+        await processor.process_frame(namespace['TranscriptionFrame']('你好'), 1)
+        return processor.frames, connection.events
+
+    async def test_stream_does_not_repeat_final_answer(self):
+        frames, events = await self.run_stream([
+            {'type': 'delta', 'text': '第一句。'},
+            {'type': 'delta', 'text': '第二句。'},
+            {'type': 'done', 'text': '第一句。第二句。'},
+        ])
+        self.assertEqual([f.text for f in frames if type(f).__name__ == 'TextFrame'], ['第一句。', '第二句。'])
+        self.assertEqual(type(frames[-1]).__name__, 'LLMFullResponseEndFrame')
+        self.assertFalse(any(e.get('state') == 'error' for e in events))
+
+    async def test_truncation_closes_generation_and_reports_failure(self):
+        frames, events = await self.run_stream([{'type': 'delta', 'text': '第一句。'}])
+        self.assertEqual(type(frames[-1]).__name__, 'LLMFullResponseEndFrame')
+        self.assertEqual(events[-1]['state'], 'error')
+
+    async def test_nonstreaming_task_and_older_hub_reply(self):
+        for events, legacy in [([{'type': 'done', 'text': '任务完成。'}], None), ([], '旧接口。')]:
+            frames, _ = await self.run_stream(events, legacy)
+            self.assertEqual(len([f for f in frames if type(f).__name__ == 'TextFrame']), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

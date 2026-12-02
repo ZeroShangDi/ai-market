@@ -70,3 +70,30 @@ test('test execution and report reads require host authentication', async () => 
     assert.equal((await fetch(`${baseUrl}/api/host/agent-tests`, { method: 'POST', headers, body: '{"agentId":"../bad","workspace":"/workspace"}' })).status, 400);
   } finally { await hub.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+test('voice stream emits before completion, keeps selected agent, authenticates and preserves JSON callers', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-stream-'));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const hub = createHubServer({ dataDir, hostToken: 'test-token', port: 0, voiceTurn: async (text, agent, onText) => {
+    assert.equal(agent, 'chosen');
+    if (onText) { await onText('第一句。'); await gate; }
+    return '第一句。第二句。';
+  } });
+  const { baseUrl } = await hub.start();
+  const headers = { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' };
+  const body = { text: '你好', agent: 'chosen', stream: true };
+  try {
+    assert.equal((await fetch(`${baseUrl}/api/voice/turn`, { method: 'POST', body: JSON.stringify(body) })).status, 401);
+    const response = await fetch(`${baseUrl}/api/voice/turn`, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.match(response.headers.get('content-type'), /ndjson/);
+    const reader = response.body.getReader();
+    assert.deepEqual(JSON.parse(new TextDecoder().decode((await reader.read()).value)), { type: 'delta', text: '第一句。' });
+    release();
+    let tail = '';
+    for (;;) { const next = await reader.read(); if (next.done) break; tail += new TextDecoder().decode(next.value); }
+    assert.deepEqual(JSON.parse(tail), { type: 'done', text: '第一句。第二句。' });
+    const legacy = await fetch(`${baseUrl}/api/voice/turn`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) });
+    assert.deepEqual(await legacy.json(), { ok: true, text: '第一句。第二句。' });
+  } finally { release(); await hub.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
+});

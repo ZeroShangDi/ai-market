@@ -36,7 +36,7 @@ function formatRead(result) {
   if (view.answer.complete) return `当前会话上一轮已结束。${view.answer.text ? `\n${view.answer.text.slice(0, 2000)}` : ''}`;
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
-async function run({ turn, route, direct, agent, notify, onAccepted }) {
+async function run({ turn, route, direct, agent, notify, onAccepted, onText, signal }) {
   if (route?.target === 'read') {
     if (!agent?.read) throw new Error('当前 Agent 暂不支持只读会话查询，不会为查询启动新任务');
     const text = formatRead(await agent.read(route.query || 'status'));
@@ -54,7 +54,7 @@ async function run({ turn, route, direct, agent, notify, onAccepted }) {
     if (direct?.summarize) { try { text = await direct.summarize(raw, summaryPrompt); } catch {} }
     return { text, backend: agent.name, target: 'agent' };
   }
-  const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted });
+  const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted, onText, signal });
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };
 }

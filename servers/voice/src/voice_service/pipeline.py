@@ -1,5 +1,6 @@
 """Pipecat audio loop: VAD, ASR, hub dialogue, TTS. No LLM, tasks or history."""
 import asyncio
+import json
 import logging
 import os
 
@@ -106,24 +107,49 @@ class HubDialogue(FrameProcessor):
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM and isinstance(frame, TranscriptionFrame) and frame.text.strip():
             self.connection.send_app_message({"type": "voice", "state": "thinking"})
+            started = False
             try:
                 async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
-                    response = await client.post(
-                        f"{self.hub_url}/api/voice/turn",
+                    async with client.stream(
+                        "POST", f"{self.hub_url}/api/voice/turn",
                         headers={"Authorization": f"Bearer {self.hub_token}"},
-                        json={"text": frame.text, "agent": self.agent},
-                    )
-                response.raise_for_status()
-                answer = str(response.json().get("text", "")).strip()
-            except Exception as error:
-                self.connection.send_app_message({"type": "voice", "state": "error", "message": "暂时连不上桌面 Agent"})
-                return
-            logging.getLogger(__name__).info("voice_hub_reply chars=%d", len(answer))
-            if not answer:
-                return
-            await self.push_frame(LLMFullResponseStartFrame(), direction)
-            await self.push_frame(TextFrame(text=answer), direction)
-            await self.push_frame(LLMFullResponseEndFrame(), direction)
+                        json={"text": frame.text, "agent": self.agent, "stream": True},
+                    ) as response:
+                        response.raise_for_status()
+                        complete = False
+                        if response.headers.get("content-type", "").startswith("application/x-ndjson"):
+                            async for line in response.aiter_lines():
+                                if not line.strip():
+                                    continue
+                                event = json.loads(line)
+                                if event.get("type") == "error":
+                                    raise RuntimeError("hub stream failed")
+                                text = str(event.get("text", ""))
+                                if event.get("type") == "done":
+                                    complete = True
+                                    if started:
+                                        continue
+                                elif event.get("type") != "delta":
+                                    continue
+                                if text.strip():
+                                    if not started:
+                                        await self.push_frame(LLMFullResponseStartFrame(), direction)
+                                        started = True
+                                    await self.push_frame(TextFrame(text=text), direction)
+                            if not complete:
+                                raise RuntimeError("hub stream incomplete")
+                        else:
+                            # Older hubs can still return the complete JSON reply.
+                            answer = str(json.loads(await response.aread()).get("text", "")).strip()
+                            if answer:
+                                await self.push_frame(LLMFullResponseStartFrame(), direction)
+                                started = True
+                                await self.push_frame(TextFrame(text=answer), direction)
+            except Exception:
+                self.connection.send_app_message({"type": "voice", "state": "error", "message": "语音回复中断，请重试"})
+            finally:
+                if started:
+                    await self.push_frame(LLMFullResponseEndFrame(), direction)
             return
         await self.push_frame(frame, direction)
 

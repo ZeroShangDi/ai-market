@@ -158,7 +158,7 @@ async function main() {
     hostToken,
     host,
     port,
-    voiceTurn: (text, agentId) => chat.voiceTurn(text, agentId),
+    voiceTurn: (text, agentId, onText, signal) => chat.voiceTurn(text, agentId, onText, signal),
     routeTurn: (text) => chat.routeText(text),
     agents: () => registry.list(),
     configureAgents: async (configs: AgentConfig[]) => {
