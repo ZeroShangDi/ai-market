@@ -9,10 +9,12 @@ import android.graphics.Rect
 import android.graphics.Bitmap
 import android.os.Build
 import android.util.Base64
+import android.util.DisplayMetrics
 import java.io.ByteArrayOutputStream
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
@@ -46,7 +48,11 @@ class OperatorService : AccessibilityService() {
         val pkg = root.packageName?.toString() ?: ""
         @Suppress("DEPRECATION")
         val version = try { packageManager.getPackageInfo(pkg,0).versionName ?: "" } catch (_: Exception) { "" }
-        val dm = resources.displayMetrics
+        // Match the screen coordinates returned by getBoundsInScreen().
+        val dm = DisplayMetrics()
+        val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
         val state = JSONObject().put("foregroundPackage",pkg).put("appVersion",version)
             .put("display",JSONObject().put("width",dm.widthPixels).put("height",dm.heightPixels)).put("nodes",nodes)
         val digest = MessageDigest.getInstance("SHA-256").digest(state.toString().toByteArray(Charsets.UTF_8))
