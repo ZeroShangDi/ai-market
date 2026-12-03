@@ -1,6 +1,7 @@
 import type { LlmClient } from './llm.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import type { CmbAdapter } from './adapters/cmb.js';
+import type { HandleAgentPrompt } from './agent-control.js';
 
 export interface DialogueAttachment {
   buffer: Buffer;
@@ -13,6 +14,7 @@ export interface DialogueMeta {
   signal?: AbortSignal;
   fromVoice?: boolean;
   onAccepted?: () => Promise<void>;
+  onPrompt?: HandleAgentPrompt;
   needsSearch?: boolean;
   needsTask?: boolean;
 }

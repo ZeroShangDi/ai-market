@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ControllerDialogue } from '../dist/adapters/controller.js';
+import { waitForReply } from '../dist/agent-control.js';
 
 async function fixture(run, handler) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmb-controller-'));
@@ -22,6 +23,43 @@ async function fixture(run, handler) {
     await run(config);
   } finally { await new Promise(resolve => server.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); }
 }
+
+test('a running desktop turn can complete after the old reply deadline', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const view = { messages: [], waitingForInput: false, answer: { fingerprint: 'new-turn', failed: false, text: '', complete: false } };
+  const control = { readSession: async () => {
+    if (now > 180000) return { ...view, answer: { ...view.answer, text: 'late answer', complete: true } };
+    now = 181000;
+    return view;
+  } };
+  assert.equal((await waitForReply(control, 'existing', 'old-turn')).answer.text, 'late answer');
+});
+
+test('a pending native question is forwarded once, then the original turn completes', async () => {
+  let reads = 0;
+  let resolveAnswer;
+  const answer = new Promise(resolve => { resolveAnswer = resolve; });
+  const prompt = { id: 'native-3', kind: 'question', title: 'Choose', questions: [{ id: 'q', question: 'A or B?' }] };
+  let answered = false;
+  const calls = [];
+  const control = {
+    readSession: async () => {
+      if (++reads === 2) resolveAnswer({ answers: { q: ['A'] } });
+      return { messages: [], waitingForInput: !answered,
+        pendingInput: answered ? undefined : prompt,
+        answer: { fingerprint: 'turn-2', text: answered ? 'received A' : '', complete: answered, failed: false } };
+    },
+    respond: async (...args) => { calls.push(args); answered = true; }
+  };
+  let requests = 0;
+  const view = await waitForReply(control, 'bound', 'turn-1', undefined, async value => {
+    assert.equal(value, prompt); requests++; return answer;
+  });
+  assert.equal(requests, 1);
+  assert.deepEqual(calls, [['bound', 'native-3', { answers: { q: ['A'] } }]]);
+  assert.equal(view.answer.text, 'received A');
+});
 
 test('waits for a new completed turn, accepts repeated text, and restores the session', async () => {
   let turn = 0; let reads = 0; let creates = 0; let uploads = 0;

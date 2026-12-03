@@ -40,6 +40,35 @@ describe('agent-link', () => {
 
   const headers = () => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
 
+  it('管理式审批只等待明确的手机决定，取消等待不产生审批决定', async () => {
+    const cancellation = new AbortController();
+    const approval = fetch(`${started.baseUrl}/api/host/approval`, {
+      method: 'POST', signal: cancellation.signal,
+      headers: { Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '确认命令', reason: 'printf test', managed: true })
+    });
+    const settle = approval.catch(error => error);
+    try {
+      const received = await fetch(`${started.baseUrl}/api/messages/wait?after=0&timeout=2000`, { headers: headers() });
+      const messages = (await received.json()).messages;
+      const row = messages.find((message: any) => message.type === 'approval');
+      expect(row?.approvalId).toBeTruthy();
+      const invalid = await fetch(`${started.baseUrl}/api/approvals/decision`, {
+        method: 'POST', headers: headers(), body: JSON.stringify({ id: row.approvalId })
+      });
+      expect(invalid.status).toBe(400);
+      cancellation.abort();
+      await settle;
+      await expect.poll(async () => {
+        const page = await fetch(`${started.baseUrl}/api/messages`, { headers: headers() });
+        return (await page.json()).messages.map((message: any) => message.type);
+      }).toEqual([]);
+    } finally {
+      cancellation.abort();
+      await settle;
+    }
+  });
+
   it('手机消息入库，Agent 回复可通过长轮询取回', async () => {
     const waiting = fetch(`${started.baseUrl}/api/messages/wait?after=0&timeout=5000`, { headers: headers() });
     await new Promise((resolve) => setTimeout(resolve, 50));

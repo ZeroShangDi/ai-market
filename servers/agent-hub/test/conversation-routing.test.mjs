@@ -27,20 +27,20 @@ test('invalid semantic output falls back; explicit status and tasks cannot be ov
   assert.equal((await semantic.route('部署这个项目')).target, 'agent');
 });
 
-test('configured desktop entries have a separate fast backend and require fast model configuration', async () => {
+test('desktop entries use their own backend if a fast model has not been configured', async () => {
   const old = { ...process.env };
   try {
     process.env.CMB_CONTROLLER_URL = 'http://127.0.0.1:1';
     process.env.CMB_CONTROLLER_TOKEN = 'test';
     delete process.env.HUB_LLM_URL; delete process.env.HUB_LLM_MODEL; delete process.env.HUB_LLM_API_KEY;
     const entry = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
-    assert.notEqual(entry.dialogue, entry.agent);
-    assert.equal(entry.dialogue.name, 'unconfigured');
-    await assert.rejects(entry.dialogue.reply('你好'), /配置快速模型/);
+    assert.equal(entry.dialogue, entry.agent);
+    assert.equal(entry.dialogue.name, 'cmb');
     process.env.HUB_LLM_URL = 'http://127.0.0.1:1'; process.env.HUB_LLM_MODEL = 'fast'; process.env.HUB_LLM_API_KEY = 'test';
     const first = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
     const second = buildConfiguredEntry({ id: 'deepseek', kind: 'cmb-controller' });
     assert.equal(first.dialogue.name, 'llm');
+    assert.notEqual(first.dialogue, first.agent);
     assert.notEqual(first.dialogue, second.dialogue);
   } finally { for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key]; Object.assign(process.env, old); }
 });
@@ -90,5 +90,5 @@ test('short audio without ASR is rejected instead of being silently sent to a de
   chat.attach({ send: async text => sent.push(text), setActivity: async (id, state) => activity.push(state), download: async () => ({ buffer: Buffer.from('audio'), mime: 'audio/webm' }) });
   await chat.handle({ id: 'a', agent: 'codex', direction: 'in', type: 'audio', text: '', attachments: [{ id: 'file', name: 'voice.webm', mime: 'audio/webm' }] });
   assert.match(sent[0], /语音识别服务未配置/);
-  assert.deepEqual(activity, ['thinking', 'idle']);
+  assert.deepEqual(activity, []);
 });

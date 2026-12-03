@@ -59,17 +59,6 @@ function avatarHtml(agent, extra = '') {
   return `<span class="avatar ${esc(agent.id)} ${extra}">${initial}</span>`;
 }
 
-function agentState(agent) {
-  const link = state.info.link || {};
-  if (!agent.installed) return { tone: 'off', text: '未检测到安装', pill: '未安装' };
-  if (!agent.enabled) return { tone: 'off', text: '已停用，不会出现在手机上', pill: '已停用' };
-  if (!agent.connectable) return { tone: 'warn', text: agent.connectHint || '已安装，等待接入', pill: '待接入' };
-  if (link.status === 'running') {
-    return { tone: 'ok', text: '已连接 · 局域网优先', pill: '运行中' };
-  }
-  return { tone: 'warn', text: '等待本地服务启动', pill: '未运行' };
-}
-
 function renderAll() {
   if (!state.info) return;
   renderRail();
@@ -159,21 +148,14 @@ function agentsPage() {
 }
 
 function agentBadges(agent) {
-  if (!agent.installationKnown) return '<span class="state-pill warn">检查中</span>';
-  if (!agent.installed) return '<span class="state-pill bad">未安装</span>';
-  return [
-    `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${agent.connected ? '已连接' : '未连接'}</span>`,
-    `<span class="state-pill ${agent.running ? 'ok' : 'off'}">${agent.running ? '已启动' : '未启动'}</span>`,
-    `<span class="state-pill ${agent.enabled ? 'ok' : 'off'}">${agent.enabled ? '已启用' : '已停用'}</span>`
-  ].join('');
+  const label = agent.connected ? '已连接' : agent.checking ? '检查中' : '未连接';
+  return `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${label}</span>`;
 }
 
 function agentCard(agent) {
   const actions = [`<button class="btn small" data-act="agent-detail" data-id="${esc(agent.id)}">详情</button>`, `<button class="btn small ghost" data-act="agent-test" data-id="${esc(agent.id)}">测试</button>`];
-  if (agent.installed) actions.push(agent.enabled
-    ? `<button class="btn small ghost" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="0">停用</button>`
-    : `<button class="btn small primary" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="1">启用</button>`);
-  return `<article class="agent-card ${agent.enabled && agent.installed ? '' : 'off'}">
+  if (agent.installed && !agent.connected) actions.push(`<button class="btn small primary" data-act="agent-connect" data-id="${esc(agent.id)}">连接</button>`);
+  return `<article class="agent-card ${agent.connected ? '' : 'off'}">
     <div class="agent-head">
       ${avatarHtml(agent)}
       <div class="agent-identity"><div class="agent-name">${esc(agent.name)}</div><div class="agent-badges">${agentBadges(agent)}</div></div>
@@ -472,11 +454,7 @@ async function openAgentDrawer(id) {
 
     <div class="drawer-section agent-status-rows">
       <h3>状态</h3>
-      <div class="kv"><span>安装</span><b>${fresh.installationKnown ? fresh.installed ? '已安装' : '未安装' : '检查中'}</b></div>
-      <div class="kv"><span>连接</span><div><b>${fresh.connected ? '已连接' : '未连接'}</b>${fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
-      <div class="kv"><span>启动</span><div><b>${fresh.running ? '已启动' : '未启动'}</b>${fresh.surface === 'cli' && !fresh.running ? '<span class="status-reason">发送消息时按需启动</span>' : ''}</div></div>
-      <div class="kv"><span>手机好友</span><b>${fresh.enabled ? '已启用' : '已停用'}</b></div>
-      <div class="kv"><span>可用性</span><div><b>${fresh.checking ? '检查中' : fresh.available ? '可使用' : '暂不可用'}</b>${fresh.available || !fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
+      <div class="kv"><span>连接</span><div>${agentBadges(fresh)}${fresh.connected ? '' : `<span class="status-reason">${esc(fresh.installationKnown && !fresh.installed ? fresh.installHint : connector.detail || fresh.connectHint)}</span>`}</div></div>
     </div>
 
     <div class="form-foot" style="margin-top:24px">
@@ -640,12 +618,9 @@ const actions = {
     toast('已断开');
   },
   'agent-detail': (el) => openAgentDrawer(el.dataset.id),
-  'agent-toggle': async (el) => {
-    const on = el.dataset.on === '1';
-    await api.updateAgent(el.dataset.id, { enabled: on });
-    state.info = await api.info();
+  'agent-connect': async (el) => {
+    state.info = await api.connectAgent(el.dataset.id);
     renderAll();
-    toast(on ? '已启用' : '已停用');
   },
   'agent-save': async (el) => {
     const id = el.dataset.id;

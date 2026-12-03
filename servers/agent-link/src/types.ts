@@ -146,6 +146,7 @@ export interface ApprovalRequest {
   reason?: string;
   timeoutMs?: number;
   agent?: string;
+  signal?: AbortSignal;
 }
 
 export interface QuestionRequest {
@@ -153,6 +154,7 @@ export interface QuestionRequest {
   questions: PromptQuestion[];
   timeoutMs?: number;
   agent?: string;
+  signal?: AbortSignal;
 }
 
 export interface PhoneLink {

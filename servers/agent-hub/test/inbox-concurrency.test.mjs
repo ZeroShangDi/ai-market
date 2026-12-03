@@ -45,7 +45,7 @@ test('slow desktop work does not block later read-only progress or fast chat; th
   await fixture(async ({ baseUrl, cursorFile, inbox, output, activity }) => {
     const slow = deferred(), started = deferred();
     let writes = 0;
-    const agent = { name: 'cmb', reply: async () => { writes++; started.resolve(); await slow.promise; return '慢任务完成'; }, read: async () => ({ kind: 'session', query: 'status', view: { messages: [], waitingForInput: false, answer: { failed: false, complete: false, text: '' } } }) };
+    const agent = { name: 'cmb', reply: async (_text, _files, meta) => { writes++; await meta.onAccepted(); started.resolve(); await slow.promise; return '慢任务完成'; }, read: async () => ({ kind: 'session', query: 'status', view: { messages: [], waitingForInput: false, answer: { failed: false, complete: false, text: '' } } }) };
     const direct = { name: 'llm', reply: async () => '快速回答' };
     const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null, new TurnRouter(new RuleTextIntentRouter()));
     const client = new AgentLinkClient({ baseUrl, cursorFile, hostToken: 'test', onMessage: message => chat.handle(message), maxConcurrent: 4 }); chat.attach(client);

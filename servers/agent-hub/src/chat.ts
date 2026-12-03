@@ -5,6 +5,7 @@ import type { VoiceTranscriber } from './voice.js';
 import type { TurnRouter, TurnKind } from './routing/index.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import { cleanForSpeech } from './skills.js';
+import { AgentControlError } from './agent-control.js';
 
 const DEFAULT_MEDIA_TEXT: Record<string, string> = {
   image: '用户发来一张图片，请查看附件。',
@@ -12,10 +13,17 @@ const DEFAULT_MEDIA_TEXT: Record<string, string> = {
   file: '用户发来一个文件，请查看附件。'
 };
 
+interface ActivityLease {
+  count: number;
+  timer?: ReturnType<typeof setInterval>;
+  updates: Promise<void>;
+}
+
 /** Chat envelope adapter. Media is downloaded and forwarded to the dialogue backend. */
 export class ChatService {
   private link: AgentLinkClient | null = null;
-  private readonly activity = new Map<string, { count: number; timer?: ReturnType<typeof setInterval>; updates: Promise<void> }>();
+  private readonly lifetime = new AbortController();
+  private readonly activity = new Map<string, ActivityLease>();
 
   constructor(
     private readonly agents: AgentRegistry,
@@ -26,6 +34,8 @@ export class ChatService {
   attach(link: AgentLinkClient): void {
     this.link = link;
   }
+
+  stop(): void { this.lifetime.abort(); }
 
   async routeText(text: string) {
     const turn = { kind: 'text' as TurnKind, text, fromVoice: false, attachments: [] };
@@ -48,7 +58,11 @@ export class ChatService {
       const stop = Math.max(pending.lastIndexOf('。'), pending.lastIndexOf('！'), pending.lastIndexOf('？'), pending.lastIndexOf('\n'));
       if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
     } : undefined;
-    const result = await loadConversationPlugin().run({ turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent, onText: receive, signal });
+    const result = await loadConversationPlugin().run({
+      turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent,
+      onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
+      onText: receive, signal
+    });
     if (pending) await emit(pending);
     return cleanForSpeech(result.text);
   }
@@ -56,32 +70,36 @@ export class ChatService {
   async handle(message: IncomingMessage): Promise<void> {
     if (message.direction !== 'in') return;
     const key = message.agent || '';
-    let lease = this.activity.get(key);
-    if (!lease) { lease = { count: 0, updates: Promise.resolve() }; this.activity.set(key, lease); }
-    const current = lease;
-    const publish = (state: 'thinking' | 'idle') => {
-      current.updates = current.updates.catch(() => {}).then(async () => {
+    let current: ActivityLease | undefined;
+    const publish = (lease: ActivityLease, state: 'thinking' | 'idle') => {
+      lease.updates = lease.updates.then(async () => {
         try { await this.link?.setActivity?.(message.agent, state); } catch { /* Diagnostics cannot block the conversation. */ }
       });
-      return current.updates;
+      return lease.updates;
     };
-    current.count++;
-    if (current.count === 1) {
-      current.timer = setInterval(() => { void publish('thinking'); }, 30000);
-      await publish('thinking');
+    try {
+      await this.handleTurn(message, async () => {
+        if (current) return;
+        current = this.activity.get(key) || { count: 0, updates: Promise.resolve() };
+        this.activity.set(key, current);
+        current.count++;
+        if (current.count === 1) {
+          const lease = current;
+          lease.timer = setInterval(() => { void publish(lease, 'thinking'); }, 30000);
+          await publish(lease, 'thinking');
+        }
+      });
     }
-    try { await this.handleTurn(message); }
     finally {
-      current.count--;
-      if (current.count === 0) {
+      if (current && --current.count === 0) {
         clearInterval(current.timer);
-        await publish('idle');
+        await publish(current, 'idle');
         if (current.count === 0 && this.activity.get(key) === current) this.activity.delete(key);
       }
     }
   }
 
-  private async handleTurn(message: IncomingMessage): Promise<void> {
+  private async handleTurn(message: IncomingMessage, startActivity: () => Promise<void>): Promise<void> {
     if (message.direction !== 'in') return;
     if (message.agent && !this.agents.has(message.agent)) {
       await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
@@ -126,21 +144,26 @@ export class ChatService {
     const entry = this.agents.get(message.agent);
     let markedRead = false;
     const onAccepted = async () => {
-      if (markedRead || !this.link) return;
-      try { await this.link.markRead([message.id]); markedRead = true; }
-      catch { /* Receipt delivery failure never changes backend execution or replays input. */ }
+      if (!markedRead && this.link) {
+        try { await this.link.markRead([message.id]); markedRead = true; }
+        catch { /* Receipt delivery failure never changes backend execution or replays input. */ }
+      }
+      await startActivity();
     };
     try {
       const result = await loadConversationPlugin().run({
         turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route,
-        direct: entry.dialogue, agent: entry.agent, onAccepted,
+        direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.lifetime.signal,
+        onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
         notify: (text) => this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement' }, entry.id)
       });
       const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
       else await this.reply(result.text, source, entry.id);
     } catch (error) {
-      await this.reply(`我这边暂时没接上：${(error as Error).message.slice(0, 120)}`, undefined, entry.id);
+      this.lifetime.signal.throwIfAborted();
+      const detail = (error as Error).message.slice(0, 120);
+      await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`, undefined, entry.id);
     }
   }
 

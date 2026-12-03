@@ -36,7 +36,7 @@ function formatRead(result) {
   if (view.answer.complete) return `当前会话上一轮已结束。${view.answer.text ? `\n${view.answer.text.slice(0, 2000)}` : ''}`;
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
-async function run({ turn, route, direct, agent, notify, onAccepted, onText, signal }) {
+async function run({ turn, route, direct, agent, notify, onAccepted, onPrompt, onText, signal }) {
   if (route?.target === 'read') {
     if (!agent?.read) throw new Error('当前 Agent 暂不支持只读会话查询，不会为查询启动新任务');
     const text = formatRead(await agent.read(route.query || 'status'));
@@ -46,7 +46,7 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
   if (route?.target === 'agent') {
     if (!agent) throw new Error('桌面 Agent 尚未就绪，无法执行这次查询或任务');
     if (notify && !turn.fromVoice) await notify('收到，正在交给桌面 Agent 处理…');
-    const raw = await agent.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask, onAccepted });
+    const raw = await agent.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask, onAccepted, onPrompt, signal });
     // Older adapters can confirm only on a successful completed result.
     await onAccepted?.();
     let text = raw;
@@ -54,7 +54,7 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
     if (direct?.summarize) { try { text = await direct.summarize(raw, summaryPrompt); } catch {} }
     return { text, backend: agent.name, target: 'agent' };
   }
-  const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted, onText, signal });
+  const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted, onPrompt, onText, signal });
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };
 }

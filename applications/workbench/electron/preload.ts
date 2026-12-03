@@ -16,6 +16,7 @@ const api = {
   },
   selectDirectory: (current: string) => ipcRenderer.invoke('workbench:select-directory', current),
   refreshAgents: () => ipcRenderer.invoke('workbench:agents:refresh'),
+  connectAgent: (id: string) => ipcRenderer.invoke('workbench:agent:connect', id),
   info: () => ipcRenderer.invoke('workbench:info'),
   saveSettings: (value: unknown) => ipcRenderer.invoke('workbench:settings:save', value),
   updateAgent: (id: string, patch: unknown) => ipcRenderer.invoke('workbench:agent:update', id, patch),
