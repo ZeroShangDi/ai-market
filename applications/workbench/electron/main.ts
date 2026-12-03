@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -39,6 +39,12 @@ function resolveVoicePublicUrl(): string {
   } catch {
     // Tailscale is optional for LAN-only chat.
   }
+  try {
+    const certPath = process.env.VOICE_TLS_CERT || path.join(repoRoot, 'servers', 'voice', '.local', 'cert.pem');
+    const cert = new X509Certificate(fs.readFileSync(certPath));
+    const host = /(?:^|, )DNS:([a-z\d.-]+)(?:$|, )/i.exec(cert.subjectAltName || '')?.[1];
+    if (host) return `https://${host}:${port}`;
+  } catch { /* The local voice service reports missing TLS configuration. */ }
   return `https://${os.hostname()}:${port}`;
 }
 

@@ -54,6 +54,10 @@ class LocalWhisperSTT(SegmentedSTTService):
         self.model = None
         super().__init__(sample_rate=16000, settings=STTSettings(model="whisper-small", language=Language.ZH))
 
+    @property
+    def wants_wav_segments(self) -> bool:
+        return False
+
     async def run_stt(self, audio: bytes):
         import mlx_whisper
         try:
@@ -80,6 +84,10 @@ class LocalQwenASR(SegmentedSTTService):
         self.model_path = required("VOICE_STT_MODEL")
         self.model = None
         super().__init__(sample_rate=16000, settings=STTSettings(model="qwen3-asr", language=Language.ZH))
+
+    @property
+    def wants_wav_segments(self) -> bool:
+        return False
 
     async def run_stt(self, audio: bytes):
         import numpy as np
@@ -165,8 +173,8 @@ class StreamingPCMService(TTSService):
     def __init__(self, voice: str | None = None):
         self.voice = voice or os.environ.get("VOICE_TTS_VOICE", "default")
         self.local_model = None
-        self.local_reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO", "")
-        self.local_reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT", "")
+        self.local_reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO") or None
+        self.local_reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT") or None
         if os.environ.get("VOICE_TTS_BACKEND") == "local-qwen":
             from mlx_audio.tts.utils import load_model
             self.local_model = load_model(Path(required("VOICE_TTS_MODEL_PATH")))
@@ -268,8 +276,8 @@ def synthesize_local_wav(text: str) -> bytes:
     from mlx_audio.tts.utils import load_model
     if _local_tts_model is None:
         _local_tts_model = load_model(Path(required("VOICE_TTS_MODEL_PATH")))
-    reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO", "")
-    reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT", "")
+    reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO") or None
+    reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT") or None
     chunks = []
     results = _local_tts_model.generate(
         text=text,

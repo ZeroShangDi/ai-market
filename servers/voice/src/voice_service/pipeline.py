@@ -109,7 +109,7 @@ class HubDialogue(FrameProcessor):
             self.connection.send_app_message({"type": "voice", "state": "thinking"})
             started = False
             try:
-                async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=None), trust_env=False) as client:
                     async with client.stream(
                         "POST", f"{self.hub_url}/api/voice/turn",
                         headers={"Authorization": f"Bearer {self.hub_token}"},

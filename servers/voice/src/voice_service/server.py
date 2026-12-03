@@ -45,6 +45,9 @@ def create_app():
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             })
         response = await call_next(request)
+        if request.method == "POST" and request.url.path in ("/session", "/offer"):
+            # Record only the handshake stage and HTTP result, never tickets or SDP.
+            logging.getLogger("uvicorn.error").info("voice_%s status=%d", request.url.path[1:], response.status_code)
         response.headers.update({
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",

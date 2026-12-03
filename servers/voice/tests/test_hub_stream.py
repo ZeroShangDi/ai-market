@@ -61,7 +61,7 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
                 test.assertTrue(kwargs['json']['stream'])
                 return Response()
 
-        namespace['httpx'] = SimpleNamespace(AsyncClient=Client)
+        namespace['httpx'] = SimpleNamespace(AsyncClient=Client, Timeout=lambda seconds, **kwargs: (seconds, kwargs))
         tree = ast.parse((Path(__file__).parents[1] / 'src/voice_service/pipeline.py').read_text())
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'HubDialogue')
         exec(compile(ast.Module(body=[cls], type_ignores=[]), 'pipeline.py', 'exec', flags=__future__.annotations.compiler_flag), namespace)

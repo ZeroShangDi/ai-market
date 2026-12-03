@@ -684,13 +684,14 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (!voiceUrl || !voiceHostToken) return json(res, 503, { ok: false, error: 'VOICE_NOT_CONFIGURED' });
       const input = await readBody(req);
       const selected = typeof input.agent === 'string' ? input.agent : defaultAgent();
-      if (!agents.some(item => item.id === selected && item.state !== 'stopped' && item.state !== 'error')) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
+      if (!availableAgents().some(item => item.id === selected)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
       try {
         const base = voiceUrl.replace(/\/$/, '');
         const ticket = await requestVoiceTicket(new URL(`${base}/session`), voiceHostToken, selected, voiceLocalPort);
+        const localVoice = input.transport === 'lan' && voiceLocalPort && base.startsWith('https://');
         return json(res, 200, {
           ok: true, ticket, url: `${base}/?ticket=${encodeURIComponent(ticket)}`,
-          ...(input.transport === 'lan' && voiceLocalPort && base.startsWith('https://') ? { lanPort: voiceLocalPort } : {})
+          ...(localVoice ? { lanPort: voiceLocalPort, lanBaseUrl: linkAddresses().baseUrl } : {})
         });
       } catch (error: any) {
         log('warn', `语音会话失败：${error.message}`);
