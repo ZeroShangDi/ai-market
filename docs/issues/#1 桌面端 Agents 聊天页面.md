@@ -128,3 +128,19 @@
 
 - R4｜修复候选 `5f845ca5a7168b9654566e98ac8fc2a658b38bb5`｜通过，已核对提交与 R3 审查对象一致；本地提交未推送，由总控续集成。
 - F7｜合成 txt 样本已关闭、其余格式未验证｜初轮“禁止工具”使模型无法读取文档附件，不是传输丢失。后续仅允许读取该自产 smoke.txt、禁止其他文件/用户数据/网络/写入/绕过审批后，原测试会话完整回复文件内标记 `FILE-SMOKE-9B1ED834`。因此该后端 txt 的 link 传输→控制器→真实 CLI 读取通过，依赖其受限工具读取；不宣称所有格式支持，也不替代桌面输入与 hub 路由冒烟。图片读取不需要这项额外工具授权。
+
+### dev 隔离重启后的真实接口冒烟（候选 dev db271ba9）
+
+- Electron33 无窗口/无托盘/无服务的立即退出探针确认 `--user-data-dir=testing-1-runtime/profile` 同时影响 app.getPath(userData)/sessionData，准确工作台配置为该目录 settings.json；启动只读取默认值、不保存配置，故文件不存在不能证明参数无效。不需要新增用户数据目录代码。
+- 总控写入测试 profile 后，本会话核验 workspaceRoot=`testing-1-runtime/smoke`、运行 hub 明确 `--data-dir=testing-1-runtime/hub`。发送前无该测试 Agent 的旧会话绑定，然后才对 codex-cli 通过 desktop/messages 提交固定合成内容；未读取或续写用户会话。
+- 实际 desktop/messages→link→hub→新建 CLI 会话→助手回复链路通过，消息 ID `bacc3746-0014-4d28-a68e-12dc9c89530d`，固定 HUB-SMOKE 标记匹配、read 接收回执为 true、回复来源 cmb/task-or-context。普通快速问答仍缺快模型配置，未绕过该限制。
+- 同一真实 hub 路由的自产图片与 txt 均通过：图片回复 HUB-IMAGE-47，txt 回复附件内 HUB-FILE-72C8A1，两者 read 接收回执及内容匹配均为 true。txt 仅允许读取该测试附件，禁止其他文件、网络、写入及绕过审批。仅证明这两个格式样本及 codex-cli 后端，不泛化到全部格式和其他 Agent。
+- 实际合成审批接口通过：待办 ID `363a4ff1-f78e-4e31-be83-85c07dde0da3`，不关联任何业务操作；错误 Agent 答复被 404 拒绝，原 Agent 明确拒绝并返回 deny。未替用户答复真实待办。这是实际服务绑定与回执验证，未验证实际桌面对话框点击。
+- CUA 运行应用清单未包含临时 Electron，因此未调用会自动启动应用的 getApp/launch，也未用其他 UI 旁路。桌面真实点击、实际对话框、麦克风/扬声器与 WebRTC 仍未验证，不能将上述实际接口通过写成整体可人工验收。
+
+### 隔离语音依赖准备结果
+
+- 复用现有 `~/.local/bin/uv` 与托管 Python3.12.16，在 `testing-1-runtime/voice-venv` 安装项目运行依赖105包，约12分钟完成；不修改全局配置，未另行下载 ASR/TTS 大型模型，未启动任何额外工作台或语音监听服务。
+- `uv pip check` 通过，精确依赖清单保存于测试 runtime 的 `voice-dependencies.txt`；媒体 pipeline 离线导入通过。仅用进程内 ASGI 检查 `/health` 返回200、未配置 `/transcribe` 返回503；明确证明缺配置失败路径，不当作真实识别/播报或通话通过。
+- 后续总控可显式设置 `VOICE_PYTHON=.../testing-1-runtime/voice-venv/bin/python` 使用该可逆环境。现未发现既有 ASR/TTS 模型或云配置与证书来源，未索取/编造/复制用户密钥；真实音频、证书、WebRTC 和普通快模型缺失仍是阻断。安装依赖不代表服务已启动或具备验收资格。
+- 本轮最终范围：真实隔离接口文字/图片/txt及合成审批绑定已有证据；桌面实际点击、真实业务待办、其他 Agent/格式、快速问答及实际语音仍未通过，继续保持开发中，不向用户申请验收。
