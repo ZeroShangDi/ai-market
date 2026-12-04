@@ -65,7 +65,7 @@ export class PhoneStore {
   append(input: AppendInput): StoredMessage {
     if (input.clientId) {
       const existed = this.data.messages.find(
-        (m) => m.direction === input.direction && m.clientId === input.clientId
+        (m) => m.direction === input.direction && m.agent === input.agent && m.clientId === input.clientId
       );
       if (existed) return existed;
     }
