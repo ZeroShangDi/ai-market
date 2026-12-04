@@ -15,6 +15,7 @@ const state = {
 };
 
 const PAGES = {
+  chat: { title: '聊天', subtitle: '' },
   agents: {
     title: 'Agent',
     subtitle: '一台电脑，多个好友。手机扫码后，这里启用的 Agent 会分别出现在手机上。'
@@ -50,6 +51,8 @@ function toast(message) {
   toast.timer = setTimeout(() => { node.hidden = true; }, 2400);
 }
 
+window.chatToast = toast;
+
 function avatarHtml(agent, extra = '') {
   const icon = state.info?.agentIcons?.[agent.icon] || agent.icon || '';
   const initial = esc((agent.name || '?').slice(0, 1).toUpperCase());
@@ -72,6 +75,7 @@ function agentState(agent) {
 
 function renderAll() {
   if (!state.info) return;
+  window.DesktopChatView.configure(state.info);
   renderRail();
   renderTopbar();
   renderServiceStrip();
@@ -96,7 +100,7 @@ function renderTopbar() {
   if (state.page === 'agents') {
     actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
 
-  } else if (state.page === 'characters') {
+  } else if (state.page === 'characters' || state.page === 'chat') {
     // TODO: 新增人物入口。
   } else {
     actions.push('<button class="btn ghost" data-act="diagnose">检测网络</button>');
@@ -127,6 +131,9 @@ function renderServiceStrip() {
 
 function renderPage() {
   const pages = $('#pages');
+  pages.classList.toggle('chat-mode', state.page === 'chat');
+  if (state.page === 'chat') { window.DesktopChatView.mount(pages, state.info); pages.classList.remove('settings-mode'); return; }
+  window.DesktopChatView.unmount();
   if (state.page === 'agents') pages.innerHTML = agentsPage();
   else if (state.page === 'characters') pages.innerHTML = charactersPage();
   else pages.innerHTML = settingsPage();

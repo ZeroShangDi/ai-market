@@ -1,6 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 const api = {
+  chatHistory: () => ipcRenderer.invoke('workbench:chat:history'),
+  chatStatus: () => ipcRenderer.invoke('workbench:chat:status'),
+  chatSend: (input: unknown) => ipcRenderer.invoke('workbench:chat:send', input),
+  chatPrompt: (input: unknown) => ipcRenderer.invoke('workbench:chat:prompt', input),
+  chatUpload: (input: unknown) => ipcRenderer.invoke('workbench:chat:upload', input),
+  chatFile: (id: string) => ipcRenderer.invoke('workbench:chat:file', id),
+  chatSaveFile: (input: unknown) => ipcRenderer.invoke('workbench:chat:save-file', input),
+  chatVoice: (agent: string) => ipcRenderer.invoke('workbench:chat:voice', agent),
   onInfoChanged: (listener: (state: unknown) => void) => {
     const handler = (_event: unknown, state: unknown) => listener(state);
     ipcRenderer.on('workbench:info-changed', handler);

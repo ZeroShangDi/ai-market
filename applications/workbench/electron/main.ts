@@ -11,6 +11,7 @@ import { enabledAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './a
 import { characterActions, listCharacters, readCharacter, saveCharacter, seedCharacters } from './characters';
 import { connectorPrompt } from './plugins';
 import { startController } from './controller';
+import { DesktopChat } from './chat';
 let controller: Awaited<ReturnType<typeof startController>> | null = null;
 
 let window: BrowserWindow | null = null;
@@ -335,6 +336,25 @@ app.whenReady().then(async () => {
   ipcMain.handle('workbench:agent:test:read', (_event, id: string) => {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('无效测试标识');
     return testRequest(`/api/host/agent-tests/${id}`);
+  });
+  const chat = new DesktopChat(() => link);
+  const chatHandler = (name: string, handler: (input: any) => unknown) => ipcMain.handle(`workbench:chat:${name}`, (event, input) => {
+    if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('无效聊天窗口');
+    return handler(input);
+  });
+  chatHandler('history', () => chat.history());
+  chatHandler('status', () => chat.status());
+  chatHandler('send', input => chat.send(input));
+  chatHandler('prompt', input => chat.prompt(input));
+  chatHandler('upload', input => chat.upload(input));
+  chatHandler('file', id => chat.file(id));
+  chatHandler('voice', agent => chat.voice(agent));
+  chatHandler('save-file', async ({ id, name }) => {
+    const file = await chat.file(id);
+    const choice = await dialog.showSaveDialog(window!, { defaultPath: path.basename(String(name || '附件')) });
+    if (choice.canceled || !choice.filePath) return false;
+    await fs.promises.writeFile(choice.filePath, file.bytes);
+    return true;
   });
   ipcMain.handle('workbench:info', () => info());
   ipcMain.handle('workbench:agents:refresh', async () => {
