@@ -59,6 +59,16 @@ test('多张大头像经工作台真实服务启动与重启完整保留，不�
     })).json();
     assert.deepEqual(linkStatus.agents.map(item => item.icon), agents.map(item => item.icon));
     assert.deepEqual(hubStatus.agents.map(item => item.icon), agents.map(item => item.icon));
+    const headers = { Authorization: `Bearer ${hub.token}`, 'Content-Type': 'application/json' };
+    if (restart === 0) {
+      const created = await fetch(`${hub.state.endpoint}/api/tasks`, { method: 'POST', headers, body: JSON.stringify({ title: '隔离启动回归', prompt: '仅保存测试元数据，不执行操作' }) });
+      assert.equal(created.status, 201);
+      const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'hub', 'hub.json'), 'utf8'));
+      assert.equal(saved.tasks[0].title, '隔离启动回归');
+    } else {
+      const restored = await (await fetch(`${hub.state.endpoint}/api/tasks`, { headers })).json();
+      assert.equal(restored.tasks[0].title, '隔离启动回归');
+    }
     await Promise.all([hub.stop(), link.stop()]);
   }
 });

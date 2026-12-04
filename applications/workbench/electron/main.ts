@@ -136,6 +136,7 @@ async function startAll(): Promise<void> {
       {
         port: hubPort,
         token: hubToken,
+        dataDir: process.env.WORKBENCH_HUB_DATA_DIR || undefined,
         agents: hubAgentConfig(settings),
         desktopName: settings.desktopName,
         controller: controller || undefined
