@@ -57,7 +57,9 @@
     const thinking = activity?.state === 'thinking' && Date.now() - activity.updatedAt < 120000;
     const latest = rows.filter(m => m.agent === selected && m.source).at(-1);
     const origin = latest?.source?.target === 'agent' ? `桌面 Agent · ${latest.source.backend || ''}` : latest ? '快速回复' : '自动路由';
-    root.querySelector('[data-chat-status]').textContent = `${thinking ? '思考中…' : status.agents?.some(a => a.id === selected) ? '已连接' : '等待接入'} · ${origin}`;
+    const remote = status.agents?.find(item => item.id === selected);
+    const connection = remote?.state === 'ready' ? (thinking ? '思考中…' : '已连接') : remote?.state === 'error' ? '连接异常' : '等待接入';
+    root.querySelector('[data-chat-status]').textContent = `${connection} · ${origin}`;
   }
   function unresolved(row) {
     const id = row.approvalId || row.requestId;
