@@ -1,6 +1,6 @@
 {
   "name": "@ai-market/workbench",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "AI Market PC Workbench",
   "main": "dist/main.js",

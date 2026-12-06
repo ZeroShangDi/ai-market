@@ -145,8 +145,14 @@ class HubDialogue(FrameProcessor):
                                 await self.push_frame(LLMFullResponseStartFrame(), direction)
                                 started = True
                                 await self.push_frame(TextFrame(text=answer), direction)
-            except Exception:
-                self.connection.send_app_message({"type": "voice", "state": "error", "message": "语音回复中断，请重试"})
+            except Exception as error:
+                logging.getLogger("uvicorn.error").warning(
+                    "voice_turn_failed exception=%s status=%s",
+                    type(error).__name__, getattr(getattr(error, "response", None), "status_code", None),
+                )
+                self.connection.send_app_message({
+                    "type": "voice", "state": "warning", "message": "这次语音回复中断，可以继续说话",
+                })
             finally:
                 if started:
                     await self.push_frame(LLMFullResponseEndFrame(), direction)

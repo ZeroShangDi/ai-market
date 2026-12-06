@@ -2,6 +2,7 @@
 import __future__
 import ast
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -25,7 +26,7 @@ class Processor:
 
 class HubStreamTests(unittest.IsolatedAsyncioTestCase):
     async def run_stream(self, events, legacy=None):
-        namespace = {'FrameProcessor': Processor, 'FrameDirection': SimpleNamespace(DOWNSTREAM=1), 'json': json}
+        namespace = {'FrameProcessor': Processor, 'FrameDirection': SimpleNamespace(DOWNSTREAM=1), 'json': json, 'logging': logging}
         for name in ['TranscriptionFrame', 'TextFrame', 'LLMFullResponseStartFrame', 'LLMFullResponseEndFrame']:
             namespace[name] = type(name, (Frame,), {})
         connection = SimpleNamespace(events=[], send_app_message=lambda event: connection.events.append(event))
@@ -79,10 +80,13 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(type(frames[-1]).__name__, 'LLMFullResponseEndFrame')
         self.assertFalse(any(e.get('state') == 'error' for e in events))
 
-    async def test_truncation_closes_generation_and_reports_failure(self):
-        frames, events = await self.run_stream([{'type': 'delta', 'text': '第一句。'}])
+    async def test_truncation_closes_generation_and_warns_without_hanging_up(self):
+        with self.assertLogs('uvicorn.error', 'WARNING') as logs:
+            frames, events = await self.run_stream([{'type': 'delta', 'text': '第一句。'}])
         self.assertEqual(type(frames[-1]).__name__, 'LLMFullResponseEndFrame')
-        self.assertEqual(events[-1]['state'], 'error')
+        self.assertEqual(events[-1]['state'], 'warning')
+        self.assertIn('voice_turn_failed exception=RuntimeError', logs.output[0])
+        self.assertNotIn('第一句', logs.output[0])
 
     async def test_nonstreaming_task_and_older_hub_reply(self):
         for events, legacy in [([{'type': 'done', 'text': '任务完成。'}], None), ([], '旧接口。')]:

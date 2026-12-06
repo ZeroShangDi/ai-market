@@ -9,6 +9,7 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
   const track = { enabled: true, stop() { this.stopped = true; } };
   let peer, pagehide, offer;
   let webOffers = 0;
+  const timers = new Map();
   class Peer {
     constructor() { peer = this; this.iceGatheringState = 'complete'; }
     addTrack() {}
@@ -35,7 +36,13 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } },
     Audio: class { setAttribute() {} pause() {} remove() {} }, RTCPeerConnection: Peer,
     fetch: async () => { webOffers++; return { ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) }; },
-    AbortSignal, setTimeout, clearTimeout
+    AbortSignal,
+    setTimeout(handler, delay) {
+      const timer = Symbol();
+      timers.set(timer, { handler, delay });
+      return timer;
+    },
+    clearTimeout(timer) { timers.delete(timer); },
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(peer.answerReceived, true);
@@ -44,13 +51,26 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
   assert.deepEqual(states, []);
   peer.connectionState = 'connected'; peer.onconnectionstatechange();
   assert.deepEqual(states, ['connected']);
+  peer.connectionState = 'disconnected'; peer.onconnectionstatechange();
+  assert.equal([...timers.values()][0].delay, 12000);
+  assert.deepEqual(states, ['connected']);
+  assert.equal(track.stopped, undefined);
+  peer.connectionState = 'connected'; peer.onconnectionstatechange();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(states, ['connected']);
+  peer.channel.onmessage({ data: JSON.stringify({ type: 'voice', state: 'warning' }) });
+  assert.deepEqual(states, ['connected']);
   peer.channel.onmessage({ data: JSON.stringify({ type: 'transcript', role: 'assistant', text: '实际回复' }) });
   assert.deepEqual(transcripts, [{ role: 'assistant', text: '实际回复' }]);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: true }));
   assert.equal(track.enabled, false);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: false }));
   assert.equal(track.enabled, true);
-  pagehide();
+  if (route === 'web') pagehide();
+  else {
+    peer.connectionState = 'disconnected'; peer.onconnectionstatechange();
+    [...timers.values()][0].handler();
+  }
   assert.equal(track.stopped, true);
-  assert.deepEqual(states, ['connected', 'closed']);
+  assert.deepEqual(states, route === 'web' ? ['connected', 'closed'] : ['connected', 'error', 'closed']);
 });
