@@ -18,11 +18,15 @@ test('optional model can be saved, kept with blank key and explicitly cleared wi
   assert.equal(kept.model.key, model.key);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const before = fs.readFileSync(file, 'utf8');
-  assert.throws(() => saveSettings(file, { model: { url: '', model: '', key: '' } }, kept), /同时填写/);
+  assert.throws(() => saveSettings(file, { model: { url: 'invalid', model: '', key: '' } }, kept), /模型地址/);
   assert.equal(fs.readFileSync(file, 'utf8'), before);
+  const partial = saveSettings(file, { model: { url: '', model: '', key: '' } }, kept);
+  assert.equal(partial.model.key, model.key);
+  assert.equal(partial.conversationMode, 'agent');
   const cleared = saveSettings(file, { clearModel: true }, kept);
   assert.deepEqual(cleared.model, { url: '', model: '', key: '' });
   assert.equal(publicSettings(cleared).model.hasKey, false);
+  assert.equal(cleared.conversationMode, 'agent');
   assert.deepEqual(cleared.agents, saved.agents);
   assert.equal(cleared.workspaceRoot, saved.workspaceRoot);
   assert.deepEqual(loadSettings(file).model, cleared.model);

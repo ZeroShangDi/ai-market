@@ -85,7 +85,7 @@
     const activity = status.activityByAgent?.[selected];
     const thinking = activity?.state === 'thinking' && Date.now() - activity.updatedAt < 120000;
     const latest = rows.filter(m => m.agent === selected && m.source).at(-1);
-    const origin = latest?.source?.target === 'agent' ? '桌面 Agent' : latest ? '快速回复' : '自动路由';
+    const origin = latest?.source?.target === 'agent' ? '桌面 Agent' : latest ? '快速回复' : ({ agent: '仅 Agent', llm: '仅 LLM', auto: '自动路由' }[info?.settings?.conversationMode] || '自动路由');
     const meta = root.querySelector('[data-chat-status]');
     meta.className = `chat-peer-state ${view.tone}`;
     meta.textContent = `${view.label} · ${thinking ? '思考中…' : origin}`;

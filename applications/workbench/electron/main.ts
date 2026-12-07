@@ -139,6 +139,7 @@ async function startAll(): Promise<void> {
         dataDir: process.env.WORKBENCH_HUB_DATA_DIR || undefined,
         agents: hubAgentConfig(settings),
         desktopName: settings.desktopName,
+        conversationMode: settings.conversationMode,
         controller: controller || undefined
       }
     );
