@@ -73,13 +73,13 @@ function agentState(agent) {
   return { tone: 'warn', text: '等待本地服务启动', pill: '未运行' };
 }
 
-function renderAll() {
+function renderAll({ preserveSettings = false } = {}) {
   if (!state.info) return;
   window.DesktopChatView.configure(state.info);
   renderRail();
   renderTopbar();
   renderServiceStrip();
-  renderPage();
+  if (!preserveSettings || state.page !== 'settings') renderPage();
   renderDiag();
 }
 
@@ -835,14 +835,14 @@ document.addEventListener('keydown', (event) => {
 
 api.onInfoChanged((info) => {
   state.info = info;
-  renderAll();
+  renderAll({ preserveSettings: true });
 });
 
 api.onLinkChanged((link) => {
   if (!state.info) return;
   const addressChanged = state.info.link.endpoint !== link.endpoint;
   state.info.link = link;
-  renderAll();
+  renderAll({ preserveSettings: true });
   if (link.paired) closeQr();
   else if (addressChanged && !$('#qr-modal').hidden) void openQr();
 });
