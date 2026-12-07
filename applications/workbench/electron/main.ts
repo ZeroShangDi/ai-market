@@ -173,9 +173,10 @@ function agentViews() {
       ...agent,
       installed: client?.installed ?? agent.installed,
       connectable: connected,
+      configured: Boolean(client?.configured),
       connected, checking: Boolean(client?.checking), running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
-      connectHint: connected ? '' : detail,
-      runtime: runtime ? { connected, state: client?.available ? 'ready' as const : 'error' as const } : null,
+      connectHint: client?.available && !snapshot?.error ? '' : detail,
+      runtime: runtime ? { state: runtime.state } : null,
       connector: { installed: Boolean(client?.configured), connected, hostReady: connected, version: null, detail }
     };
   });

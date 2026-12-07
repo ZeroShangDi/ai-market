@@ -63,14 +63,7 @@ function avatarHtml(agent, extra = '') {
 }
 
 function agentState(agent) {
-  const link = state.info.link || {};
-  if (!agent.installed) return { tone: 'off', text: '未检测到安装', pill: '未安装' };
-  if (!agent.enabled) return { tone: 'off', text: '已停用，不会出现在手机上', pill: '已停用' };
-  if (!agent.connectable) return { tone: 'warn', text: agent.connectHint || '已安装，等待接入', pill: '待接入' };
-  if (link.status === 'running') {
-    return { tone: 'ok', text: '已连接 · 局域网优先', pill: '运行中' };
-  }
-  return { tone: 'warn', text: '等待本地服务启动', pill: '未运行' };
+  return window.AgentPresentation.describe(agent, state.info);
 }
 
 function renderAll({ preserveSettings = false } = {}) {
@@ -81,6 +74,11 @@ function renderAll({ preserveSettings = false } = {}) {
   renderServiceStrip();
   if (!preserveSettings || state.page !== 'settings') renderPage();
   renderDiag();
+  const statusRows = $('[data-agent-status-id]');
+  if (statusRows) {
+    const agent = state.info.agents.find(item => item.id === statusRows.dataset.agentStatusId);
+    if (agent) statusRows.innerHTML = agentStatusRows(agent);
+  }
 }
 
 function renderRail() {
@@ -166,13 +164,8 @@ function agentsPage() {
 }
 
 function agentBadges(agent) {
-  if (!agent.installationKnown) return '<span class="state-pill warn">检查中</span>';
-  if (!agent.installed) return '<span class="state-pill bad">未安装</span>';
-  return [
-    `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${agent.connected ? '已连接' : '未连接'}</span>`,
-    `<span class="state-pill ${agent.running ? 'ok' : 'off'}">${agent.running ? '已启动' : '未启动'}</span>`,
-    `<span class="state-pill ${agent.enabled ? 'ok' : 'off'}">${agent.enabled ? '已启用' : '已停用'}</span>`
-  ].join('');
+  const view = agentState(agent);
+  return `<span class="state-pill ${view.tone}">${esc(view.label)}</span><span class="agent-runtime">${agent.installationKnown ? agent.installed ? '已安装' : '未安装' : '检测安装中'} · ${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</span>`;
 }
 
 function agentCard(agent) {
@@ -186,6 +179,7 @@ function agentCard(agent) {
       <div class="agent-identity"><div class="agent-name">${esc(agent.name)}</div><div class="agent-badges">${agentBadges(agent)}</div></div>
       <span class="agent-surface">${agent.surface === 'cli' ? 'CLI' : 'Desktop'}</span>
     </div>
+    <div class="agent-connection ${agentState(agent).tone}">${esc(agentState(agent).detail)}</div>
     <div class="agent-ws" title="${esc(agent.workspace)}">${esc(agent.workspace)}</div>
     <div class="agent-actions">${actions.join('')}</div>
   </article>`;
@@ -429,6 +423,16 @@ function closeQr() {
   clearInterval(state.qrTimer);
 }
 
+function agentStatusRows(agent) {
+  const view = agentState(agent);
+  return `<h3>状态</h3>
+    <div class="kv"><span>安装</span><b>${agent.installationKnown ? agent.installed ? '已安装' : '未安装' : '检查中'}</b></div>
+    <div class="kv"><span>运行</span><b>${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</b></div>
+    <div class="kv"><span>连接</span><div><b>${esc(view.label)}</b><span class="status-reason">${esc(view.detail)}</span></div></div>
+    <div class="kv"><span>发送</span><b>${view.canSend ? '可发送' : '不可发送'}</b></div>
+    <div class="kv"><span>启用</span><b>${agent.enabled ? '已启用' : '已停用'}</b></div>`;
+}
+
 /* ---------------- drawer ---------------- */
 
 function openDrawer(html) {
@@ -477,14 +481,7 @@ async function openAgentDrawer(id) {
       </select>
     </div>
 
-    <div class="drawer-section agent-status-rows">
-      <h3>状态</h3>
-      <div class="kv"><span>安装</span><b>${fresh.installationKnown ? fresh.installed ? '已安装' : '未安装' : '检查中'}</b></div>
-      <div class="kv"><span>连接</span><div><b>${fresh.connected ? '已连接' : '未连接'}</b>${fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
-      <div class="kv"><span>启动</span><div><b>${fresh.running ? '已启动' : '未启动'}</b>${fresh.surface === 'cli' && !fresh.running ? '<span class="status-reason">发送消息时按需启动</span>' : ''}</div></div>
-      <div class="kv"><span>手机好友</span><b>${fresh.enabled ? '已启用' : '已停用'}</b></div>
-      <div class="kv"><span>可用性</span><div><b>${fresh.checking ? '检查中' : fresh.available ? '可使用' : '暂不可用'}</b>${fresh.available || !fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
-    </div>
+    <div class="drawer-section agent-status-rows" data-agent-status-id="${esc(fresh.id)}">${agentStatusRows(fresh)}</div>
 
     <div class="form-foot" style="margin-top:24px">
       <button class="btn ghost" data-act="drawer-close">取消</button>

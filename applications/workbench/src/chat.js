@@ -12,10 +12,34 @@
   const promptDialog = document.createElement('dialog'); promptDialog.className = 'chat-prompt'; document.body.appendChild(promptDialog);
   promptDialog.addEventListener('click', event => { const button = event.target.closest('button'); if (button?.dataset.decision || button?.dataset.answer) void submitPrompt(button); });
   try { calls = JSON.parse(localStorage.getItem('desktop-agent-calls.v1') || '[]'); if (!Array.isArray(calls)) calls = []; } catch {}
-  const agents = () => (info?.agents || []).filter(a => a.enabled && a.installed);
+  const agents = () => info?.agents || [];
+  let query = '', chatUnavailable = false;
+  const presentation = a => window.AgentPresentation.describe(a, info, chatUnavailable ? { state: 'error' } : status.agents?.find(row => row.id === a?.id));
   const agent = () => agents().find(a => a.id === selected);
   const label = row => row.type === 'image' ? '[图片]' : row.type === 'audio' ? '[语音]' : row.type === 'file' ? '[文件]' : row.text || '';
   const fail = error => window.chatToast(String(error?.message || error).replace(/^Error invoking remote method '[^']+': /, ''));
+  function avatar(a, mine = false) {
+    const image = !mine && (info?.agentIcons?.[a?.icon] || (/^(data:image\/|https?:\/\/|file:\/\/)/.test(a?.icon || '') ? a.icon : ''));
+    return `<span class="chat-avatar ${mine ? 'self' : ''}" aria-hidden="true">${image ? `<img src="${escape(image)}" alt="">` : escape(mine ? '我' : (a?.name || '?').slice(0, 1))}</span>`;
+  }
+  function timeText(at) {
+    if (!at) return '';
+    const date = new Date(at);
+    return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : date.toLocaleDateString([], { month: 'numeric', day: 'numeric' });
+  }
+  const icons = {
+    smile: '<circle cx="12" cy="12" r="9"/><path d="M8 14c2 3 6 3 8 0M8 9h.01M16 9h.01"/>',
+    more: '<path d="M12 5v14M5 12h14"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-6 5 7"/>',
+    file: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 14h8M8 17h5"/>',
+    mic: '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>',
+    phone: '<path d="m8 3 3 5-3 3c2 3 3 4 6 5l3-3 4 3c-1 5-4 6-9 3S3 12 3 7s2-5 5-4z"/>'
+  };
+  const icon = name => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+  function requireSend(target) {
+    const view = presentation(agents().find(a => a.id === target));
+    if (!view.canSend) throw new Error(view.detail);
+  }
   function mediaStop() {
     recordingCancelled = true;
     if (recorder?.state === 'recording') recorder.stop();
@@ -27,39 +51,50 @@
     polling = true;
     try {
       const [page, current] = await Promise.all([api.chatHistory(), api.chatStatus()]);
+      chatUnavailable = false;
       rows = page.messages || []; status = current;
       const next = JSON.stringify([rows, status.activityByAgent, status.agents]);
       if (fingerprint !== next) {
         fingerprint = next;
-        renderList(); renderMessages(); renderStatus();
+        renderMessages(); renderList(); renderStatus();
       }
       renderStatus();
       if (root?.isConnected) root.querySelector('[data-chat-error]').textContent = '';
       const pending = rows.find(m => ['approval', 'question'].includes(m.type) && unresolved(m) && !handled.has(m.id));
       if (!promptDialog.open && pending) showPrompt(pending);
       if (promptDialog.open && !unresolved(rows.find(m => m.id === promptDialog.dataset.message) || {})) promptDialog.close();
-    } catch { if (root?.isConnected) root.querySelector('[data-chat-error]').textContent = '暂时无法连接本地服务，正在重试'; }
+    } catch {
+      chatUnavailable = true;
+      if (root?.isConnected) { renderList(); renderStatus(); root.querySelector('[data-chat-error]').textContent = '暂时无法连接本地服务，正在重试'; }
+    }
     finally { polling = false; }
   }
   function renderList() {
     if (!root) return;
-    root.querySelector('.chat-friends').innerHTML = agents().map(a => {
-      const history = rows.filter(m => m.agent === a.id), last = history.at(-1);
+    root.querySelector('.chat-friend-items').innerHTML = agents().filter(a => `${a.name} ${rows.filter(m => m.agent === a.id).at(-1)?.text || ''}`.toLowerCase().includes(query.toLowerCase())).map(a => {
+      const history = rows.filter(m => m.agent === a.id), last = history.at(-1), view = presentation(a);
       const unread = a.id !== selected && history.some(m => m.direction === 'out' && m.seq > (seen.get(a.id) || 0));
-      return `<button class="chat-friend ${a.id === selected ? 'active' : ''}" data-chat-agent="${escape(a.id)}"><b>${escape(a.name)}${unread ? ' · ●' : ''}</b><span>${escape(last ? label(last).slice(0, 60) : '开始聊天')}</span></button>`;
-    }).join('') || '<div class="chat-empty">暂无已启用的 Agent</div>';
+      return `<button class="chat-friend ${a.id === selected ? 'active' : ''}" data-chat-agent="${escape(a.id)}" aria-pressed="${a.id === selected}">${avatar(a)}<span class="chat-friend-copy"><span class="chat-friend-title"><b>${escape(a.name)}</b><time>${escape(timeText(last?.at))}</time></span><span class="chat-friend-state ${view.tone}"><i></i>${escape(a.surface === 'cli' ? 'CLI' : '桌面')} · ${escape(view.label)}</span><span class="chat-friend-preview">${escape(last ? label(last).slice(0, 60) : '开始聊天')}</span></span>${unread ? '<span class="chat-unread" aria-label="有未读消息"></span>' : ''}</button>`;
+    }).join('') || '<div class="chat-empty">没有匹配的 Agent</div>';
   }
   function renderStatus() {
     if (!root) return;
-    const a = agent();
+    const a = agent(), view = presentation(a);
     root.querySelector('[data-chat-name]').textContent = a?.name || '选择 Agent';
+    root.querySelector('[data-chat-avatar]').innerHTML = avatar(a);
     const activity = status.activityByAgent?.[selected];
     const thinking = activity?.state === 'thinking' && Date.now() - activity.updatedAt < 120000;
     const latest = rows.filter(m => m.agent === selected && m.source).at(-1);
-    const origin = latest?.source?.target === 'agent' ? `桌面 Agent · ${latest.source.backend || ''}` : latest ? '快速回复' : '自动路由';
-    const remote = status.agents?.find(item => item.id === selected);
-    const connection = remote?.state === 'ready' ? (thinking ? '思考中…' : '已连接') : remote?.state === 'error' ? '连接异常' : '等待接入';
-    root.querySelector('[data-chat-status]').textContent = `${connection} · ${origin}`;
+    const origin = latest?.source?.target === 'agent' ? '桌面 Agent' : latest ? '快速回复' : '自动路由';
+    const meta = root.querySelector('[data-chat-status]');
+    meta.className = `chat-peer-state ${view.tone}`;
+    meta.textContent = `${view.label} · ${thinking ? '思考中…' : origin}`;
+    root.querySelector('[data-chat-connection]').textContent = view.detail;
+    root.querySelector('[data-chat-connection]').hidden = view.canSend;
+    for (const button of root.querySelectorAll('[data-chat-send], [data-chat-image], [data-chat-file], [data-chat-record], [data-chat-call]')) {
+      button.disabled = !view.canSend;
+      button.title = view.canSend ? button.getAttribute('aria-label') || button.textContent : view.detail;
+    }
   }
   function unresolved(row) {
     const id = row.approvalId || row.requestId;
@@ -71,14 +106,15 @@
     if (file && urls.get(file.id) === null) body = `<button class="btn ghost" data-chat-retry="${escape(file.id)}">附件加载失败，重试</button>`;
     else if (file && row.type === 'image') body = url ? `<button class="chat-image-button" data-chat-preview="${escape(file.id)}"><img class="chat-image" src="${url}" alt="图片"></button>` : '<span>图片加载中…</span>';
     else if (file && row.type === 'audio') body = url ? `<audio controls src="${url}"></audio>` : '<span>语音加载中…</span>';
-    else if (file && row.type === 'file') body = `<button class="btn ghost" data-chat-save="${escape(file.id)}" data-name="${escape(file.name)}">${escape(file.name)} · ${Math.ceil(file.size / 1024)} KB ↓</button>`;
+    else if (file && row.type === 'file') body = `<button class="chat-file-card" data-chat-save="${escape(file.id)}" data-name="${escape(file.name)}"><span><b>${escape(file.name)}</b><small>${Math.ceil(file.size / 1024)} KB · 点击保存</small></span>${icon('file')}</button>`;
     if (row.type === 'approval' || row.type === 'question') {
       body = `<b>${escape(row.title || row.text)}</b><p class="chat-text">${escape(row.reason || '')}</p>`;
       if (unresolved(row)) body += `<button class="btn primary" data-chat-prompt="${escape(row.id)}">查看并答复</button>`;
       else body += '<span class="muted">已处理或已过期</span>';
     }
     const source = row.source ? row.source.target === 'agent' ? `桌面 Agent · ${row.source.backend || ''}` : '快速回复' : '';
-    return `<article class="chat-message ${row.direction === 'in' ? 'mine' : ''}" data-message="${escape(row.id)}"><div class="chat-bubble">${body}</div><small>${escape(new Date(row.at).toLocaleString())} ${row.direction === 'in' ? row.read ? '已读' : '未读' : escape(source)}</small><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}">复制</button><button data-chat-hide="${escape(row.id)}">删除</button></div></article>`;
+    const mine = row.direction === 'in', a = agents().find(a => a.id === row.agent);
+    return `<article class="chat-message ${row.direction === 'in' ? 'mine' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble">${body}</div><small>${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : escape(source)}</small><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}">复制</button><button data-chat-hide="${escape(row.id)}">删除</button></div></div></article>`;
   }
   async function loadMedia(file) {
     if (urls.has(file.id)) return;
@@ -136,6 +172,7 @@
   }
   async function send(text, type = 'text', file, duration, target = selected) {
     if (!target) throw new Error('请选择 Agent');
+    requireSend(target);
     await api.chatSend({ agent: target, text, type, clientId: crypto.randomUUID(), ...(file ? { attachments: [file] } : {}), ...(duration ? { duration } : {}) });
     await tick();
   }
@@ -148,6 +185,7 @@
     finally { busy = false; }
   }
   async function upload(file, type, duration, target = selected) {
+    requireSend(target);
     if (file.size > 25 * 1024 * 1024) throw new Error('文件超过 25 MB');
     const result = await api.chatUpload({ bytes: new Uint8Array(await file.arrayBuffer()), name: file.name || 'voice.webm', mime: file.type || 'application/octet-stream' });
     await send('', type, result.file, duration, target);
@@ -155,6 +193,7 @@
   async function startRecording() {
     if (recorder || call) return;
     recordAgent = selected; if (!recordAgent) return;
+    requireSend(recordAgent);
     recordingCancelled = false; recorder = { state: 'requesting' };
     root.querySelector('[data-chat-record]').textContent = '取消录音';
     try {
@@ -192,6 +231,7 @@
   }
   async function startCall() {
     if (call || recorder || !selected) return;
+    requireSend(selected);
     const generation = ++callGeneration;
     const current = { agent: selected, at: Date.now() }; call = current;
     const panel = root.querySelector('.chat-call'); panel.hidden = false;
@@ -236,26 +276,29 @@
         mediaStop(); selected = agents()[0]?.id || '';
         if (root) { root.querySelector('.chat-input').value = drafts.get(selected) || ''; renderMessages(); }
       }
+      if (root?.isConnected) { renderList(); renderStatus(); }
     },
     mount(container, value) {
       info = value;
       if (root?.isConnected && root.parentElement === container) { renderList(); renderStatus(); return; }
       root = document.createElement('section'); root.className = 'desktop-chat';
-      root.innerHTML = `<aside class="chat-friends" aria-label="Agent 会话"></aside><section class="chat-detail"><header class="chat-heading"><div><h2 data-chat-name></h2><small data-chat-status></small></div><button class="btn ghost" data-chat-call>语音通话</button></header><p data-chat-error role="status"></p><div class="chat-messages" aria-label="聊天消息"></div><div class="chat-call" hidden><b data-call-state></b><p data-call-transcript></p><button class="btn ghost" data-chat-mute>静音</button><button class="btn" data-chat-hangup>挂断</button></div><div class="chat-compose"><textarea class="chat-input" maxlength="500" aria-label="消息" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea><div class="chat-toolbar"><button class="btn ghost" data-chat-emoji>表情</button><button class="btn ghost" data-chat-image>图片</button><button class="btn ghost" data-chat-file>文件</button><button class="btn ghost" data-chat-record>录音</button><button class="btn ghost" data-chat-cancel-record hidden>取消录音</button><button class="btn primary" data-chat-send>发送</button></div><div class="chat-emojis" hidden>${'😀 😄 😂 🙂 😊 😍 🤔 👍 👏 🙏 🎉 ❤️'.split(' ').map(e => `<button data-emoji="${e}">${e}</button>`).join('')}</div></div></section><dialog class="chat-preview"><form method="dialog"><button class="btn ghost">关闭</button></form><img alt="图片预览"></dialog>`;
+      root.innerHTML = `<aside class="chat-friends" aria-label="Agent 会话"><div class="chat-list-head"><h2>会话</h2><span data-chat-count></span></div><input class="chat-search" aria-label="搜索 Agent 或消息" placeholder="搜索 Agent 或消息"><div class="chat-friend-items"></div></aside><section class="chat-detail"><header class="chat-heading"><div class="chat-peer"><span data-chat-avatar></span><div><h2 data-chat-name></h2><small data-chat-status></small></div></div><button class="chat-icon-button" aria-label="语音通话" data-chat-call>${icon('phone')}</button></header><div class="chat-connection" data-chat-connection></div><p data-chat-error role="status"></p><div class="chat-messages" aria-label="聊天消息"></div><div class="chat-call" hidden><b data-call-state></b><p data-call-transcript></p><button class="btn ghost" data-chat-mute>静音</button><button class="btn" data-chat-hangup>挂断</button></div><div class="chat-compose"><textarea class="chat-input" maxlength="500" aria-label="消息" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea><div class="chat-toolbar"><button class="chat-icon-button" aria-label="表情" data-chat-emoji>${icon('smile')}</button><button class="chat-icon-button" aria-label="图片" data-chat-image>${icon('image')}</button><button class="chat-icon-button" aria-label="文件" data-chat-file>${icon('file')}</button><button class="chat-icon-button" aria-label="录音" data-chat-record>${icon('mic')}<span>录音</span></button><button class="btn ghost" data-chat-cancel-record hidden>取消录音</button><button class="btn primary" data-chat-send>发送</button></div><div class="chat-emojis" hidden>${'😀 😄 😂 🙂 😊 😍 🤔 👍 👏 🙏 🎉 ❤️'.split(' ').map(e => `<button data-emoji="${e}">${e}</button>`).join('')}</div></div></section><dialog class="chat-preview"><form method="dialog"><button class="btn ghost">关闭</button></form><img alt="图片预览"></dialog>`;
       container.replaceChildren(root);
       if (!agents().some(a => a.id === selected)) selected = agents()[0]?.id || '';
       root.querySelector('.chat-input').value = drafts.get(selected) || '';
+      root.querySelector('[data-chat-count]').textContent = `${agents().length} 位 Agent`;
+      root.querySelector('.chat-search').value = query;
       root.addEventListener('error', event => {
         if (!event.target.matches('img.chat-image, audio')) return;
         const row = rows.find(m => m.id === event.target.closest('[data-message]')?.dataset.message), id = row?.attachments?.[0]?.id;
         if (id) { const url = urls.get(id); if (url) URL.revokeObjectURL(url); urls.set(id, null); renderMessages(); }
       }, true);
-      root.addEventListener('input', e => { if (e.target.matches('.chat-input')) drafts.set(selected, e.target.value); });
+      root.addEventListener('input', e => { if (e.target.matches('.chat-input')) drafts.set(selected, e.target.value); if (e.target.matches('.chat-search')) { query = e.target.value; renderList(); } });
       root.addEventListener('keydown', e => { if (e.target.matches('.chat-input') && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void sendText(); } });
       root.addEventListener('click', async e => {
         const button = e.target.closest('button'); if (!button) return;
         try {
-          if (button.dataset.chatAgent) { mediaStop(); selected = button.dataset.chatAgent; root.querySelector('.chat-input').value = drafts.get(selected) || ''; renderList(); renderMessages(); renderStatus(); root.querySelector('.chat-messages').scrollTop = 1e9; }
+          if (button.dataset.chatAgent) { mediaStop(); selected = button.dataset.chatAgent; root.querySelector('.chat-input').value = drafts.get(selected) || ''; renderMessages(); renderList(); renderStatus(); root.querySelector('.chat-messages').scrollTop = 1e9; }
           else if (button.hasAttribute('data-chat-send')) await sendText();
           else if (button.hasAttribute('data-chat-image') || button.hasAttribute('data-chat-file')) {
             const type = button.hasAttribute('data-chat-image') ? 'image' : 'file', target = selected;

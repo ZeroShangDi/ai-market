@@ -12,7 +12,7 @@ const errors = [];
 async function run() {
   await app.whenReady();
   const { publicSettings, defaultSettings } = require('../dist/settings.js');
-  const info = { app: { version: 'test' }, link: { status: 'running' }, hub: { status: 'running' }, voice: { status: 'running' }, settings: publicSettings(defaultSettings()), agents: ['codex', 'claude'].map(id => ({ id, name: id, enabled: true, installed: true })), characters: [] };
+  const info = { app: { version: 'test' }, link: { status: 'running' }, hub: { status: 'running' }, voice: { status: 'running' }, settings: publicSettings(defaultSettings()), agents: ['codex', 'claude'].map(id => ({ id, name: id, enabled: true, installed: true, installationKnown: true, available: true, running: true, configured: true, icon: id, surface: 'desktop' })), characters: [] };
   ipcMain.handle('workbench:info', () => info); ipcMain.handle('workbench:diagnose', () => []);
   ipcMain.handle('workbench:chat:history', () => ({ messages: rows, cursor: sequence }));
   ipcMain.handle('workbench:chat:status', () => ({ agents: info.agents.map(a => ({ ...a, state: agentState })), activityByAgent: {} }));
@@ -36,6 +36,9 @@ async function run() {
   agentState = 'stopped';
   await wait("document.querySelector('[data-chat-status]').textContent.includes('等待接入')");
   agentState = 'ready';
+  await wait("!document.querySelector('[data-chat-send]').disabled");
+  assert.equal(await js("document.querySelectorAll('.chat-friend .chat-avatar').length"), 2);
+  assert.equal(await js("document.querySelectorAll('.chat-message > .chat-avatar').length"), 1);
   await js("document.querySelector('.chat-input').value='测试消息'; document.querySelector('[data-chat-send]').click()");
   await wait("document.querySelectorAll('.chat-message').length === 2");
   assert.equal(sent[0].agent, 'codex'); assert.equal(sent[0].text, '测试消息');
