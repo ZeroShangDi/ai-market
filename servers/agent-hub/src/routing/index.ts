@@ -1,6 +1,8 @@
 import { loadConversationPlugin } from '../conversation-plugin.js';
 
 /** Program routes are structural; text intent is the only replaceable semantic part. */
+export type ConversationMode = 'auto' | 'llm' | 'agent';
+
 export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 
 export interface Turn {
@@ -35,7 +37,11 @@ export class RuleTextIntentRouter implements TextIntentRouter {
 export class TurnRouter {
   constructor(private readonly textIntent: TextIntentRouter) {}
 
-  async route(turn: Turn): Promise<RouteDecision> {
+  async route(turn: Turn, mode: ConversationMode = 'auto', hasLlm = true): Promise<RouteDecision> {
+    return loadConversationPlugin().routeMode(mode, turn, hasLlm, () => this.automatic(turn));
+  }
+
+  private async automatic(turn: Turn): Promise<RouteDecision> {
     // Program routing: no semantic model involved, and not replaceable by Laya.
     if (turn.attachments.length || turn.kind === 'image' || turn.kind === 'video' || turn.kind === 'file') {
       return { target: 'agent', reply: turn.fromVoice ? 'voice' : 'text', needsSearch: false, needsTask: false, reason: 'attachment' };

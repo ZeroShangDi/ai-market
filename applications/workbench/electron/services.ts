@@ -301,6 +301,7 @@ export function startHub(
     agents?: unknown[];
     onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
+    conversationMode?: 'auto' | 'llm' | 'agent';
     controller?: { endpoint: string; token: string };
     cmb?: { baseUrl?: string; cookie?: string; csrf?: string; project?: string };
   } = {}
@@ -328,6 +329,7 @@ export function startHub(
     env.VOICE_SERVICE_URL = voice.url;
     env.VOICE_HOST_TOKEN = voice.token;
   }
+  env.HUB_CONVERSATION_MODE = options.conversationMode || 'auto';
   if (model?.url && model?.key && model?.model) {
     env.HUB_LLM_URL = model.url;
     env.HUB_LLM_API_KEY = model.key;

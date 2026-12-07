@@ -47,6 +47,6 @@ test('saved optional LLM takes effect through actual local protocol; clear remov
   assert.ok(requests.some(r => r.auth === 'Bearer fixture-only-key' && r.model === 'fixture'));
   await hub.stop();
   const cleared = saveSettings(settingsFile, { clearModel: true }, saved), count = requests.length;
-  await start(cleared.model); await send('cleared', '快速模型');
+  await start(cleared.model); await send('cleared', 'Agent');
   assert.equal(requests.length, count);
 });
