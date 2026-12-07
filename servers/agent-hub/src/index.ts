@@ -150,7 +150,8 @@ async function main() {
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
   const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model, timeoutMs: 8000 }) : undefined;
-  const chat = new ChatService(registry, transcriber, createRouter(intentLlm));
+  const mode = process.env.HUB_CONVERSATION_MODE;
+  const chat = new ChatService(registry, transcriber, createRouter(intentLlm), mode === 'llm' || mode === 'agent' ? mode : 'auto');
   let link: AgentLinkClient | null = null;
   const hub = createHubServer({
     agentTests: process.env.CMB_CONTROLLER_URL && process.env.CMB_CONTROLLER_TOKEN ? new AgentTestManager({ endpoint: process.env.CMB_CONTROLLER_URL, token: process.env.CMB_CONTROLLER_TOKEN }) : undefined,

@@ -306,7 +306,9 @@ function settingsPage() {
 
     <section class="card-block">
       <h3>模型</h3>
-      <p class="desc">不填时是 echo 模式，只用于联调。</p>
+      <div class="field"><label>对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent；未配置 LLM 时使用 Agent。显式模式不会切换后端，保存后自动重启服务生效。">?</span></label><select id="s-conversation-mode">
+        ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${(s.conversationMode || 'auto') === value ? 'selected' : ''}>${label}</option>`).join('')}
+      </select></div>
       <div class="field"><label>API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
       <div class="field"><label>模型名</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
       <div class="field"><label>API Key</label><input id="s-model-key" type="password" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
@@ -699,6 +701,7 @@ const actions = {
         publicUrl: $('#s-net-public').value.trim(),
         voicePublicUrl: $('#s-net-voice').value.trim()
       },
+      conversationMode: $('#s-conversation-mode').value,
       model: {
         url: $('#s-model-url').value.trim(),
         model: $('#s-model-name').value.trim(),

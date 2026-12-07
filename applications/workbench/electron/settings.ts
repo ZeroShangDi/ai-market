@@ -40,6 +40,7 @@ export interface WorkbenchSettings {
   version: 2;
   desktopName: string;
   workspaceRoot: string;
+  conversationMode: 'auto' | 'llm' | 'agent';
   permission: 'ask' | 'standard' | 'full';
   model: ModelSettings;
   cmb: CmbSettings;
@@ -58,6 +59,7 @@ export function defaultSettings(): WorkbenchSettings {
     version: 2,
     desktopName: `${os.hostname()} 的工作台`,
     workspaceRoot: path.join(home(), 'AI Market'),
+    conversationMode: 'auto',
     permission: 'ask',
     model: { url: '', model: '', key: '' },
     cmb: { baseUrl: 'http://127.0.0.1:8787', cookie: '', csrf: '', project: '' },
@@ -77,6 +79,7 @@ function merge(base: WorkbenchSettings, raw: Partial<WorkbenchSettings> & { vers
     version: 2,
     desktopName: str(raw.desktopName, base.desktopName).slice(0, 60),
     workspaceRoot: str(raw.workspaceRoot, base.workspaceRoot),
+    conversationMode: raw.conversationMode === 'llm' || raw.conversationMode === 'agent' ? raw.conversationMode : (raw.conversationMode === 'auto' ? 'auto' : base.conversationMode),
     permission: raw.permission === 'standard' || raw.permission === 'full' ? raw.permission : 'ask',
     model: {
       url: str(raw.model?.url, base.model.url).trim(),
@@ -143,6 +146,7 @@ export function publicSettings(value: WorkbenchSettings) {
     version: value.version,
     desktopName: value.desktopName,
     workspaceRoot: value.workspaceRoot,
+    conversationMode: value.conversationMode,
     permission: value.permission,
     model: { url: value.model.url, model: value.model.model, hasKey: Boolean(value.model.key) },
     cmb: {

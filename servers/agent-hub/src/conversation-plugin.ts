@@ -1,15 +1,17 @@
 import path from 'node:path';
 import type { DialogueAttachment, DialogueBackend } from './dialogue.js';
-import type { RouteDecision, TextIntent } from './routing/index.js';
+import type { ConversationMode, Turn, RouteDecision, TextIntent } from './routing/index.js';
 
 interface ConversationPlugin {
   directPrompt: string;
   intentPrompt: string;
   ruleRoute(text: string): TextIntent;
   validateIntent(value: unknown): TextIntent;
+  routeMode(mode: ConversationMode, turn: Turn, hasLlm: boolean, automatic: () => Promise<RouteDecision>): Promise<RouteDecision>;
   run(input: {
     turn: { text: string; fromVoice: boolean; attachments: DialogueAttachment[] };
     route: RouteDecision | null;
+    mode?: ConversationMode;
     direct: DialogueBackend;
     agent: DialogueBackend | null;
     onText?: (text: string) => Promise<void>;

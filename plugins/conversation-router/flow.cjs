@@ -13,8 +13,8 @@ function ruleRoute(text) {
   const status = /(?:进度|任务状态|执行状态|做到哪|做完了[吗么]?|完成了[吗么]?|还在(?:运行|执行|处理))/.test(text);
   const mutation = /继续|重试|重新|修改|删除|停止|取消|批准|同意|拒绝/.test(text);
   if ((history || status) && !mutation) return { target: 'read', query: history ? 'history' : 'status', needsSearch: false, needsTask: false, reason: history ? 'read-history' : 'read-status' };
-  const needsSearch = /天气|新闻|股价|汇率|实时|搜一下|搜索|网上|最新|今天.{0,8}(?:几|多少|情况)|现在几点/.test(text);
-  const needsTask = /执行|打开|关闭|运行|安装|部署|下载|整理|创建|修改|删除|发送|定时|提醒|继续|刚才|上次|之前|记得|记住|多步|完整方案|分析.{0,12}(?:项目|代码|文件|数据)/.test(text);
+  const needsSearch = /天气|新闻|股价|汇率|实时|联网|浏览网页|搜一下|搜索|网上|最新|今天.{0,8}(?:几|多少|情况)|现在几点/.test(text);
+  const needsTask = /执行|调用.{0,8}工具|打开|关闭|运行|安装|部署|下载|整理|创建|修改|删除|发送|定时|提醒|继续|刚才|上次|之前|记得|记住|多步|完整方案|分析.{0,12}(?:项目|代码|文件|数据)/.test(text);
   return { target: needsSearch || needsTask ? 'agent' : 'direct', needsSearch, needsTask, reason: needsSearch ? 'search' : needsTask ? 'task-or-context' : 'direct-text' };
 }
 function validateIntent(parsed) {
@@ -36,7 +36,22 @@ function formatRead(result) {
   if (view.answer.complete) return `当前会话上一轮已结束。${view.answer.text ? `\n${view.answer.text.slice(0, 2000)}` : ''}`;
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
-async function run({ turn, route, direct, agent, notify, onAccepted, onText, signal }) {
+async function routeMode(mode, turn, hasLlm, automatic) {
+  const reply = turn.fromVoice ? 'voice' : 'text';
+  const structural = ruleRoute(turn.text);
+  if (mode === 'agent' || (mode === 'auto' && !hasLlm)) {
+    const canRead = structural.target === 'read' && !turn.attachments.length && !['image', 'video', 'file'].includes(turn.kind);
+    return { ...structural, target: canRead ? 'read' : 'agent', reply, reason: mode === 'agent' ? 'mode-agent' : 'auto-without-llm' };
+  }
+  if (mode === 'llm') {
+    if (!hasLlm) throw new Error('仅 LLM 模式尚未配置模型，请在工作台设置中配置 LLM 或切换模式');
+    const route = await automatic();
+    if (route.target !== 'direct') throw new Error('仅 LLM 模式不支持联网、工具、附件或历史会话查询，请切换到自动路由或仅 Agent');
+    return { ...route, reason: 'mode-llm' };
+  }
+  return automatic();
+}
+async function run({ turn, route, direct, agent, notify, onAccepted, onText, signal, mode = 'auto' }) {
   if (route?.target === 'read') {
     if (!agent?.read) throw new Error('当前 Agent 暂不支持只读会话查询，不会为查询启动新任务');
     const text = formatRead(await agent.read(route.query || 'status'));
@@ -45,17 +60,17 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
   }
   if (route?.target === 'agent') {
     if (!agent) throw new Error('桌面 Agent 尚未就绪，无法执行这次查询或任务');
-    if (notify && !turn.fromVoice) await notify('收到，正在交给桌面 Agent 处理…');
+    if (notify && !turn.fromVoice) await notify(route.reason === 'auto-without-llm' ? '未配置 LLM，自动路由正在使用桌面 Agent…' : '收到，正在交给桌面 Agent 处理…');
     const raw = await agent.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask, onAccepted });
     // Older adapters can confirm only on a successful completed result.
     await onAccepted?.();
     let text = raw;
     // 汇总失败时保留真实原结果；绝不再次执行 Agent。
-    if (direct?.summarize) { try { text = await direct.summarize(raw, summaryPrompt); } catch {} }
+    if (mode !== 'agent' && direct?.summarize) { try { text = await direct.summarize(raw, summaryPrompt); } catch {} }
     return { text, backend: agent.name, target: 'agent' };
   }
   const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted, onText, signal });
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };
 }
-module.exports = { directPrompt, intentPrompt, ruleRoute, validateIntent, formatRead, run };
+module.exports = { directPrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };

@@ -137,6 +137,7 @@ async function startAll(): Promise<void> {
         token: hubToken,
         agents: hubAgentConfig(settings),
         desktopName: settings.desktopName,
+        conversationMode: settings.conversationMode,
         controller: controller || undefined
       }
     );
