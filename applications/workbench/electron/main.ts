@@ -373,7 +373,7 @@ app.whenReady().then(async () => {
     const result = await dialog.showOpenDialog({ defaultPath: current, properties: ['openDirectory', 'createDirectory'] });
     return result.canceled ? null : result.filePaths[0];
   });
-  ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings>) => {
+  ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings> & { clearModel?: boolean }) => {
     settings = saveSettings(settingsFile, value, settings);
     try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
     ensureWorkspaces(settings);

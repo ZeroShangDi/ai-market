@@ -30,3 +30,11 @@ test('fixed chat bridge keeps credentials in host, uploads bytes and refuses arb
   assert.equal(seen.length, count);
   active = false; await assert.rejects(bridge.history(), /未启动/);
 });
+
+test('unavailable Agent yields actionable feedback without exposing raw service codes', async t => {
+  const server = http.createServer((_req, res) => { res.writeHead(409, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'AGENT_UNAVAILABLE' })); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const bridge = new DesktopChat(() => ({ localEndpoint: `http://127.0.0.1:${server.address().port}`, token: 'fixture', state: { status: 'running' } }));
+  await assert.rejects(bridge.send({ agent: 'stopped', text: 'synthetic', clientId: 'fixture' }), error => /Agent 页面/.test(error.message) && !error.message.includes('AGENT_UNAVAILABLE'));
+});

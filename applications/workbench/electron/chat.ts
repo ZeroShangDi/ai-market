@@ -17,6 +17,7 @@ export class DesktopChat {
     });
     if (!response.ok) {
       const value = await response.json().catch(() => ({})) as { error?: string };
+      if (value.error === 'AGENT_UNAVAILABLE') throw new Error('该 Agent 尚未就绪，请在 Agent 页面检查连接，或切换到可用 Agent。');
       throw new Error(value.error || `消息服务错误 ${response.status}`);
     }
     return response;

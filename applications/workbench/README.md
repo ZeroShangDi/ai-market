@@ -29,6 +29,14 @@ export VOICE_TLS_KEY=/path/key.pem
 
 Workbench 会尝试启动 `servers/voice/.venv/bin/python -m voice_service.server`，并把 URL 和 host token 传给 agent-link；没有 `.venv` 时只显示 missing。
 
+## 可选模型配置
+
+现有入口为工作台「设置 → 模型」；API 地址、模型名和 API Key 需同时填写。保存后本地服务按新配置重新启动。读取设置只返回 hasKey，不将已保存 Key 回传渲染层；普通保存时 Key 留空表示保留，使用「清除模型配置」显式移除该可选配置，其他设置保持不变。
+
+未配置快模型不改变当前路由规则，不代表所选 Agent 连接失败；普通快问答有未配置反馈，已有 Agent 任务与附件仍走其后端。三模式由后续独立需求承接，策略边界见 [会话路由插件](../../plugins/conversation-router/README.md)。
+
+`node --test test/model-settings.test.cjs test/optional-llm.test.cjs` 验证配置持久化、安全投影和本机模拟协议生效；模拟测试不等于真实模型验收。
+
 ## 边界
 
 - renderer 不直接起进程、不读数据库

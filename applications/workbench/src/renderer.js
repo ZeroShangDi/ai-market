@@ -313,10 +313,10 @@ function settingsPage() {
 
     <section class="card-block">
       <h3>模型</h3>
-      <p class="desc">不填时是 echo 模式，只用于联调。</p>
       <div class="field"><label>API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
       <div class="field"><label>模型名</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
       <div class="field"><label>API Key</label><input id="s-model-key" type="password" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
+      ${s.model.hasKey ? '<div class="form-foot"><button class="btn small ghost" data-act="clear-model">清除模型配置</button></div>' : ''}
     </section>
 
     <section class="card-block">
@@ -696,6 +696,15 @@ const actions = {
     } finally { el.disabled = false; }
   },
   'drawer-close': closeDrawer,
+  'clear-model': async el => {
+    if (el.disabled) return;
+    el.disabled = true;
+    try {
+      state.info = await api.saveSettings({ clearModel: true });
+      renderAll();
+      toast('模型配置已清除');
+    } finally { el.disabled = false; }
+  },
   'save-settings': async () => {
     const value = {
       desktopName: $('#s-desktopName').value.trim(),
