@@ -1,5 +1,6 @@
 /* AI Market Workbench renderer */
 const api = window.workbench;
+const modeConfig = window.ConversationModeConfig;
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
@@ -269,6 +270,8 @@ function characterCard(item, users) {
 
 function settingsPage() {
   const s = state.info.settings;
+  const configured = modeConfig.hasLlmConfiguration(s.model);
+  const mode = modeConfig.normalizeMode(s.conversationMode, configured);
   state.voiceEnabled = s.voice.enabled;
   state.launchAtLogin = s.ui.launchAtLogin;
   const models = state.info.voiceModels || [];
@@ -306,7 +309,10 @@ function settingsPage() {
 
     <section class="card-block">
       <h3>模型</h3>
-      <p class="desc">不填时是 echo 模式，只用于联调。</p>
+      <div class="field"><label>对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent；未完整配置 LLM 时只能选择仅 Agent。配置完整后解锁全部模式；保存前仍按已生效配置运行，保存后自动重启服务。">?</span></label><select id="s-conversation-mode">
+        ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
+      </select></div>
+      <div class="field"><label>LLM 状态</label><span id="s-model-configured">${configured ? '已配置' : '未配置'}</span></div>
       <div class="field"><label>API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
       <div class="field"><label>模型名</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
       <div class="field"><label>API Key</label><input id="s-model-key" type="password" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
@@ -346,6 +352,28 @@ function settingsPage() {
     </section>
   </div>`;
 }
+
+// Draft availability is presentation only; saveSettings and the plugin enforce the same policy.
+function syncConversationModeOptions() {
+  const select = $('#s-conversation-mode');
+  if (!select) return;
+  const configured = modeConfig.hasLlmConfiguration({
+    url: $('#s-model-url').value,
+    model: $('#s-model-name').value,
+    key: $('#s-model-key').value,
+    hasKey: state.info.settings.model.hasKey
+  });
+  select.value = modeConfig.normalizeMode(select.value, configured);
+  for (const option of select.options) option.disabled = option.value !== 'agent' && !configured;
+  $('#s-model-configured').textContent = `${configured ? '已配置' : '未配置'}（未保存）`;
+}
+
+document.addEventListener('input', event => {
+  if (event.target.matches('#s-model-url, #s-model-name, #s-model-key')) syncConversationModeOptions();
+});
+document.addEventListener('change', event => {
+  if (event.target.matches('#s-conversation-mode')) syncConversationModeOptions();
+});
 
 /* ---------------- diagnostics ---------------- */
 
@@ -690,6 +718,7 @@ const actions = {
   },
   'drawer-close': closeDrawer,
   'save-settings': async () => {
+    syncConversationModeOptions();
     const value = {
       desktopName: $('#s-desktopName').value.trim(),
       workspaceRoot: $('#s-workspaceRoot').value.trim(),
@@ -699,6 +728,7 @@ const actions = {
         publicUrl: $('#s-net-public').value.trim(),
         voicePublicUrl: $('#s-net-voice').value.trim()
       },
+      conversationMode: $('#s-conversation-mode').value,
       model: {
         url: $('#s-model-url').value.trim(),
         model: $('#s-model-name').value.trim(),
