@@ -135,7 +135,13 @@ export function saveSettings(file: string, value: Partial<WorkbenchSettings> & {
   if (!value.cmb?.csrf) next.cmb.csrf = previous.cmb.csrf;
   validateSettings(next);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 });
+  const fd = fs.openSync(file, 'w', 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, JSON.stringify(next, null, 2));
+  } finally {
+    fs.closeSync(fd);
+  }
   return next;
 }
 

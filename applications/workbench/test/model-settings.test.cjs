@@ -13,8 +13,10 @@ test('optional model can be saved, kept with blank key and explicitly cleared wi
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(publicSettings(saved).model.hasKey, true);
   assert.equal(JSON.stringify(publicSettings(saved)).includes(model.key), false);
+  fs.chmodSync(file, 0o644); // 已有配置可能由旧版本或测试准备创建
   const kept = saveSettings(file, { model: { ...model, key: '' } }, saved);
   assert.equal(kept.model.key, model.key);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const before = fs.readFileSync(file, 'utf8');
   assert.throws(() => saveSettings(file, { model: { url: '', model: '', key: '' } }, kept), /同时填写/);
   assert.equal(fs.readFileSync(file, 'utf8'), before);
