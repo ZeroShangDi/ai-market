@@ -1,3 +1,4 @@
+import { loadConversationPlugin } from './conversation-plugin.js';
 import os from 'node:os';
 import { AgentTestManager } from './agent-tests.js';
 import { ControllerDialogue } from './adapters/controller.js';
@@ -40,10 +41,10 @@ const linkToken = arg('agent-link-token', process.env.AGENT_LINK_HOST_TOKEN || '
 const desktopName = process.env.HUB_DESKTOP_NAME || os.hostname();
 
 function llmConfig(): { url: string; key: string; model: string } | null {
-  const url = process.env.HUB_LLM_URL || '';
-  const key = process.env.HUB_LLM_API_KEY || '';
-  const model = process.env.HUB_LLM_MODEL || '';
-  return url && key && model ? { url, key, model } : null;
+  const url = (process.env.HUB_LLM_URL || '').trim();
+  const key = (process.env.HUB_LLM_API_KEY || '').trim();
+  const model = (process.env.HUB_LLM_MODEL || '').trim();
+  return loadConversationPlugin().hasLlmConfiguration({ url, key, model }) ? { url, key, model } : null;
 }
 
 function llmDialogue(): LlmDialogue | null {
@@ -150,8 +151,8 @@ async function main() {
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
   const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model, timeoutMs: 8000 }) : undefined;
-  const mode = process.env.HUB_CONVERSATION_MODE;
-  const chat = new ChatService(registry, transcriber, createRouter(intentLlm), mode === 'llm' || mode === 'agent' ? mode : 'auto');
+  const mode = loadConversationPlugin().normalizeMode(process.env.HUB_CONVERSATION_MODE, Boolean(config));
+  const chat = new ChatService(registry, transcriber, createRouter(intentLlm), mode);
   let link: AgentLinkClient | null = null;
   const hub = createHubServer({
     agentTests: process.env.CMB_CONTROLLER_URL && process.env.CMB_CONTROLLER_TOKEN ? new AgentTestManager({ endpoint: process.env.CMB_CONTROLLER_URL, token: process.env.CMB_CONTROLLER_TOKEN }) : undefined,

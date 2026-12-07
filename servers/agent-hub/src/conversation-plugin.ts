@@ -3,6 +3,8 @@ import type { DialogueAttachment, DialogueBackend } from './dialogue.js';
 import type { ConversationMode, Turn, RouteDecision, TextIntent } from './routing/index.js';
 
 interface ConversationPlugin {
+  hasLlmConfiguration(model: { url?: string; model?: string; key?: string; hasKey?: boolean }): boolean;
+  normalizeMode(mode: unknown, hasLlm: boolean): ConversationMode;
   directPrompt: string;
   intentPrompt: string;
   ruleRoute(text: string): TextIntent;

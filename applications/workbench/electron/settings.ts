@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const { hasLlmConfiguration, normalizeMode } = require(path.resolve(__dirname, '../../../plugins/conversation-router/configuration.js'));
+
 export interface ModelSettings {
   url: string;
   model: string;
@@ -59,7 +61,7 @@ export function defaultSettings(): WorkbenchSettings {
     version: 2,
     desktopName: `${os.hostname()} 的工作台`,
     workspaceRoot: path.join(home(), 'AI Market'),
-    conversationMode: 'auto',
+    conversationMode: 'agent',
     permission: 'ask',
     model: { url: '', model: '', key: '' },
     cmb: { baseUrl: 'http://127.0.0.1:8787', cookie: '', csrf: '', project: '' },
@@ -112,7 +114,9 @@ export function loadSettings(file: string): WorkbenchSettings {
   const defaults = defaultSettings();
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<WorkbenchSettings> & { version?: number };
-    return merge(defaults, raw);
+    const next = merge(defaults, raw);
+    next.conversationMode = normalizeMode(raw.conversationMode, hasLlmConfiguration(next.model));
+    return next;
   } catch {
     return defaults;
   }
@@ -124,17 +128,18 @@ export function validateSettings(next: WorkbenchSettings): void {
   if (!path.isAbsolute(next.workspaceRoot)) throw new Error('工作目录必须是绝对路径');
   if (next.network.port < 1024 || next.network.port > 65535) throw new Error('端口必须在 1024-65535');
   if (next.model.url && !/^https?:\/\//i.test(next.model.url)) throw new Error('模型地址必须是 http(s)');
-  if ((next.model.url || next.model.model || next.model.key) && (!next.model.url || !next.model.model || !next.model.key)) {
-    throw new Error('请同时填写 API 地址、模型名和 API Key');
+  if (next.conversationMode !== normalizeMode(next.conversationMode, hasLlmConfiguration(next.model))) {
+    throw new Error('未完整配置 LLM 时只能使用仅 Agent 模式');
   }
 }
 
 export function saveSettings(file: string, value: Partial<WorkbenchSettings>, previous: WorkbenchSettings): WorkbenchSettings {
   const next = merge(previous, value);
   // 空 Key 表示保留已保存的 Key
-  if (!value.model?.key) next.model.key = previous.model.key;
+  if (!value.model?.key?.trim()) next.model.key = previous.model.key;
   if (!value.cmb?.cookie) next.cmb.cookie = previous.cmb.cookie;
   if (!value.cmb?.csrf) next.cmb.csrf = previous.cmb.csrf;
+  next.conversationMode = normalizeMode(next.conversationMode, hasLlmConfiguration(next.model));
   validateSettings(next);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 });
@@ -146,7 +151,7 @@ export function publicSettings(value: WorkbenchSettings) {
     version: value.version,
     desktopName: value.desktopName,
     workspaceRoot: value.workspaceRoot,
-    conversationMode: value.conversationMode,
+    conversationMode: normalizeMode(value.conversationMode, hasLlmConfiguration(value.model)),
     permission: value.permission,
     model: { url: value.model.url, model: value.model.model, hasKey: Boolean(value.model.key) },
     cmb: {

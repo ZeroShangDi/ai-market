@@ -1,3 +1,4 @@
+const { hasLlmConfiguration, normalizeMode } = require('./configuration.js');
 // 能力策略与提示词属于插件；宿主只提供模型、选定会话和消息传输。
 const directPrompt = '你是用户的桌面搭档。用自然简短的中文回复，通常一到三句。只回答当前输入中的通用知识、解释、写作或闲聊。你没有联网、工具或历史记忆；不得编造查询、执行结果或过去的对话。';
 const intentPrompt = [
@@ -37,14 +38,14 @@ function formatRead(result) {
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
 async function routeMode(mode, turn, hasLlm, automatic) {
+  mode = normalizeMode(mode, hasLlm);
   const reply = turn.fromVoice ? 'voice' : 'text';
   const structural = ruleRoute(turn.text);
-  if (mode === 'agent' || (mode === 'auto' && !hasLlm)) {
+  if (mode === 'agent') {
     const canRead = structural.target === 'read' && !turn.attachments.length && !['image', 'video', 'file'].includes(turn.kind);
-    return { ...structural, target: canRead ? 'read' : 'agent', reply, reason: mode === 'agent' ? 'mode-agent' : 'auto-without-llm' };
+    return { ...structural, target: canRead ? 'read' : 'agent', reply, reason: 'mode-agent' };
   }
   if (mode === 'llm') {
-    if (!hasLlm) throw new Error('仅 LLM 模式尚未配置模型，请在工作台设置中配置 LLM 或切换模式');
     const route = await automatic();
     if (route.target !== 'direct') throw new Error('仅 LLM 模式不支持联网、工具、附件或历史会话查询，请切换到自动路由或仅 Agent');
     return { ...route, reason: 'mode-llm' };
@@ -52,6 +53,10 @@ async function routeMode(mode, turn, hasLlm, automatic) {
   return automatic();
 }
 async function run({ turn, route, direct, agent, notify, onAccepted, onText, signal, mode = 'auto' }) {
+  mode = normalizeMode(mode, direct?.name !== 'unconfigured');
+  // Enforce the configured mode again at execution, including legacy callers without a router.
+  if (mode === 'agent') route = await routeMode(mode, turn, false);
+  if (mode === 'llm' && route?.target !== 'direct') throw new Error('仅 LLM 模式不支持此请求，请切换模式');
   if (route?.target === 'read') {
     if (!agent?.read) throw new Error('当前 Agent 暂不支持只读会话查询，不会为查询启动新任务');
     const text = formatRead(await agent.read(route.query || 'status'));
@@ -60,7 +65,7 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
   }
   if (route?.target === 'agent') {
     if (!agent) throw new Error('桌面 Agent 尚未就绪，无法执行这次查询或任务');
-    if (notify && !turn.fromVoice) await notify(route.reason === 'auto-without-llm' ? '未配置 LLM，自动路由正在使用桌面 Agent…' : '收到，正在交给桌面 Agent 处理…');
+    if (notify && !turn.fromVoice) await notify('收到，正在交给桌面 Agent 处理…');
     const raw = await agent.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask, onAccepted });
     // Older adapters can confirm only on a successful completed result.
     await onAccepted?.();
@@ -73,4 +78,4 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };
 }
-module.exports = { directPrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };
+module.exports = { hasLlmConfiguration, normalizeMode, directPrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };

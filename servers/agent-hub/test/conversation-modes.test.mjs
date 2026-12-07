@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { TurnRouter, LlmTextIntentRouter } from '../dist/routing/index.js';
 import { ChatService } from '../dist/chat.js';
 import { AgentRegistry } from '../dist/agents.js';
+import { buildConfiguredEntry } from '../dist/index.js';
 
 function setup(mode, configured = true, fail = false) {
   const calls = { intent: 0, direct: 0, agent: 0, summary: 0, read: 0 }, sent = [];
@@ -19,16 +20,12 @@ test('all modes honor configured and missing LLM without implicit switching', as
   for (const configured of [true, false]) for (const mode of ['auto', 'llm', 'agent']) {
     const s = setup(mode, configured);
     await s.send('你好');
-    const useAgent = mode === 'agent' || (mode === 'auto' && !configured);
+    const useAgent = mode === 'agent' || !configured;
     assert.equal(s.calls.agent, useAgent ? 1 : 0, `${mode}/${configured}`);
     assert.equal(s.calls.direct, !useAgent && configured ? 1 : 0);
     if (useAgent) assert.equal(s.calls.intent, 0);
-    if (!configured && mode === 'llm') assert.match(s.sent.at(-1).text, /仅 LLM.*配置/);
-    if (!configured && mode === 'auto') {
-      assert.match(s.sent[0].text, /未配置 LLM.*Agent/);
-      assert.equal(s.sent.at(-1).source.reason, 'auto-without-llm');
-    }
-    if (mode === 'agent') assert.equal(s.calls.summary, 0);
+    if (!configured) assert.equal(s.sent.at(-1).source.reason, 'mode-agent');
+    if (useAgent) assert.equal(s.calls.summary, 0);
   }
 });
 
@@ -41,7 +38,7 @@ test('LLM-only refuses tools, read queries and attachments before execution', as
 });
 
 test('Agent-only and auto without LLM preserve read-only queries; attachments never become read queries', async () => {
-  for (const mode of ['agent', 'auto']) {
+  for (const mode of ['agent', 'auto', 'llm']) {
     const s = setup(mode, false); await s.send('查询任务进度');
     assert.equal(s.calls.read, 1); assert.equal(s.calls.agent, 0); assert.equal(s.calls.intent, 0);
     await s.send('查询任务进度', { attachments: [{ id: 'x', name: 'x.png', mime: 'image/png' }] });
@@ -64,7 +61,8 @@ test('voice and route preview share modes; Agent-only never calls semantic or su
   assert.equal(await s.chat.voiceTurn('你好', 'a'), 'Agent answer');
   assert.deepEqual(s.calls, { intent: 0, direct: 0, agent: 1, summary: 0, read: 0 });
   const llm = setup('llm', false);
-  await assert.rejects(llm.chat.voiceTurn('你好', 'a'), /仅 LLM.*配置/);
+  assert.equal(await llm.chat.voiceTurn('你好', 'a'), 'Agent answer');
+  assert.equal(llm.calls.direct + llm.calls.intent + llm.calls.summary, 0);
 });
 
 
@@ -76,4 +74,29 @@ test('missing Agent reports availability instead of using the configured LLM', a
   await chat.handle({ id: '1', direction: 'in', text: '你好' });
   assert.match(sent[0], /Agent 尚未就绪/);
   assert.deepEqual(calls, []);
+});
+
+
+test('plugin execution enforces migration for legacy and bypassed routes even without a router', async () => {
+  const { loadConversationPlugin } = await import('../dist/conversation-plugin.js');
+  const plugin = loadConversationPlugin();
+  let calls = 0;
+  const direct = { name: 'unconfigured', reply: async () => { throw new Error('must not call LLM'); }, summarize: async () => { throw new Error('must not summarize'); } };
+  const agent = { name: 'cmb', reply: async () => { calls++; return 'agent'; } };
+  for (const mode of ['auto', 'llm', 'agent']) {
+    const result = await plugin.run({ mode, turn: { text: '你好', fromVoice: false, attachments: [] }, route: { target: 'direct' }, direct, agent });
+    assert.equal(result.backend, 'cmb');
+  }
+  assert.equal(calls, 3);
+});
+
+test('invalid or partial environment model configuration cannot unlock LLM entries', () => {
+  const old = { ...process.env };
+  try {
+    process.env.CMB_CONTROLLER_URL = 'http://127.0.0.1:1'; process.env.CMB_CONTROLLER_TOKEN = 'test';
+    for (const [url, model, key] of [['http://', 'model', 'key'], ['file:///tmp/model', 'model', 'key'], ['https://example.test/v1', 'model', '   '], ['https://example.test/v1', '', 'key']]) {
+      process.env.HUB_LLM_URL = url; process.env.HUB_LLM_MODEL = model; process.env.HUB_LLM_API_KEY = key;
+      assert.equal(buildConfiguredEntry({ id: 'test', kind: 'cmb-controller' }).dialogue.name, 'unconfigured');
+    }
+  } finally { for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key]; Object.assign(process.env, old); }
 });
