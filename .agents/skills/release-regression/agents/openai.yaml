@@ -1,0 +1,4 @@
+interface:
+  display_name: "发回归"
+  short_description: "发回归：由总控核对需求与提交，组织对应阶段的集成、验证及交付"
+  default_prompt: "使用 $release-regression，按项目流程处理我指定的需求或上线分支。"

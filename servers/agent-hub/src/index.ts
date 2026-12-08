@@ -1,3 +1,4 @@
+import { loadConversationPlugin } from './conversation-plugin.js';
 import os from 'node:os';
 import fs from 'node:fs';
 import { AgentTestManager } from './agent-tests.js';
@@ -41,10 +42,10 @@ const linkToken = arg('agent-link-token', process.env.AGENT_LINK_HOST_TOKEN || '
 const desktopName = process.env.HUB_DESKTOP_NAME || os.hostname();
 
 function llmConfig(): { url: string; key: string; model: string } | null {
-  const url = process.env.HUB_LLM_URL || '';
-  const key = process.env.HUB_LLM_API_KEY || '';
-  const model = process.env.HUB_LLM_MODEL || '';
-  return url && key && model ? { url, key, model } : null;
+  const url = (process.env.HUB_LLM_URL || '').trim();
+  const key = (process.env.HUB_LLM_API_KEY || '').trim();
+  const model = (process.env.HUB_LLM_MODEL || '').trim();
+  return loadConversationPlugin().hasLlmConfiguration({ url, key, model }) ? { url, key, model } : null;
 }
 
 function llmDialogue(): LlmDialogue | null {
@@ -83,7 +84,7 @@ export function buildConfiguredEntry(config: AgentConfig): AgentEntry {
       const token = process.env.CMB_CONTROLLER_TOKEN || '';
       if (!endpoint || !token) throw new Error('CMB 控制器未启动');
       const dialogue = new ControllerDialogue({ endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
-      return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue: llmDialogue() || dialogue, agent: dialogue };
+      return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
     case 'cmb': {
       const dialogue = cmbDialogue(String(config.entry || 'desktop'));
@@ -151,7 +152,8 @@ async function main() {
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
   const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model, timeoutMs: 8000 }) : undefined;
-  const chat = new ChatService(registry, transcriber, createRouter(intentLlm));
+  const mode = loadConversationPlugin().normalizeMode(process.env.HUB_CONVERSATION_MODE, Boolean(config));
+  const chat = new ChatService(registry, transcriber, createRouter(intentLlm), mode);
   const managed = Boolean(process.env.CMB_CONTROLLER_URL);
   let refreshingController = false;
   let link: AgentLinkClient | null = null;

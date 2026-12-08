@@ -2,7 +2,7 @@ import type { AgentLinkClient, IncomingMessage, ReplySource } from './agent-link
 import type { DialogueAttachment } from './dialogue.js';
 import type { AgentRegistry } from './agents.js';
 import type { VoiceTranscriber } from './voice.js';
-import type { TurnRouter, TurnKind } from './routing/index.js';
+import type { ConversationMode, TurnRouter, TurnKind } from './routing/index.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import { cleanForSpeech } from './skills.js';
 import { AgentControlError } from './agent-control.js';
@@ -28,7 +28,8 @@ export class ChatService {
   constructor(
     private readonly agents: AgentRegistry,
     private readonly transcriber: VoiceTranscriber | null = null,
-    private readonly router: TurnRouter | null = null
+    private readonly router: TurnRouter | null = null,
+    private readonly mode: ConversationMode = 'auto'
   ) {}
 
   attach(link: AgentLinkClient): void {
@@ -39,13 +40,14 @@ export class ChatService {
 
   async routeText(text: string) {
     const turn = { kind: 'text' as TurnKind, text, fromVoice: false, attachments: [] };
-    return this.router ? this.router.route(turn) : null;
+    const entry = this.agents.get();
+    return this.router ? this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
   }
 
   async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal): Promise<string> {
     const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [] };
-    const route = this.router ? await this.router.route(turn) : null;
     const entry = this.agents.get(agentId);
+    const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
     let pending = '', spoken = 0;
     const emit = async (value: string) => {
       const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
@@ -59,7 +61,7 @@ export class ChatService {
       if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
     } : undefined;
     const result = await loadConversationPlugin().run({
-      turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent,
+      turn: { text, fromVoice: true, attachments: [] }, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
       onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
       onText: receive, signal
     });
@@ -140,7 +142,6 @@ export class ChatService {
       fromVoice: type === 'audio',
       attachments: attachments.length ? message.attachments || [] : []
     };
-    const route = this.router ? await this.router.route(turn) : null;
     const entry = this.agents.get(message.agent);
     let markedRead = false;
     const onAccepted = async () => {
@@ -151,8 +152,9 @@ export class ChatService {
       await startActivity();
     };
     try {
+      const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
       const result = await loadConversationPlugin().run({
-        turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route,
+        turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route, mode: this.mode,
         direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.lifetime.signal,
         onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
         notify: (text) => this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement' }, entry.id)

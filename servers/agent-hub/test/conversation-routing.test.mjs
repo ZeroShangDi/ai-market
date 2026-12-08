@@ -27,15 +27,18 @@ test('invalid semantic output falls back; explicit status and tasks cannot be ov
   assert.equal((await semantic.route('部署这个项目')).target, 'agent');
 });
 
-test('desktop entries use their own backend if a fast model has not been configured', async () => {
+test('desktop entries keep fast model configuration separate while missing LLM routes to Agent', async () => {
   const old = { ...process.env };
   try {
     process.env.CMB_CONTROLLER_URL = 'http://127.0.0.1:1';
     process.env.CMB_CONTROLLER_TOKEN = 'test';
     delete process.env.HUB_LLM_URL; delete process.env.HUB_LLM_MODEL; delete process.env.HUB_LLM_API_KEY;
     const entry = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
-    assert.equal(entry.dialogue, entry.agent);
-    assert.equal(entry.dialogue.name, 'cmb');
+    assert.equal(entry.dialogue.name, 'unconfigured');
+    assert.equal(entry.agent.name, 'cmb');
+    assert.notEqual(entry.dialogue, entry.agent);
+    const chat = new ChatService(new AgentRegistry([entry]), null, router);
+    assert.equal((await chat.routeText('你好')).target, 'agent');
     process.env.HUB_LLM_URL = 'http://127.0.0.1:1'; process.env.HUB_LLM_MODEL = 'fast'; process.env.HUB_LLM_API_KEY = 'test';
     const first = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
     const second = buildConfiguredEntry({ id: 'deepseek', kind: 'cmb-controller' });
