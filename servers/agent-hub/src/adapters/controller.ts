@@ -26,6 +26,7 @@ export class ControllerDialogue implements DialogueBackend {
     return operation;
   }
   private async run(text: string, attachments: DialogueAttachment[], meta: DialogueMeta): Promise<string> {
+    meta.signal?.throwIfAborted();
     let initialMessageSent = false;
     if (!this.sessionId) {
       if (attachments.length && this.config.createRequiresMessage) throw new Error('此 Agent 首次会话请先发送文字，建立会话后再发送图片');
@@ -44,6 +45,6 @@ export class ControllerDialogue implements DialogueBackend {
       await this.control.sendMessage(this.sessionId, text, ids);
       await meta.onAccepted?.();
     }
-    return (await waitForReply(this.control, this.sessionId, baseline)).answer.text;
+    return (await waitForReply(this.control, this.sessionId, baseline, meta.signal, meta.onPrompt)).answer.text;
   }
 }

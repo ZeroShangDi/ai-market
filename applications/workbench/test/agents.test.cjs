@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { listAgents, setControllerClients, hubAgentConfig } = require('../dist/agents.js');
 const { defaultSettings } = require('../dist/settings.js');
 
-test('five controller entries keep installation, connection, running and phone visibility independent', () => {
+test('five controller entries use actual availability and ignore the retired enable switch', () => {
   const settings = defaultSettings();
   setControllerClients([]);
   assert.equal(listAgents(settings).length, 5);
@@ -17,12 +17,9 @@ test('five controller entries keep installation, connection, running and phone v
   ]);
   settings.agents.codex = { enabled: false };
   const agents = listAgents(settings);
-  assert.equal(agents.find(agent => agent.id === 'codex').connected, true);
-  assert.equal(agents.find(agent => agent.id === 'codex').enabled, false);
-  assert.equal(agents.find(agent => agent.id === 'claude').running, true);
+  assert.equal(agents.find(agent => agent.id === 'codex').connected, false);
   assert.equal(agents.find(agent => agent.id === 'claude').connected, false);
-  assert.equal(agents.find(agent => agent.id === 'codex-cli').available, true);
-  assert.ok(!hubAgentConfig(settings).some(agent => ['codex', 'claude-cli'].includes(agent.id)));
-  for (const agent of agents) settings.agents[agent.id] = { enabled: false };
-  assert.deepEqual(hubAgentConfig(settings), []);
+  assert.equal(agents.find(agent => agent.id === 'codex-cli').connected, true);
+  assert.ok(hubAgentConfig(settings).some(agent => agent.id === 'codex'));
+  assert.ok(!hubAgentConfig(settings).some(agent => agent.id === 'claude-cli'));
 });

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { DialogueAttachment, DialogueBackend } from './dialogue.js';
 import type { ConversationMode, Turn, RouteDecision, TextIntent } from './routing/index.js';
+import type { HandleAgentPrompt } from './agent-control.js';
 
 interface ConversationPlugin {
   hasLlmConfiguration(model: { url?: string; model?: string; key?: string; hasKey?: boolean }): boolean;
@@ -19,6 +20,7 @@ interface ConversationPlugin {
     onText?: (text: string) => Promise<void>;
     signal?: AbortSignal;
     onAccepted?: () => Promise<void>;
+    onPrompt?: HandleAgentPrompt;
     notify?: (text: string) => Promise<void>;
   }): Promise<{ text: string; backend: string; target: 'direct' | 'agent' }>;
 }

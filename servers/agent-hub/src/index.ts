@@ -1,5 +1,6 @@
 import { loadConversationPlugin } from './conversation-plugin.js';
 import os from 'node:os';
+import fs from 'node:fs';
 import { AgentTestManager } from './agent-tests.js';
 import { ControllerDialogue } from './adapters/controller.js';
 import path from 'node:path';
@@ -153,6 +154,8 @@ async function main() {
   const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model, timeoutMs: 8000 }) : undefined;
   const mode = loadConversationPlugin().normalizeMode(process.env.HUB_CONVERSATION_MODE, Boolean(config));
   const chat = new ChatService(registry, transcriber, createRouter(intentLlm), mode);
+  const managed = Boolean(process.env.CMB_CONTROLLER_URL);
+  let refreshingController = false;
   let link: AgentLinkClient | null = null;
   const hub = createHubServer({
     agentTests: process.env.CMB_CONTROLLER_URL && process.env.CMB_CONTROLLER_TOKEN ? new AgentTestManager({ endpoint: process.env.CMB_CONTROLLER_URL, token: process.env.CMB_CONTROLLER_TOKEN }) : undefined,
@@ -176,7 +179,8 @@ async function main() {
         return buildConfiguredEntry(config);
       });
       registry.replace(entries);
-      await link?.setAgents(registry.list());
+      if (managed) await refreshController();
+      else await link?.setAgents(registry.list());
     }
   });
   const info = await hub.start();
@@ -195,7 +199,7 @@ async function main() {
     chat.attach(link);
     link.start();
     try {
-      await link.setAgents(registry.list());
+      await link.setAgents(registry.list(), managed);
     } catch (error) {
       console.warn(`同步 Agent 列表失败：${(error as Error).message}`);
     }
@@ -204,12 +208,11 @@ async function main() {
     console.log('agent-link: disabled (set AGENT_LINK_URL and AGENT_LINK_HOST_TOKEN)');
   }
 
-  let refreshingController = false;
   async function refreshController() {
-    if (refreshingController || !process.env.CMB_CONTROLLER_URL) return;
+    if (refreshingController || !managed) return;
     refreshingController = true;
     try {
-      const response = await fetch(process.env.CMB_CONTROLLER_URL, {
+      const response = await fetch(process.env.CMB_CONTROLLER_URL!, {
         method: 'POST', headers: { Authorization: `Bearer ${process.env.CMB_CONTROLLER_TOKEN}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'clients' }), signal: AbortSignal.timeout(10000)
       });
@@ -218,12 +221,22 @@ async function main() {
       for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) {
         const provider = registry.get(entry.id).controllerProvider || entry.id;
         const client = (value.clients || []).find((item: any) => item.id === provider);
-        registry.setState(entry.id, client?.installed && client?.connected && client?.available ? 'ready' : 'stopped');
+        const workspace = registry.get(entry.id).workspace;
+        let writable = false;
+        try {
+          if (workspace && fs.statSync(workspace).isDirectory()) {
+            fs.accessSync(workspace, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+            writable = true;
+          }
+        } catch { /* Wait for a usable working directory. */ }
+        registry.setState(entry.id, writable && client?.connected && client?.available ? 'ready' : 'stopped');
       }
     } catch {
       for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) registry.setState(entry.id, 'error');
-    } finally { refreshingController = false; }
-    try { await link?.setAgents(registry.list()); } catch { /* Next refresh retries state sync only. */ }
+    }
+    try { await link?.setAgents(registry.list(), true); }
+    catch { /* Next refresh retries state sync only. */ }
+    finally { refreshingController = false; }
   }
   const controllerTimer = setInterval(() => { void refreshController(); }, 10000);
   void refreshController();
@@ -231,7 +244,9 @@ async function main() {
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, async () => {
       clearInterval(controllerTimer);
-      await link?.stop();
+      const stoppingLink = link?.stop();
+      chat.stop();
+      await stoppingLink;
       await hub.stop();
       process.exit(0);
     });

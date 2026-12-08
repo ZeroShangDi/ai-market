@@ -100,3 +100,33 @@ test('invalid or partial environment model configuration cannot unlock LLM entri
     }
   } finally { for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key]; Object.assign(process.env, old); }
 });
+
+test('merged modes preserve native question and approval binding for text and voice with cancellation', async () => {
+  const { RuleTextIntentRouter } = await import('../dist/routing/index.js');
+  for (const mode of ['auto', 'agent']) for (const voice of [false, true]) for (const kind of ['question', 'approval']) {
+    const prompt = kind === 'approval'
+      ? { id: 'fixture-approval', kind, title: 'Synthetic approval', reason: 'No business operation' }
+      : { id: 'fixture-question', kind, title: 'Synthetic question', questions: [{ id: 'q1', question: 'Choose a fixture' }] };
+    const expected = kind === 'approval' ? { decision: 'decline' } : { answers: { q1: ['fixture'] } };
+    const calls = [];
+    const voiceAbort = new AbortController();
+    const direct = { name: 'llm', reply: async () => assert.fail('must use selected Agent'), summarize: async text => text };
+    const agent = { name: 'cmb', reply: async (text, files, options) => {
+      assert.ok(options.signal instanceof AbortSignal);
+      if (voice) assert.equal(options.signal, voiceAbort.signal);
+      const response = await options.onPrompt(prompt, options.signal);
+      assert.deepEqual(response, expected);
+      return 'fixture completed';
+    } };
+    const chat = new ChatService(new AgentRegistry([{ id: 'fixture-agent', name: 'Fixture', icon: '', dialogue: direct, agent }]), null,
+      new TurnRouter(new RuleTextIntentRouter()), mode);
+    chat.attach({
+      send: async () => {}, markRead: async () => {}, setActivity: async () => {},
+      requestPrompt: async (id, actual, signal) => { calls.push(id); assert.equal(actual, prompt); assert.ok(signal instanceof AbortSignal); return expected; }
+    });
+    if (voice) assert.equal(await chat.voiceTurn('执行合成测试', 'fixture-agent', undefined, voiceAbort.signal), 'fixture completed');
+    else await chat.handle({ id: 'fixture-message', direction: 'in', agent: 'fixture-agent', text: '执行合成测试' });
+    assert.deepEqual(calls, ['fixture-agent'], `${mode}/${voice}/${kind}`);
+    chat.stop();
+  }
+});

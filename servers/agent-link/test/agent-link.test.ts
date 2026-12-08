@@ -40,6 +40,65 @@ describe('agent-link', () => {
 
   const headers = () => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
 
+  it('桌面独立待办保留Agent绑定和管理式答案校验，不要求手机配对', async () => {
+    await fetch(`${started.baseUrl}/api/unbind`, { method: 'POST', headers: headers() });
+    const hostHeaders = { Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' };
+    const request = (route: string, body?: unknown) => fetch(`${started.baseUrl}/api/desktop/${route}`, {
+      method: body === undefined ? 'GET' : 'POST', headers: hostHeaders,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+    await request('messages');
+    const cancellation = new AbortController();
+    const question = link.requestQuestion({ agent: 'dsh', signal: cancellation.signal, questions: [{ id: 'q', question: '测试问题', options: [{ label: 'A' }] }] });
+    const approval = link.requestApproval({ agent: 'dsh', signal: cancellation.signal });
+    try {
+      const page = await (await request('messages')).json();
+      const q = page.messages.find((m: any) => m.type === 'question');
+      const a = page.messages.find((m: any) => m.type === 'approval');
+      expect((await request('questions/answer', { id: q.requestId, agent: 'wrong', answers: [{ id: 'q', selected: ['A'] }] })).status).toBe(404);
+      expect((await request('questions/answer', { id: q.requestId, agent: 'dsh', answers: [] })).status).toBe(400);
+      expect((await request('approvals/decision', { id: a.approvalId, agent: 'wrong', decision: 'allow' })).status).toBe(404);
+      expect((await request('approvals/decision', { id: a.approvalId, agent: 'dsh', decision: 'invalid' })).status).toBe(400);
+      expect((await request('questions/answer', { id: q.requestId, agent: 'dsh', answers: [{ id: 'q', selected: ['A'] }] })).status).toBe(200);
+      expect((await request('approvals/decision', { id: a.approvalId, agent: 'dsh', decision: 'deny' })).status).toBe(200);
+      await expect(question).resolves.toEqual({ answers: [{ id: 'q', selected: ['A'] }] });
+      await expect(approval).resolves.toBe('deny');
+      expect((await request('questions/answer', { id: q.requestId, agent: 'dsh', answers: [{ id: 'q', selected: ['A'] }] })).status).toBe(404);
+    } finally {
+      cancellation.abort();
+      await Promise.allSettled([question, approval]);
+    }
+  });
+
+  it('管理式审批只等待明确的手机决定，取消等待不产生审批决定', async () => {
+    const cancellation = new AbortController();
+    const approval = fetch(`${started.baseUrl}/api/host/approval`, {
+      method: 'POST', signal: cancellation.signal,
+      headers: { Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '确认命令', reason: 'printf test', managed: true })
+    });
+    const settle = approval.catch(error => error);
+    try {
+      const received = await fetch(`${started.baseUrl}/api/messages/wait?after=0&timeout=2000`, { headers: headers() });
+      const messages = (await received.json()).messages;
+      const row = messages.find((message: any) => message.type === 'approval');
+      expect(row?.approvalId).toBeTruthy();
+      const invalid = await fetch(`${started.baseUrl}/api/approvals/decision`, {
+        method: 'POST', headers: headers(), body: JSON.stringify({ id: row.approvalId })
+      });
+      expect(invalid.status).toBe(400);
+      cancellation.abort();
+      await settle;
+      await expect.poll(async () => {
+        const page = await fetch(`${started.baseUrl}/api/messages`, { headers: headers() });
+        return (await page.json()).messages.map((message: any) => message.type);
+      }).toEqual([]);
+    } finally {
+      cancellation.abort();
+      await settle;
+    }
+  });
+
   it('手机消息入库，Agent 回复可通过长轮询取回', async () => {
     const waiting = fetch(`${started.baseUrl}/api/messages/wait?after=0&timeout=5000`, { headers: headers() });
     await new Promise((resolve) => setTimeout(resolve, 50));

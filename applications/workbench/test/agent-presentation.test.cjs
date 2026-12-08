@@ -31,3 +31,8 @@ test('CLI on demand, disabled and absent clients remain distinct', () => {
   assert.equal(describe({ ...installed, installed: false }, info, { state: 'ready' }).label, '未安装');
   assert.equal(describe({ ...installed, installationKnown: false }, info, { state: 'ready' }).label, '检查中');
 });
+
+test('main auto-connected catalog without legacy enabled flag remains sendable', () => {
+  const { enabled, ...current } = installed;
+  assert.equal(describe(current, info, { state: 'ready' }).canSend, true);
+});

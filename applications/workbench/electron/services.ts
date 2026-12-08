@@ -130,6 +130,14 @@ export function startAgentLink(
       options.onBindingChanged?.(handle.state);
       return;
     }
+    const agents = line.match(/^workbench-agents:(\[.*\])$/);
+    if (agents) {
+      try {
+        handle.state.agents = JSON.parse(agents[1]);
+        options.onBindingChanged?.(handle.state);
+      } catch { /* Ignore malformed service output. */ }
+      return;
+    }
     const binding = line.match(/workbench-binding:(\{.*\})/);
     if (binding) {
       try {

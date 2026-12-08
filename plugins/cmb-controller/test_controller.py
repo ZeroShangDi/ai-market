@@ -61,6 +61,22 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         self.assertTrue(self.sessions.toggle_client.call_args.args[0]['initializeDesktop'])
 
+    def test_codex_desktop_uses_guarded_startup(self):
+        with self.call({'action': 'enable', 'provider': 'codex', 'body': {'enabled': True}}) as response:
+            self.assertEqual(response.status, 200)
+        self.sessions.toggle_client.assert_called_once_with({'provider': 'codex', 'enabled': True}, startup=True)
+
+    def test_codex_desktop_explicit_initialization_requires_confirmation(self):
+        body = {'requestId': '9013e272-9587-4f51-9c58-2214fd5bd8c2', 'confirmed': True, 'tasksConfirmed': False}
+        with self.assertRaises(urllib.error.HTTPError):
+            self.call({'action': 'initialize-desktop', 'provider': 'codex', 'body': body})
+        self.sessions.toggle_client.assert_not_called()
+        body['tasksConfirmed'] = True
+        with self.call({'action': 'initialize-desktop', 'provider': 'codex', 'body': body}) as response:
+            self.assertEqual(response.status, 200)
+        self.sessions.toggle_client.assert_called_once_with(
+            {'provider': 'codex', 'enabled': True, 'initializeDesktop': True, **body})
+
     def test_cli_readiness_does_not_claim_desktop_connection(self):
         self.sessions.clients.return_value = {'clients': [
             {'id': 'claude', 'installed': True, 'configured': True, 'connected': False, 'running': True, 'enabled': True},
@@ -101,6 +117,64 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(result['prepared'])
         bridge.activate.assert_called_once_with('test-session')
         bridge.send.assert_not_called()
+
+    def test_claude_cli_prepares_a_cold_session_without_sending(self):
+        self.sessions.adapters['claude'].cli.contains.return_value = True
+        self.sessions.call.side_effect = [{'capabilities': {'send': False, 'resume': True}}, {'status': 'ready'}]
+        with self.call({'action': 'session.prepare', 'agentId': 'claude-cli', 'sessionId': 'old-session'}) as response:
+            self.assertTrue(json.load(response)['prepared'])
+        self.assertEqual([call.args[1] for call in self.sessions.call.call_args_list], ['detail', 'resume'])
+        self.assertEqual(self.sessions.call.call_args.args[2], 'old-session')
+
+    def test_claude_cli_reports_permission_without_exposing_tool_input(self):
+        self.sessions.adapters['claude'].cli.contains.return_value = True
+        self.sessions.call.return_value = {'session': {'requests': [
+            {'tool': 'Bash', 'needsInput': False, 'input': {'command': 'private-command'}}]}}
+        with self.call({'action': 'session.read', 'agentId': 'claude-cli', 'sessionId': 'pending'}) as response:
+            view = json.load(response)
+        self.assertTrue(view['waitingForInput'])
+        self.assertIn('Bash', view['inputReason'])
+        self.assertNotIn('private-command', json.dumps(view))
+
+    def test_codex_command_decision_is_bound_to_the_native_pending_request(self):
+        bridge, _ = self.desktop.local_services.return_value
+        bridge.store.get.return_value = {'origin': 'cli'}
+        bridge.view.return_value = {'requests': [{'id': 42, 'method': 'item/commandExecution/requestApproval',
+            'supported': True, 'params': {'command': 'printf test', 'availableDecisions': ['accept', 'decline']}}]}
+        bridge.respond.return_value = {'status': 'accepted'}
+        with self.call({'action': 'session.read', 'agentId': 'codex-cli', 'sessionId': 'bound'}) as response:
+            view = json.load(response)
+        self.assertEqual(view['pendingInput']['reason'], 'printf test')
+        with self.assertRaises(urllib.error.HTTPError):
+            self.call({'action': 'session.respond', 'agentId': 'codex-cli', 'sessionId': 'bound',
+                       'body': {'requestId': '43', 'decision': 'accept'}})
+        bridge.respond.assert_not_called()
+        with self.call({'action': 'session.respond', 'agentId': 'codex-cli', 'sessionId': 'bound',
+                       'body': {'requestId': '42', 'decision': 'decline'}}) as response:
+            self.assertEqual(response.status, 200)
+        bridge.respond.assert_called_once_with('bound', 42, {'decision': 'decline'})
+
+    def test_claude_cli_answers_are_forwarded_to_the_original_session(self):
+        self.sessions.adapters['claude'].cli.contains.return_value = True
+        self.sessions.call.side_effect = [
+            {'session': {'requests': [{'id': 'question-1', 'tool': 'AskUserQuestion', 'needsInput': True,
+                                       'input': {'questions': [{'question': 'Which option?'}]}}]}},
+            {'status': 'accepted'}]
+        with self.call({'action': 'session.respond', 'agentId': 'claude-cli', 'sessionId': 'bound',
+                       'body': {'operationId': 'operation', 'requestId': 'question-1',
+                                'answers': {'Which option?': ['A']}}}) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.sessions.call.call_args.args, ('claude', 'respond', 'bound', {
+            'id': 'operation', 'requestId': 'question-1', 'decision': 'accept',
+            'answers': {'Which option?': {'answers': ['A']}}}))
+
+    def test_completed_turn_without_text_does_not_return_the_previous_reply(self):
+        bridge, _ = self.desktop.local_services.return_value
+        bridge.view.return_value = {'turns': [
+            {'id': 'turn-1', 'status': 'completed', 'messages': [{'id': 'old', 'role': 'assistant', 'text': 'old answer'}]},
+            {'id': 'turn-2', 'status': 'completed', 'messages': [{'id': 'new', 'role': 'user', 'text': 'new question'}]}]}
+        with self.call({'action': 'session.read', 'agentId': 'codex-cli', 'sessionId': 'saved'}) as response:
+            self.assertEqual(json.load(response)['answer'], {'text': '', 'fingerprint': 'turn-2', 'complete': True, 'failed': False})
 
     def test_active_gateway_is_not_given_a_second_session_owner(self):
         with patch.object(controller, 'read_record', return_value={'pid': 1}):

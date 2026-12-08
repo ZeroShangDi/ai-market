@@ -65,6 +65,7 @@ import { closeVoice, controlVoice, openInlineVoice, openInlineVoiceLan, supports
 import { saveCallRecord } from '@/modules/call-history';
 import { AgentLinkError, findBinding, requestVoiceSession, type AgentLinkBinding } from '@/services/agent-link';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
+import { logger } from '@/services/logger';
 
 const peerName = ref('研究 Agent');
 const incoming = ref(false);
@@ -114,11 +115,11 @@ onLoad(async (options = {}) => {
   try {
     await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
     if (ended) return;
-    let lanHost = '';
+    let preferLan = false;
     // #ifndef H5
-    if (supportsInlineVoiceLan()) lanHost = privateIPv4(binding.baseUrl);
+    preferLan = supportsInlineVoiceLan();
     // #endif
-    await dial(binding, lanHost);
+    await dial(binding, preferLan);
   } catch {
     if (!ended) failCall('无法使用手机麦克风，请检查权限');
   }
@@ -134,20 +135,24 @@ function privateIPv4(baseUrl: string): string {
     ? host : '';
 }
 
-async function dial(binding: AgentLinkBinding, lanHost: string) {
+async function dial(binding: AgentLinkBinding, preferLan: boolean) {
   const current = ++attempt;
   try {
-    const session = await requestVoiceSession(binding, Boolean(lanHost));
+    const session = await requestVoiceSession(binding, preferLan);
     if (ended || current !== attempt) return;
     const port = session.lanPort ?? 0;
+    const lanHost = preferLan ? privateIPv4(session.lanBaseUrl || binding.lanBaseUrl || binding.baseUrl) : '';
     const lanPort = lanHost && Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+    const transport = lanPort ? 'lan' : 'public';
+    logger.info('voice-call', 'connection_attempt', { callId, transport });
     const failed = () => {
       if (ended || current !== attempt) return;
+      logger.warn('voice-call', 'connection_failed', { callId, transport });
       if (lanPort && !connectedAt) {
         clearTimeout(connectionTimer);
         attempt++;
         closeVoice();
-        void dial(binding, '');
+        void dial(binding, false);
       } else {
         failCall('语音连接失败，请检查电脑语音服务和网络');
       }
@@ -186,6 +191,7 @@ async function dial(binding: AgentLinkBinding, lanHost: string) {
     // #endif
   } catch (error) {
     if (!ended && current === attempt) {
+      logger.warn('voice-call', 'session_request_failed', { callId, status: error instanceof AgentLinkError ? error.status : undefined });
       failCall(error instanceof AgentLinkError && error.status === 503 ? '电脑语音服务未就绪' : '语音连接失败，请检查电脑和网络');
     }
   }

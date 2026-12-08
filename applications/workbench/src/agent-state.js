@@ -5,7 +5,7 @@
     const result = { installed: agent.installed, running: Boolean(agent.running), configured: Boolean(agent.configured), connected: false, canSend: false, tone: 'warn', label: '检查中', detail: '正在检查 Agent 连接' };
     if (!agent.id || !agent.installationKnown) return result;
     if (!agent.installed) return { ...result, tone: 'off', label: '未安装', detail: '请先安装客户端' };
-    if (!agent.enabled) return { ...result, tone: 'off', label: '已停用', detail: '在 Agent 详情启用后可发送' };
+    if (agent.enabled === false) return { ...result, tone: 'off', label: '已停用', detail: '在 Agent 详情启用后可发送' };
     if (info.link?.status !== 'running' || info.hub?.status !== 'running') return { ...result, label: '服务未就绪', detail: '请在服务详情检查本地消息服务' };
     if (agent.checking) return result;
     if (runtime?.state === 'error') return { ...result, tone: 'bad', label: '连接异常', detail: agent.connectHint || '控制器连接异常，请在 Agent 详情检查' };

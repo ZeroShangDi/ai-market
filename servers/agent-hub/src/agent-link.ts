@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { AgentControlError, type AgentPrompt, type AgentPromptResponse } from './agent-control.js';
 
 export interface IncomingAttachment {
   id: string;
@@ -98,13 +99,17 @@ export class AgentLinkClient {
     this.accepted.set(message.id, { id: message.id, seq: message.seq, ...(message.agent ? { agent: message.agent } : {}) });
     try { this.saveCursor(); }
     catch (error) { this.cursor = previous; this.accepted.delete(message.id); throw error; }
+    let interrupted = false;
     let task: Promise<void>;
     task = Promise.resolve().then(() => this.onMessage(message)).catch(error => {
+      interrupted = this.stopped;
       this.log('error', `message handler failed: ${(error as Error).message}`);
     }).finally(() => {
       this.tasks.delete(task);
-      this.accepted.delete(message.id);
-      try { this.saveCursor(); } catch { this.log('warn', 'message completion checkpoint failed; interrupted work will not be replayed'); }
+      if (!interrupted) {
+        this.accepted.delete(message.id);
+        try { this.saveCursor(); } catch { this.log('warn', 'message completion checkpoint failed; interrupted work will not be replayed'); }
+      }
     });
     this.tasks.add(task);
   }
@@ -167,14 +172,14 @@ export class AgentLinkClient {
   }
 
   /** 同步这台桌面可接入的 Agent 列表；手机下一次轮询即可看到。 */
-  async setAgents(agents: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>): Promise<void> {
+  async setAgents(agents: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>, managed = false): Promise<void> {
     const response = await fetch(`${this.baseUrl}/api/host/agents`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.hostToken}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ agents })
+      body: JSON.stringify({ agents, managed }), signal: AbortSignal.timeout(5000)
     });
     if (!response.ok) throw new Error(`setAgents failed ${response.status}`);
   }
@@ -185,6 +190,27 @@ export class AgentLinkClient {
       body: JSON.stringify({ ids }), signal: AbortSignal.timeout(3000)
     });
     if (!response.ok) throw new Error(`read receipt ${response.status}`);
+  }
+
+  async requestPrompt(agent: string, prompt: AgentPrompt, signal: AbortSignal): Promise<AgentPromptResponse> {
+    const { id: _nativeId, kind, ...display } = prompt;
+    const response = await fetch(`${this.baseUrl}/api/host/${kind}`, {
+      method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...display, agent, managed: true }), signal
+    });
+    if (!response.ok) throw new AgentControlError('手机暂时无法接收确认，请在原会话处理', 'NEEDS_USER_INPUT');
+    const result = await response.json() as {
+      decision?: string;
+      result?: { answers?: Array<{ id: string; selected: string[]; custom?: string }> };
+    };
+    if (kind === 'approval' && (result.decision === 'allow' || result.decision === 'deny')) {
+      return { decision: result.decision === 'allow' ? 'accept' : 'decline' };
+    }
+    if (kind === 'question' && Array.isArray(result.result?.answers)) {
+      return { answers: Object.fromEntries(result.result.answers.map(row =>
+        [row.id, [...row.selected, ...(row.custom?.trim() ? [row.custom.trim()] : [])]])) };
+    }
+    throw new AgentControlError('未收到用户的有效答复', 'NEEDS_USER_INPUT');
   }
 
   async setActivity(agent: string | undefined, state: 'thinking' | 'idle'): Promise<void> {

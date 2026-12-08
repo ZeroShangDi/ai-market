@@ -1,13 +1,13 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
 import { startAgentLink, startHub, startVoice, type HubHandle, type LinkHandle, type VoiceHandle } from './services';
 import { loadSettings, publicSettings, saveSettings, type WorkbenchSettings } from './settings';
-import { enabledAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
+import { installedAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
 import { characterActions, listCharacters, readCharacter, saveCharacter, seedCharacters } from './characters';
 import { connectorPrompt } from './plugins';
 import { startController } from './controller';
@@ -40,6 +40,12 @@ function resolveVoicePublicUrl(): string {
   } catch {
     // Tailscale is optional for LAN-only chat.
   }
+  try {
+    const certPath = process.env.VOICE_TLS_CERT || path.join(repoRoot, 'servers', 'voice', '.local', 'cert.pem');
+    const cert = new X509Certificate(fs.readFileSync(certPath));
+    const host = /(?:^|, )DNS:([a-z\d.-]+)(?:$|, )/i.exec(cert.subjectAltName || '')?.[1];
+    if (host) return `https://${host}:${port}`;
+  } catch { /* The local voice service reports missing TLS configuration. */ }
   return `https://${os.hostname()}:${port}`;
 }
 
@@ -97,11 +103,7 @@ async function startAll(): Promise<void> {
       for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:info-changed', info());
     });
     try {
-      await controller.call('scan');
-      for (const agent of listAgents(settings).filter(item => item.installed)) {
-        try { await controller.call('enable', agent.entry, { enabled: true }); }
-        catch (error) { controller.setError(error, agent.entry); }
-      }
+      await discoverAgents();
     } catch (error) { controller.setError(error); }
     ensureWorkspaces(settings);
     const hubToken = randomBytes(24).toString('base64url');
@@ -117,12 +119,17 @@ async function startAll(): Promise<void> {
       repoRoot,
       { url: voicePublicUrl, token: voice?.token, localPort: voice?.localPort },
       {
-        onBindingChanged: (state) => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:link-changed', state); },
+        onBindingChanged: (state) => {
+          for (const window of BrowserWindow.getAllWindows()) {
+            window.webContents.send('workbench:link-changed', state);
+            window.webContents.send('workbench:info-changed', info());
+          }
+        },
         port: settings.network.port,
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
         desktopName: settings.desktopName,
-        agents: enabledAgents(settings).map((agent) => ({ id: agent.id, name: agent.name, icon: agent.icon, kind: agent.kind, state: agent.connected && agent.available ? 'ready' : 'stopped' }))
+        agents: installedAgents(settings).map((agent) => ({ id: agent.id, name: agent.name, icon: agent.icon, kind: agent.kind, state: 'stopped' }))
       }
     );
     debug('link spawned');
@@ -148,6 +155,17 @@ async function startAll(): Promise<void> {
   return starting;
 }
 
+async function discoverAgents(): Promise<void> {
+  const current = controller;
+  if (!current) throw new Error(startFailure || '控制器正在启动');
+  await current.call('scan');
+  for (const agent of installedAgents(settings)) {
+    if (agent.connected || !agent.autoConnect) continue;
+    try { await current.call('enable', agent.entry, { enabled: true }); }
+    catch (error) { current.setError(error, agent.entry); }
+  }
+}
+
 async function stopAll(): Promise<void> {
   const handles = [hub, link, voice, controller];
   hub = null; link = null; voice = null; controller = null;
@@ -168,17 +186,18 @@ function agentViews() {
     const runtime = link?.state.agents?.find((item) => item.id === agent.id);
     const snapshot = controller?.snapshot();
     const client = snapshot?.clients.find(item => item.id === agent.entry);
-    const connected = Boolean(client?.connected && !snapshot?.error);
-    const detail = startFailure || snapshot?.error || snapshot?.errors.get(agent.entry) || client?.reason || '正在检测 CMB 控制器';
+    const connected = link?.state.status === 'running' && hub?.state.status === 'running' && runtime?.state === 'ready';
+    const detail = startFailure || snapshot?.error || snapshot?.errors.get(agent.entry) || client?.reason ||
+      (client?.available ? '正在同步手机好友' : '正在检测 CMB 控制器');
     return {
       ...agent,
       installed: client?.installed ?? agent.installed,
-      connectable: connected,
       configured: Boolean(client?.configured),
-      connected, checking: Boolean(client?.checking), running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
-      connectHint: client?.available && !snapshot?.error ? '' : detail,
+      connected, checking: Boolean(client?.checking || !client),
+      running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
+      connectHint: connected ? '' : detail,
       runtime: runtime ? { state: runtime.state } : null,
-      connector: { installed: Boolean(client?.configured), connected, hostReady: connected, version: null, detail }
+      connector: { connected, detail }
     };
   });
 }
@@ -361,12 +380,40 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('workbench:info', () => info());
   ipcMain.handle('workbench:agents:refresh', async () => {
-    if (!controller) throw new Error(startFailure || '控制器正在启动');
-    await controller.call('scan');
-    for (const agent of listAgents(settings).filter(item => item.installed)) {
-      try { await controller.call('enable', agent.entry, { enabled: true }); }
-      catch (error) { controller.setError(error, agent.entry); }
+    await discoverAgents();
+    ensureWorkspaces(settings);
+    await syncAgents();
+    return info();
+  });
+  ipcMain.handle('workbench:agent:connect', async (_event, id: string) => {
+    const agent = installedAgents(settings).find(item => item.id === id);
+    const current = controller;
+    if (!agent || !current) throw new Error('找不到已安装的 Agent');
+    if (agent.entry === 'codex') {
+      await current.call('clients');
+      const client = current.snapshot().clients.find(item => item.id === agent.entry);
+      if (client?.connected || client?.checking) return info();
+      if (client?.canInitializeDesktop) {
+        const { response } = await dialog.showMessageBox({
+          type: 'warning',
+          buttons: ['取消', '确认初始化'],
+          defaultId: 0,
+          cancelId: 0,
+          message: '初始化 Codex 桌面连接？',
+          detail: client.confirmTaskState
+            ? '部分任务状态无法自动核验。请先在 Codex 确认任务已结束。继续会正常重启 Codex，可能中断运行中的任务或待确认操作。'
+            : '请先确认所有 Codex 桌面任务已结束。初始化会正常重启 Codex，保留账号和聊天记录。'
+        });
+        if (response !== 1 || controller !== current) return info();
+        await current.call('initialize-desktop', agent.entry, {
+          requestId: randomUUID(),
+          confirmed: true, tasksConfirmed: true,
+          ...(client.confirmTaskState ? { acknowledgeUnavailable: true } : {})
+        });
+        return info();
+      }
     }
+    await current.call('enable', agent.entry, { enabled: true });
     ensureWorkspaces(settings);
     await syncAgents();
     return info();

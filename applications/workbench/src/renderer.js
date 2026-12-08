@@ -171,10 +171,8 @@ function agentBadges(agent) {
 
 function agentCard(agent) {
   const actions = [`<button class="btn small" data-act="agent-detail" data-id="${esc(agent.id)}">详情</button>`, `<button class="btn small ghost" data-act="agent-test" data-id="${esc(agent.id)}">测试</button>`];
-  if (agent.installed) actions.push(agent.enabled
-    ? `<button class="btn small ghost" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="0">停用</button>`
-    : `<button class="btn small primary" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="1">启用</button>`);
-  return `<article class="agent-card ${agent.enabled && agent.installed ? '' : 'off'}">
+  if (agent.installed && !agent.connected) actions.push(`<button class="btn small primary" data-act="agent-connect" data-id="${esc(agent.id)}">连接</button>`);
+  return `<article class="agent-card ${agent.connected ? '' : 'off'}">
     <div class="agent-head">
       ${avatarHtml(agent)}
       <div class="agent-identity"><div class="agent-name">${esc(agent.name)}</div><div class="agent-badges">${agentBadges(agent)}</div></div>
@@ -459,7 +457,7 @@ function agentStatusRows(agent) {
     <div class="kv"><span>运行</span><b>${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</b></div>
     <div class="kv"><span>连接</span><div><b>${esc(view.label)}</b><span class="status-reason">${esc(view.detail)}</span></div></div>
     <div class="kv"><span>发送</span><b>${view.canSend ? '可发送' : '不可发送'}</b></div>
-    <div class="kv"><span>启用</span><b>${agent.enabled ? '已启用' : '已停用'}</b></div>`;
+`;
 }
 
 /* ---------------- drawer ---------------- */
@@ -673,12 +671,9 @@ const actions = {
     toast('已断开');
   },
   'agent-detail': (el) => openAgentDrawer(el.dataset.id),
-  'agent-toggle': async (el) => {
-    const on = el.dataset.on === '1';
-    await api.updateAgent(el.dataset.id, { enabled: on });
-    state.info = await api.info();
+  'agent-connect': async (el) => {
+    state.info = await api.connectAgent(el.dataset.id);
     renderAll();
-    toast(on ? '已启用' : '已停用');
   },
   'agent-save': async (el) => {
     const id = el.dataset.id;

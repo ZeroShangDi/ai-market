@@ -84,7 +84,7 @@ function showApproval(binding: AgentLinkBinding, message: RemoteMessage) {
   openPrompt({
     id: approvalId,
     kind: 'approval',
-    title: '需要批准',
+    title: `${binding.name} · ${message.title || '需要批准'}`,
     detail: reason.length > 300 ? `${reason.slice(0, 300)}…` : reason,
     submit: async ({ decision }) => {
       try {
@@ -104,7 +104,7 @@ function showQuestion(binding: AgentLinkBinding, message: RemoteMessage) {
   openPrompt({
     id: requestId,
     kind: questions.some((item) => item.options && item.options.length) ? 'choice' : 'input',
-    title: message.title || '需要你确认',
+    title: `${binding.name} · ${message.title || '需要你确认'}`,
     questions,
     submit: async ({ answers }) => {
       try {

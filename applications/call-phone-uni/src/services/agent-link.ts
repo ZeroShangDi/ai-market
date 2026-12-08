@@ -525,7 +525,7 @@ export async function uploadAttachment(
 export async function requestVoiceSession(
   binding: AgentLinkBinding,
   preferLan = false
-): Promise<{ ticket: string; url: string; lanPort?: number }> {
+): Promise<{ ticket: string; url: string; lanPort?: number; lanBaseUrl?: string }> {
   return bindingRequest(binding, '/api/voice/session', {
     method: 'POST', data: { agent: binding.agentId, ...(preferLan ? { transport: 'lan' } : {}) }, timeout: 15000
   });

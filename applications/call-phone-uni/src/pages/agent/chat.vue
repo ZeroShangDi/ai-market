@@ -310,20 +310,21 @@ async function refreshStatus() {
   try {
     const status = await fetchLinkStatus(binding);
     if (remote.value?.agentId !== binding.agentId || remote.value?.baseUrl !== binding.baseUrl) return;
-    peer.value.status = bindingConnection(binding);
+    const agent = status.agents?.find(item => item.id === binding.agentId);
+    const available = !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
+    peer.value.status = available ? bindingConnection(binding) : 'offline';
     if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
       const page = await fetchMessages(binding, 0);
       applyReadReceipts(messages.value, page.messages);
     }
-    thinking.value = isThinking(status.activityByAgent?.[binding.agentId]);
-    const agent = status.agents?.find(item => item.id === binding.agentId);
+    thinking.value = available && isThinking(status.activityByAgent?.[binding.agentId]);
     if (agent) {
       binding.name = agent.name || binding.name;
       binding.icon = agent.icon || '';
       updateBinding(binding.agentId, { name: binding.name, icon: binding.icon }, binding.baseUrl);
       peer.value.name = binding.name;
     }
-    peer.value.avatar = agentAvatar(binding, true);
+    peer.value.avatar = agentAvatar(binding, available);
   } catch {
     peer.value.status = 'offline';
     peer.value.avatar = agentAvatar(binding, false);

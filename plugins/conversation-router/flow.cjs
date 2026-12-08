@@ -52,7 +52,7 @@ async function routeMode(mode, turn, hasLlm, automatic) {
   }
   return automatic();
 }
-async function run({ turn, route, direct, agent, notify, onAccepted, onText, signal, mode = 'auto' }) {
+async function run({ turn, route, direct, agent, notify, onAccepted, onPrompt, onText, signal, mode = 'auto' }) {
   mode = normalizeMode(mode, direct?.name !== 'unconfigured');
   // Enforce the configured mode again at execution, including legacy callers without a router.
   if (mode === 'agent') route = await routeMode(mode, turn, false);
@@ -66,7 +66,7 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
   if (route?.target === 'agent') {
     if (!agent) throw new Error('桌面 Agent 尚未就绪，无法执行这次查询或任务');
     if (notify && !turn.fromVoice) await notify('收到，正在交给桌面 Agent 处理…');
-    const raw = await agent.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask, onAccepted });
+    const raw = await agent.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask, onAccepted, onPrompt, signal });
     // Older adapters can confirm only on a successful completed result.
     await onAccepted?.();
     let text = raw;
@@ -74,7 +74,7 @@ async function run({ turn, route, direct, agent, notify, onAccepted, onText, sig
     if (mode !== 'agent' && direct?.summarize) { try { text = await direct.summarize(raw, summaryPrompt); } catch {} }
     return { text, backend: agent.name, target: 'agent' };
   }
-  const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted, onText, signal });
+  const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, onAccepted, onPrompt, onText, signal });
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };
 }
