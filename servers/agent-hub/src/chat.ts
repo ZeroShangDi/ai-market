@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { AgentLinkClient, IncomingMessage, ReplySource } from './agent-link.js';
-import type { DialogueAttachment } from './dialogue.js';
+import type { DialogueAttachment, CallHistory } from './dialogue.js';
 import type { AgentRegistry } from './agents.js';
 import type { VoiceTranscriber } from './voice.js';
 import type { ConversationMode, TurnRouter, TurnKind } from './routing/index.js';
@@ -44,10 +45,49 @@ export class ChatService {
     return this.router ? this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
   }
 
-  async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal): Promise<string> {
-    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [] };
+  async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history: CallHistory = []): Promise<string> {
+    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], history: callId ? history : [] };
     const entry = this.agents.get(agentId);
     const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
+    signal?.throwIfAborted();
+    if (route?.target === 'agent' && this.link && entry.agent && typeof callId === 'string' && callId) {
+      const plugin = loadConversationPlugin();
+      const speak = async (value: string, noticeId = randomUUID()) => {
+        try { await this.transcriber?.speak?.(callId, cleanForSpeech(value), noticeId); }
+        catch { /* The paired conversation remains available after hangup. */ }
+      };
+      const link = this.link;
+      let acknowledged = false;
+      let acknowledge!: (value: string) => void;
+      const receipt = new Promise<string>(resolve => { acknowledge = resolve; });
+      const work = plugin.run({
+        turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
+        signal: this.lifetime.signal,
+        notify: async value => {
+          acknowledged = true;
+          acknowledge(cleanForSpeech(value));
+        },
+        onPrompt: (prompt, cancel) => {
+          const id = randomUUID();
+          void speak(plugin.promptSpeech(prompt), id);
+          return link.requestPrompt(entry.id, prompt, cancel).finally(() => {
+            void this.transcriber?.withdraw?.(callId, id).catch(() => {});
+          });
+        }
+      });
+      const deliver = async (value: string) => {
+        await Promise.all([acknowledged && speak(value), this.reply(value, {
+          target: 'agent', backend: entry.agent!.name, reason: route.reason
+        }, entry.id)]);
+      };
+      void work.then(result => deliver(result.text), error => {
+        const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
+        const value = '这次任务没能正常返回结果。' + detail;
+        acknowledge(value);
+        return deliver(value);
+      }).catch(() => console.warn('task_delivery_failed'));
+      return receipt;
+    }
     let pending = '', spoken = 0;
     const emit = async (value: string) => {
       const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
@@ -61,7 +101,7 @@ export class ChatService {
       if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
     } : undefined;
     const result = await loadConversationPlugin().run({
-      turn: { text, fromVoice: true, attachments: [] }, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
+      turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
       onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
       onText: receive, signal
     });

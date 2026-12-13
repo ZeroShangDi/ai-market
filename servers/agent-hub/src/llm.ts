@@ -70,7 +70,7 @@ export class LlmClient {
     }
   }
 
-  async complete(messages: ChatTurn[], onAccepted?: () => Promise<void>): Promise<string> {
+  async complete(messages: ChatTurn[], onAccepted?: () => Promise<void>, signal?: AbortSignal): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -81,7 +81,7 @@ export class LlmClient {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ model: this.model, messages, max_tokens: 800, stream: false, ...this.providerOptions() }),
-        signal: controller.signal
+        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
       });
       if (!response.ok) throw new Error(`llm ${response.status}: ${(await response.text()).slice(0, 300)}`);
       // A successful backend response confirms acceptance; routing/classification never supplies this hook.
