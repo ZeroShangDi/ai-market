@@ -84,9 +84,10 @@ export interface RemoteMessage {
   reason?: string;
   status?: string;
   questions?: PromptQuestion[];
+  answers?: PromptAnswer[];
   attachments?: AgentAttachment[];
   /** 宿主回复的路由来源，旧服务端没有该字段 */
-  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string };
+  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted' };
 }
 
 interface MessagePage {

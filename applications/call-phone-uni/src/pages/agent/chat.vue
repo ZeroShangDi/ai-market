@@ -37,6 +37,11 @@
       </view>
     </view>
 
+    <view v-if="pendingQuestions.length" class="todo-strip" role="button" @tap="jumpQuestion">
+      <text class="todo-count">待回答 {{ pendingQuestions.length }}</text>
+      <text class="todo-title">{{ pendingQuestions[0].text }}</text>
+      <AppIcon name="chevron-right" :size="15" color="#3156bf" />
+    </view>
     <scroll-view
       class="messages"
       scroll-y
@@ -48,10 +53,11 @@
       @scroll="onMessagesScroll"
       @scrolltolower="onScrollToLower"
     >
-      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`">
+      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
         <ChatMessage
           :message="message"
           :peer="peer"
+          @question="openQuestion"
           @longpress="onLongPress"
           @preview="previewImage"
           @play-voice="playVoice"
@@ -73,7 +79,7 @@
             v-if="!voiceMode"
             v-model="draft"
             class="input"
-            :maxlength="500"
+            :maxlength="4000"
             :auto-height="true"
             :show-confirm-bar="false"
             :cursor-spacing="16"
@@ -123,7 +129,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onUnmounted, ref } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
@@ -133,6 +139,9 @@ import ChatEmojiPanel from '@/components/chat/ChatEmojiPanel.vue';
 import ChatMorePanel from '@/components/chat/ChatMorePanel.vue';
 import ChatVoiceOverlay from '@/components/chat/ChatVoiceOverlay.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
+import { showQuestion } from '@/services/approval-watcher';
+import { promptState } from '@/services/prompt-store';
+import { questionTitle, reconcileInteractions } from '@/modules/chat-interactions';
 import { agentAvatar } from '@/modules/agent-avatar';
 import { applyReadReceipts } from '@/modules/read-receipts';
 import { loadCallRecords, callRecordText } from '@/modules/call-history';
@@ -172,6 +181,41 @@ const draft = ref('');
 const voiceMode = ref(false);
 const panel = ref('');
 const anchor = ref('');
+const pendingQuestions = computed(() => messages.value.filter(item => item.question?.status === 'pending'));
+const highlighted = ref('');
+let highlightTimer: ReturnType<typeof setTimeout>;
+
+function jumpQuestion() {
+  const pending = pendingQuestions.value;
+  const jump = (item: ChatMessageItem) => {
+    clearTimeout(bottomTimer);
+    clearTimeout(highlightTimer);
+    stickToBottom = false;
+    anchor.value = '';
+    highlighted.value = item.id;
+    nextTick(() => { anchor.value = 'msg-' + item.id; });
+    highlightTimer = setTimeout(() => { highlighted.value = ''; }, 1800);
+  };
+  if (pending.length === 1) jump(pending[0]);
+  else if (pending.length) uni.showActionSheet({
+    itemList: pending.map(item => (item.text || '待回答').slice(0, 30)),
+    success: ({ tapIndex }) => jump(pending[tapIndex])
+  });
+}
+
+function openQuestion(item: ChatMessageItem) {
+  if (!remote.value || !item.question || promptState.current) return;
+  showQuestion(remote.value, item.question, text => {
+    voiceMode.value = false;
+    if (text.length + draft.value.length + 1 > 4000) {
+      uni.showToast({ title: '引用过长，请手动补充回答', icon: 'none' });
+      return;
+    }
+    draft.value = [text, draft.value].filter(Boolean).join('\n');
+    scrollToBottom();
+  });
+}
+
 const recording = ref(false);
 const recordSeconds = ref(0);
 const holding = ref(false);
@@ -279,6 +323,7 @@ onHide(() => {
 });
 
 onUnmounted(() => {
+  clearTimeout(highlightTimer);
   if (keyboardHandler) (uni as any).offKeyboardHeightChange?.(keyboardHandler);
   clearTimeout(keyboardTimer);
   clearTimeout(bottomTimer);
@@ -337,14 +382,14 @@ async function refreshStatus() {
 }
 
 function isChatRow(row: RemoteMessage) {
-  return !row.type || row.type === 'text' || row.type === 'image' || row.type === 'audio' || row.type === 'file';
+  return (row.type === 'question' && !!row.requestId) || !row.type || row.type === 'text' || row.type === 'image' || row.type === 'audio' || row.type === 'file';
 }
 
 function toOrigin(row: RemoteMessage): MessageOrigin | undefined {
   if (row.direction !== 'out' || !row.source) return undefined;
   const target = row.source.target === 'agent' ? 'agent' : row.source.target === 'direct' ? 'direct' : undefined;
   if (!target) return undefined;
-  return { target, backend: row.source.backend, reason: row.source.reason };
+  return { ...row.source, target };
 }
 
 function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatMessageItem[] {
@@ -358,6 +403,7 @@ function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatM
       read: row.read === true,
       ...(origin ? { origin } : {})
     } as ChatMessageItem;
+    if (row.type === 'question') return { ...base, type: 'question', question: row, text: questionTitle(row) };
     if (row.type === 'image' && attachment) {
       return { ...base, type: 'image', src: fileUrl(binding, attachment.id) };
     }
@@ -383,6 +429,7 @@ async function loadRemote() {
     const rows = allRows.filter(isChatRow);
     if (rows.length) {
       messages.value = [{ id: 'remote-time', type: 'time', time: rows[0].at }, ...toChatMessages(rows, binding)];
+      reconcileInteractions(messages.value, allRows);
       const last = rows[rows.length - 1];
       updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at, unread: 0 }, binding.baseUrl);
     } else {
@@ -447,7 +494,7 @@ async function pollRemote() {
     const incoming = page.messages || [];
     const known = new Set(messages.value.map((item) => item.id));
     const rows = incoming.filter(
-      (item) => item.direction === 'out' && !known.has(item.id)
+      (item) => item.direction === 'out' && isChatRow(item) && !known.has(item.id)
     );
     if (rows.length) {
       for (const message of toChatMessages(rows, binding)) messages.value.push(message);
@@ -456,6 +503,10 @@ async function pollRemote() {
       void refreshStatus();
       if (stickToBottom) scrollToBottom();
     }
+    reconcileInteractions(messages.value, incoming);
+    const record = promptState.current?.record;
+    const matching = record && messages.value.find(item => item.question?.requestId === record.requestId)?.question;
+    if (record && matching && matching.status !== 'pending') Object.assign(record, matching);
   } catch (error) {
     if (!remoteVisible) return;
     peer.value.status = 'offline';
@@ -545,7 +596,6 @@ async function sendText() {
       const result = await sendMessage(binding, text, clientId);
       local.id = result.id;
       activityTimer = setTimeout(() => void refreshStatus(), 400);
-      remoteAfter = Math.max(remoteAfter, result.seq || 0);
       updateBinding(binding.agentId, { lastMessage: text, lastAt: Date.now() }, binding.baseUrl);
       peer.value.status = bindingConnection(binding);
     } catch {
@@ -820,7 +870,6 @@ async function sendRemoteAttachment(path: string, type: 'image' | 'audio' | 'fil
     const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type });
     local.id = result.id;
     activityTimer = setTimeout(() => void refreshStatus(), 400);
-    remoteAfter = Math.max(remoteAfter, result.seq || 0);
     updateBinding(binding.agentId, { lastMessage: type === 'image' ? '[图片]' : type === 'audio' ? '[语音]' : `[文件] ${name}`, lastAt: Date.now() }, binding.baseUrl);
   } catch {
     uni.showToast({ title: '附件发送失败，请检查连接', icon: 'none' });
@@ -838,7 +887,6 @@ async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
     const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio', duration });
     local.id = result.id;
     activityTimer = setTimeout(() => void refreshStatus(), 400);
-    remoteAfter = Math.max(remoteAfter, result.seq || 0);
     updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
   } catch {
     uni.showToast({ title: '语音发送失败，请检查连接', icon: 'none' });
@@ -1053,6 +1101,10 @@ function back() {
 .action:active {
   background: #eef1f6;
 }
+.todo-strip { display: flex; align-items: center; gap: 10px; background: #edf3ff; padding: 11px 16px; font-size: 13px; }
+.todo-count { font-weight: 600; color: #3156bf; }
+.todo-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #364969; }
+.highlighted { background: #dce8ff; }
 .messages {
   flex: 1;
   height: 0;

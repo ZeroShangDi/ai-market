@@ -39,6 +39,7 @@ async function tick() {
       } catch {
         continue;
       }
+      if (promptState.current) return;
       const rows = page.messages || [];
       const approvalResolved = new Set(
         rows.filter((item) => item.type === 'approval-result' && item.approvalId).map((item) => item.approvalId as string)
@@ -97,7 +98,7 @@ function showApproval(binding: AgentLinkBinding, message: RemoteMessage) {
   });
 }
 
-function showQuestion(binding: AgentLinkBinding, message: RemoteMessage) {
+export function showQuestion(binding: AgentLinkBinding, message: RemoteMessage, quote?: (text: string) => void) {
   const requestId = message.requestId as string;
   const questions = (message.questions || []) as PromptQuestion[];
   handled.add(requestId);
@@ -105,12 +106,17 @@ function showQuestion(binding: AgentLinkBinding, message: RemoteMessage) {
     id: requestId,
     kind: questions.some((item) => item.options && item.options.length) ? 'choice' : 'input',
     title: `${binding.name} · ${message.title || '需要你确认'}`,
-    questions,
+    questions, record: message, quote,
     submit: async ({ answers }) => {
       try {
         await answerQuestion(binding, requestId, answers || []);
+        if (message.status === 'pending') {
+          message.status = 'submitted';
+          message.answers = answers;
+        }
       } catch (error) {
-        handled.delete(requestId);
+        if ((error as { code?: string }).code === 'QUESTION_NOT_FOUND') message.status = 'closed';
+        else handled.delete(requestId);
         throw error;
       }
     }
