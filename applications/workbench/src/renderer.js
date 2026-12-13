@@ -15,20 +15,7 @@ const state = {
   voiceEnabled: true
 };
 
-const PAGES = {
-  agents: {
-    title: 'Agent',
-    subtitle: '一台电脑，多个好友。手机扫码后，这里启用的 Agent 会分别出现在手机上。'
-  },
-  characters: {
-    title: '人设',
-    subtitle: ''
-  },
-  settings: {
-    title: '设置',
-    subtitle: '连接、模型、语音和工作目录。'
-  }
-};
+const PAGES = { agents: '连接管理', characters: '角色库', settings: '设置' };
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -70,7 +57,12 @@ function renderAll() {
 }
 
 function renderRail() {
-  $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.page === state.page));
+  $$('.nav-item').forEach((item) => {
+    const active = item.dataset.page === state.page;
+    item.classList.toggle('active', active);
+    if (active) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
   const services = [state.info.link, state.info.hub, state.info.voice].filter(Boolean);
   const running = services.filter((service) => service.status === 'running').length;
   const broken = services.some((service) => service.status === 'error' || service.status === 'missing');
@@ -84,16 +76,13 @@ function renderTopbar() {
   const meta = PAGES[state.page] || PAGES.agents;
   const actions = [];
   if (state.page === 'agents') {
-    actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
-
-  } else if (state.page === 'characters') {
-    // TODO: 新增人物入口。
-  } else {
+    actions.push('<button class="btn refresh" data-act="refresh"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg>刷新</button>');
+  } else if (state.page === 'settings') {
     actions.push('<button class="btn ghost" data-act="diagnose">检测网络</button>');
     actions.push('<button class="btn primary" data-act="save-settings">保存设置</button>');
   }
   $('#topbar').innerHTML = `
-    <div class="title"><h1>${meta.title}</h1><p>${meta.subtitle}</p></div>
+    <div class="title"><h1>${meta}</h1></div>
     <div class="actions">${actions.join('')}</div>`;
 }
 
@@ -119,7 +108,31 @@ function renderPage() {
   const pages = $('#pages');
   if (state.page === 'agents') pages.innerHTML = agentsPage();
   else if (state.page === 'characters') pages.innerHTML = charactersPage();
-  else pages.innerHTML = settingsPage();
+  else {
+    pages.innerHTML = settingsPage();
+    const sections = $$('.settings-grid section');
+    const group = document.createElement('div');
+    group.className = 'preferences';
+    sections.forEach((section, i) => {
+      const button = document.createElement('button');
+      button.textContent = $('h3', section).textContent;
+      button.onclick = () => {
+        state.preference = i;
+        sections.forEach((panel, j) => {
+          panel.hidden = i !== j;
+          group.children[j].setAttribute('aria-pressed', String(i === j));
+        });
+        pages.scrollTop = 0;
+      };
+      group.append(button);
+    });
+    pages.prepend(group);
+    group.children[state.preference || 0].onclick();
+    $$('.field', pages).forEach(field => {
+      const control = $('input, select', field);
+      if (control && $('label', field)) $('label', field).htmlFor = control.id;
+    });
+  }
   pages.classList.toggle('settings-mode', state.page === 'settings');
 }
 
@@ -128,24 +141,35 @@ function renderPage() {
 function agentsPage() {
   const info = state.info;
   const agents = info.agents || [];
-  const cards = agents.map(agentCard).join('');
   const link = info.link || {};
-  const device = link.paired
-    ? `<div class="device">
-        <span class="phone">▤</span>
-        <div style="flex:1">
-          <b>${esc(link.device?.name || '已连接的手机')}</b><span>${link.phoneOnline && link.phoneTransport === 'public' ? '公网' : link.phoneOnline && link.phoneTransport === 'lan' ? '局域网' : '离线'}</span>
-          <span>配对一直保留，重启不用重扫</span>
-        </div>
-        <button class="btn small ghost" data-act="unpair">断开</button>
-      </div>`
-    : `<div class="empty" style="margin-top:14px">还没有连接手机，点击「连接手机」扫码连接。</div>`;
-
   return `
-    <div class="agent-grid">${cards || '<div class="empty">没有可接入的 Agent</div>'}</div>
-    <div class="section-head"><h2>我的手机</h2><div class="actions"><button class="btn primary" data-act="scan">连接手机</button></div></div>
-    ${device}
-  `;
+    <section class="connections">
+      <div class="section-head"><h2>本机 Agent</h2><span>${agents.filter(a => a.connected).length} / ${agents.length} 已连接</span></div>
+      <div class="agent-list">${agents.map(agentRow).join('') || '<div class="empty">没有可接入的 Agent</div>'}</div>
+      <div class="section-head"><h2>手机</h2></div>
+      ${phoneRow(link)}
+    </section>`;
+}
+
+function phoneRow(link) {
+  const online = link.paired && link.phoneOnline;
+  const transport = link.phoneTransport === 'public' ? '公网' : link.phoneTransport === 'lan' ? '局域网' : '在线';
+  return `<div class="device">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M10.5 19h3"/></svg>
+        <div class="agent-identity"><b>${link.paired ? esc(link.device?.name || '已配对手机') : '尚未配对'}</b>
+        <div class="agent-ws">${online ? transport : link.paired ? '已配对 · 离线' : '使用手机 App 扫码连接'}</div></div>
+        ${link.paired ? '<button class="btn ghost" data-act="unpair">断开</button>' : ''}
+        <button class="btn ${link.paired ? '' : 'primary'}" data-act="scan">连接手机</button>
+      </div>`;
+}
+
+function updatePhone() {
+  const row = $('.connections .device');
+  if (!row) return;
+  const template = document.createElement('template');
+  template.innerHTML = phoneRow(state.info.link);
+  const next = template.content.firstElementChild;
+  if (!row.isEqualNode(next)) row.replaceWith(next);
 }
 
 function agentBadges(agent) {
@@ -153,17 +177,20 @@ function agentBadges(agent) {
   return `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${label}</span>`;
 }
 
-function agentCard(agent) {
-  const actions = [`<button class="btn small" data-act="agent-detail" data-id="${esc(agent.id)}">详情</button>`, `<button class="btn small ghost" data-act="agent-test" data-id="${esc(agent.id)}">测试</button>`];
-  if (agent.installed && !agent.connected) actions.push(`<button class="btn small primary" data-act="agent-connect" data-id="${esc(agent.id)}">连接</button>`);
-  return `<article class="agent-card ${agent.connected ? '' : 'off'}">
-    <div class="agent-head">
-      ${avatarHtml(agent)}
-      <div class="agent-identity"><div class="agent-name">${esc(agent.name)}</div><div class="agent-badges">${agentBadges(agent)}</div></div>
-      <span class="agent-surface">${agent.surface === 'cli' ? 'CLI' : 'Desktop'}</span>
+function agentRow(agent) {
+  const id = esc(agent.id);
+  const path = esc(agent.workspace || '默认工作目录');
+  const connect = agent.installed && !agent.connected;
+  return `<article class="agent-row">
+    ${avatarHtml(agent)}
+    <div class="agent-identity"><b>${esc(agent.name)}</b><div class="agent-ws" title="${path}">${path}</div></div>
+    <span class="surface">${agent.surface === 'cli' ? '命令行' : '桌面端'}</span>
+    ${agentBadges(agent)}
+    <div class="agent-actions">
+      ${connect ? `<button class="btn small primary" data-act="agent-connect" data-id="${id}">连接</button>` : ''}
+      <button class="btn small" data-act="agent-test" data-id="${id}">测试</button>
+      <button class="btn small ghost" data-act="agent-detail" data-id="${id}">详情</button>
     </div>
-    <div class="agent-ws" title="${esc(agent.workspace)}">${esc(agent.workspace)}</div>
-    <div class="agent-actions">${actions.join('')}</div>
   </article>`;
 }
 
@@ -276,7 +303,7 @@ function settingsPage() {
           <option value="standard" ${s.permission === 'standard' ? 'selected' : ''}>工作目录内自动</option>
           <option value="full" ${s.permission === 'full' ? 'selected' : ''}>不限制</option>
         </select>
-        <p class="hint">权限由接入层执行，界面只负责传递。</p>
+
       </div>
     </section>
 
@@ -302,9 +329,9 @@ function settingsPage() {
 
     <section class="card-block">
       <h3>语音</h3>
-      <p class="desc">本地识别与合成，不配置就不启用语音。</p>
-      <div class="switch"><div><b>启用语音服务</b><span>启动时托管 voice 进程</span></div>
-        <button class="toggle ${s.voice.enabled ? 'on' : ''}" id="s-voice-toggle" data-act="voice-toggle"></button></div>
+      <p class="desc">选择语音识别和合成方式。</p>
+      <div class="switch"><div><b>启用语音服务</b><span>随工作台启动</span></div>
+        <button class="toggle ${s.voice.enabled ? 'on' : ''}" id="s-voice-toggle" role="switch" aria-label="启用语音服务" aria-checked="${s.voice.enabled}" data-act="voice-toggle"></button></div>
       <div class="field" style="margin-top:12px"><label>语音识别</label>
         <select id="s-voice-stt">
           <option value="local-qwen" ${s.voice.stt === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-ASR</option>
@@ -328,7 +355,7 @@ function settingsPage() {
       <h3>启动</h3>
       <p class="desc">Workbench 常驻托盘，关闭窗口不退出。</p>
       <div class="switch"><div><b>开机启动</b><span>下次启动系统时自动运行</span></div>
-        <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" data-act="launch-toggle"></button></div>
+        <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" role="switch" aria-label="开机启动" aria-checked="${s.ui.launchAtLogin}" data-act="launch-toggle"></button></div>
       <div class="kv"><span>版本</span><b>${esc(state.info.app.version)}</b></div>
       <div class="kv"><span>Electron</span><b>${esc(state.info.app.electron)}</b></div>
     </section>
@@ -374,6 +401,7 @@ async function loadDiagnostics() {
 
 function renderDiag() {
   const bar = $('#diagbar');
+  bar.setAttribute('aria-expanded', String(state.diagOpen));
   const items = state.diagnostics;
   if (!items.length) {
     bar.innerHTML = '<span class="diag-item">正在检测…</span><span class="diag-spacer"></span><span>详情</span>';
@@ -726,13 +754,15 @@ const actions = {
       toast(String(error.message || error).replace(/^Error invoking remote method '[^']+': /, ''));
     }
   },
-  'voice-toggle': () => {
+  'voice-toggle': (el) => {
     state.voiceEnabled = !state.voiceEnabled;
-    $('#s-voice-toggle').classList.toggle('on', state.voiceEnabled);
+    el.classList.toggle('on', state.voiceEnabled);
+    el.setAttribute('aria-checked', String(state.voiceEnabled));
   },
   'launch-toggle': (el) => {
     state.launchAtLogin = !state.launchAtLogin;
     el.classList.toggle('on', state.launchAtLogin);
+    el.setAttribute('aria-checked', String(state.launchAtLogin));
   },
   'open-models': () => api.openPath(`${state.info.link?.endpoint ? '' : ''}`).catch(() => {}),
   'open-workspace': () => api.openPath($('#s-workspaceRoot').value.trim()).catch((error) => toast(String(error.message || error))),
@@ -763,6 +793,8 @@ actions['open-models'] = async () => {
 document.addEventListener('click', async (event) => {
   const nav = event.target.closest('.nav-item');
   if (nav) {
+    if (nav.dataset.page === state.page) return;
+    $('#pages').scrollTop = 0;
     state.page = nav.dataset.page;
     renderAll();
     return;
@@ -824,14 +856,19 @@ document.addEventListener('keydown', (event) => {
 
 api.onInfoChanged((info) => {
   state.info = info;
-  renderAll();
+  if (state.page === 'settings' && $('.preferences')) {
+    renderRail();
+    renderServiceStrip();
+  } else renderAll();
 });
 
 api.onLinkChanged((link) => {
   if (!state.info) return;
   const addressChanged = state.info.link.endpoint !== link.endpoint;
   state.info.link = link;
-  renderAll();
+  renderRail();
+  renderServiceStrip();
+  updatePhone();
   if (link.paired) closeQr();
   else if (addressChanged && !$('#qr-modal').hidden) void openQr();
 });
@@ -843,7 +880,13 @@ let statusRefreshing = false;
 setInterval(async () => {
   if (statusRefreshing || !state.info || state.page !== 'agents' || !$('#agent-drawer').hidden) return;
   statusRefreshing = true;
-  try { Object.assign(state.info.link, await api.phoneStatus()); renderPage(); } catch { /* Keep the last visible state. */ }
+  try {
+    const status = await api.phoneStatus();
+    if (state.page === 'agents') {
+      Object.assign(state.info.link, status);
+      updatePhone();
+    }
+  } catch { /* Keep the last visible state. */ }
   finally { statusRefreshing = false; }
 }, 10000);
 
