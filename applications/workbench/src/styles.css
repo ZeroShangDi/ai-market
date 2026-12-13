@@ -69,9 +69,6 @@ h1, h2, h3, p { margin: 0; }
 .refresh svg { width: 15px; height: 15px; }
 .nav-item.active .nav-icon { color: var(--accent); }
 
-.rail-foot { margin-top: auto; padding: 12px 8px 2px; border-top: 1px solid var(--line); -webkit-app-region: no-drag; }
-.rail-status { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-2); }
-.rail-version { font-size: 10.5px; color: var(--muted); margin-top: 4px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
 .dot.ok { background: var(--ok); }
 .dot.bad { background: var(--bad); }
@@ -176,14 +173,38 @@ h1, h2, h3, p { margin: 0; }
 .preferences button { min-width: 86px; padding: 6px 14px; border: none; border-radius: 6px; background: transparent; }
 .preferences button:hover { background: #ffffff60; }
 .preferences button[aria-pressed=true] { background: white; box-shadow: 0 1px 3px #0002; font-weight: 600; }
-.settings-grid { max-width: 680px; margin: auto; }
-.settings-grid .card-block { padding: 22px 26px; }
-.settings-grid .card-block h3 { font-size: 16px; margin-bottom: 16px; }
-.settings-grid .field { margin: 16px 0; }
-.settings-grid .field label, .settings-grid .card-block .desc { font-size: 13px; }
-.card-block { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
-.card-block h3 { font-size: 13px; margin-bottom: 4px; }
-.card-block .desc { font-size: 11.5px; color: var(--muted); line-height: 1.55; margin-bottom: 14px; }
+.settings-grid { max-width: 728px; margin: auto; }
+.settings-grid h3 {
+  display: flex; align-items: center; justify-content: space-between;
+  margin: 22px 3px 9px; font-size: 14px; font-weight: 600;
+}
+.settings-grid .hint { margin: 7px 4px; }
+.settings-grid small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
+.pref-group { background: var(--panel); border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 0 16px; }
+.pref-group > * + * { border-top: 1px solid var(--line); }
+.pref-row, .permission-choice, .pref-group .kv {
+  display: flex; align-items: center; gap: 12px; min-height: 52px;
+  padding: 10px 0; font-size: 13px; line-height: 1.5; border-bottom: none;
+}
+.pref-row { justify-content: space-between; }
+.pref-row input, .pref-row select {
+  height: 30px; min-width: 0; border: 1px solid var(--line-strong); border-radius: 6px;
+  background: var(--panel-soft); padding: 0 9px; font-size: 13px;
+}
+.pref-row input { width: 60%; }
+.pref-row input:focus { background: var(--panel); }
+.pref-row input::placeholder { color: var(--muted); }
+.pref-row select { min-width: 174px; background: white; box-shadow: 0 1px 2px #0001; }
+#s-net-port { width: 104px; font-variant-numeric: tabular-nums; }
+#s-desktopName { width: 42%; }
+.path-control { display: flex; align-items: center; gap: 6px; width: 77%; }
+.path-control input { flex: 1; }
+.path-control .ghost { color: var(--accent); }
+.permission-choice { cursor: pointer; }
+.permission-choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.permission-choice:has(:checked) span { color: var(--accent); font-weight: 600; }
+.permission-choice:hover span { color: var(--accent); }
+.pref-row [aria-label="对话模式说明"] { display: inline-block; width: 18px; text-align: center; line-height: 16px; border-radius: 50%; border: 1px solid var(--line-strong); color: var(--muted); cursor: help; }
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .field label { font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
 .field input, .field select, .field textarea {
@@ -195,11 +216,6 @@ h1, h2, h3, p { margin: 0; }
 .field .row { display: flex; gap: 8px; }
 .field .row input { flex: 1; }
 .form-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
-.switch { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #f1f2f5; }
-.switch:last-child { border-bottom: 0; }
-.switch b { font-size: 12.5px; font-weight: 600; }
-.switch span { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
-
 /* toggle */
 .toggle { width: 38px; height: 22px; border-radius: 999px; background: #dfe2e8; position: relative; border: 0; transition: background .18s; flex: 0 0 38px; }
 .toggle::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.2); transition: transform .18s; }

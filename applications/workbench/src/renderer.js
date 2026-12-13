@@ -63,13 +63,6 @@ function renderRail() {
     if (active) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
   });
-  const services = [state.info.link, state.info.hub, state.info.voice].filter(Boolean);
-  const running = services.filter((service) => service.status === 'running').length;
-  const broken = services.some((service) => service.status === 'error' || service.status === 'missing');
-  const dot = $('#rail-dot');
-  dot.className = 'dot ' + (broken ? 'bad' : running === services.length ? 'ok' : '');
-  $('#rail-state').textContent = broken ? '服务需要处理' : running === services.length ? '本地服务运行中' : `${running}/${services.length} 运行中`;
-  $('#rail-version').textContent = `Workbench ${state.info.app.version}`;
 }
 
 function renderTopbar() {
@@ -115,7 +108,7 @@ function renderPage() {
     group.className = 'preferences';
     sections.forEach((section, i) => {
       const button = document.createElement('button');
-      button.textContent = $('h3', section).textContent;
+      button.textContent = section.dataset.title;
       button.onclick = () => {
         state.preference = i;
         sections.forEach((panel, j) => {
@@ -128,10 +121,6 @@ function renderPage() {
     });
     pages.prepend(group);
     group.children[state.preference || 0].onclick();
-    $$('.field', pages).forEach(field => {
-      const control = $('input, select', field);
-      if (control && $('label', field)) $('label', field).htmlFor = control.id;
-    });
   }
   pages.classList.toggle('settings-mode', state.page === 'settings');
 }
@@ -286,78 +275,90 @@ function settingsPage() {
   const models = state.info.voiceModels || [];
   const modelRows = models.map((model) => `
     <div class="kv"><span>${esc(model.name)}</span><b>${model.installed ? fmtBytes(model.bytes) : '未安装'}</b></div>`).join('');
+  const permission = [
+    ['ask', '每次询问', '执行前请求确认'],
+    ['standard', '工作目录内自动', '允许在工作目录内自动执行'],
+    ['full', '不限制', '允许访问工作目录以外的位置']
+  ].map(([value, name, detail]) => `<label class="permission-choice">
+    <input type="radio" name="permission" value="${value}" ${s.permission === value ? 'checked' : ''}>
+    <span>${name}<small>${detail}</small></span>
+  </label>`).join('');
   return `
   <div class="settings-grid">
-    <section class="card-block">
-      <h3>通用</h3>
-      <p class="desc">桌面名称会显示在手机的连接信息里。</p>
-      <div class="field"><label>桌面名称</label><input id="s-desktopName" value="${esc(s.desktopName)}"></div>
-      <div class="field"><label>通用工作目录</label>
-        <div class="row"><input id="s-workspaceRoot" value="${esc(s.workspaceRoot)}">
-        <button class="btn small" data-act="open-workspace">打开</button></div>
-        <p class="hint">每个 Agent 默认使用 <code>工作目录/&lt;agent&gt;-workspace</code></p>
+    <section data-title="通用">
+      <h3>这台电脑</h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-desktopName">桌面名称<small>显示在手机的连接信息中</small></label>
+          <input id="s-desktopName" value="${esc(s.desktopName)}"></div>
+        <div class="pref-row"><label for="s-workspaceRoot">工作目录</label>
+          <div class="path-control"><input id="s-workspaceRoot" value="${esc(s.workspaceRoot)}" spellcheck="false">
+            <button class="btn small" data-act="choose-workspace">选择…</button>
+            <button class="btn small ghost" data-act="open-workspace">打开</button>
+          </div>
+        </div>
       </div>
-      <div class="field"><label>默认权限</label>
-        <select id="s-permission">
-          <option value="ask" ${s.permission === 'ask' ? 'selected' : ''}>每次询问</option>
-          <option value="standard" ${s.permission === 'standard' ? 'selected' : ''}>工作目录内自动</option>
-          <option value="full" ${s.permission === 'full' ? 'selected' : ''}>不限制</option>
-        </select>
-
+      <h3 id="permissions-title">默认权限</h3>
+      <div class="pref-group" role="radiogroup" aria-labelledby="permissions-title">${permission}</div>
+    </section>
+    <section data-title="网络">
+      <h3>局域网</h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-net-port">连接端口</label><input id="s-net-port" type="number" min="1024" max="65535" value="${esc(s.network.port)}"></div>
+      </div>
+      <h3>外网访问 <small>可选</small></h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-net-public">消息地址</label><input id="s-net-public" placeholder="https://home.example.com" value="${esc(s.network.publicUrl)}"></div>
+        <div class="pref-row"><label for="s-net-voice">语音地址</label><input id="s-net-voice" placeholder="https://voice.example.com:48093" value="${esc(s.network.voicePublicUrl)}"></div>
+      </div>
+      <p class="hint">手机优先通过局域网连接。语音需要单独的 HTTPS 入口。</p>
+    </section>
+    <section data-title="模型">
+      <h3>对话</h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-conversation-mode">对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent。配置完整后可选择全部模式，保存后生效。">?</span></label>
+          <select id="s-conversation-mode">
+            ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <h3>语言模型 <small id="s-model-configured">${configured ? '已配置' : '未配置'}</small></h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-model-url">API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
+        <div class="pref-row"><label for="s-model-name">模型名称</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
+        <div class="pref-row"><label for="s-model-key">API Key</label><input id="s-model-key" type="password" autocomplete="off" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
       </div>
     </section>
-
-    <section class="card-block">
-      <h3>网络</h3>
-      <p class="desc">默认走局域网。填了外网地址后，手机会在局域网不通时自动切换。</p>
-      <div class="field"><label>局域网端口</label><input id="s-net-port" type="number" min="1024" max="65535" value="${esc(s.network.port)}"></div>
-      <div class="field"><label>外网地址（可选）</label><input id="s-net-public" placeholder="https://home.example.com" value="${esc(s.network.publicUrl)}"></div>
-      <div class="field"><label>语音外网地址（可选）</label><input id="s-net-voice" placeholder="https://voice.example.com:48093" value="${esc(s.network.voicePublicUrl)}"></div>
-      <p class="hint">外网地址需要指向本机 agent-link 端口，或由反代转发；语音需要单独一条 HTTPS 入口。</p>
-    </section>
-
-    <section class="card-block">
-      <h3>模型</h3>
-      <div class="field"><label>对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent；未完整配置 LLM 时只能选择仅 Agent。配置完整后解锁全部模式；保存前仍按已生效配置运行，保存后自动重启服务。">?</span></label><select id="s-conversation-mode">
-        ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
-      </select></div>
-      <div class="field"><label>LLM 状态</label><span id="s-model-configured">${configured ? '已配置' : '未配置'}</span></div>
-      <div class="field"><label>API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
-      <div class="field"><label>模型名</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
-      <div class="field"><label>API Key</label><input id="s-model-key" type="password" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
-    </section>
-
-    <section class="card-block">
-      <h3>语音</h3>
-      <p class="desc">选择语音识别和合成方式。</p>
-      <div class="switch"><div><b>启用语音服务</b><span>随工作台启动</span></div>
-        <button class="toggle ${s.voice.enabled ? 'on' : ''}" id="s-voice-toggle" role="switch" aria-label="启用语音服务" aria-checked="${s.voice.enabled}" data-act="voice-toggle"></button></div>
-      <div class="field" style="margin-top:12px"><label>语音识别</label>
-        <select id="s-voice-stt">
-          <option value="local-qwen" ${s.voice.stt === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-ASR</option>
-          <option value="local-whisper" ${s.voice.stt === 'local-whisper' ? 'selected' : ''}>本地 Whisper</option>
-          <option value="cloud" ${s.voice.stt === 'cloud' ? 'selected' : ''}>云端接口</option>
-        </select>
+    <section data-title="语音">
+      <h3>通话</h3>
+      <div class="pref-group">
+        <div class="pref-row"><span>启用语音服务</span>
+          <button class="toggle ${s.voice.enabled ? 'on' : ''}" id="s-voice-toggle" role="switch" aria-label="启用语音服务" aria-checked="${s.voice.enabled}" data-act="voice-toggle"></button></div>
+        <div class="pref-row"><label for="s-voice-stt">语音识别</label>
+          <select id="s-voice-stt">
+            <option value="local-qwen" ${s.voice.stt === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-ASR</option>
+            <option value="local-whisper" ${s.voice.stt === 'local-whisper' ? 'selected' : ''}>本地 Whisper</option>
+            <option value="cloud" ${s.voice.stt === 'cloud' ? 'selected' : ''}>云端接口</option>
+          </select></div>
+        <div class="pref-row"><label for="s-voice-tts">语音合成</label>
+          <select id="s-voice-tts">
+            <option value="local-qwen" ${s.voice.tts === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-TTS</option>
+            <option value="cloud" ${s.voice.tts === 'cloud' ? 'selected' : ''}>云端接口</option>
+          </select></div>
       </div>
-      <div class="field"><label>语音合成</label>
-        <select id="s-voice-tts">
-          <option value="local-qwen" ${s.voice.tts === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-TTS</option>
-          <option value="cloud" ${s.voice.tts === 'cloud' ? 'selected' : ''}>云端接口</option>
-        </select>
-      </div>
-      <div class="field"><label>模型状态</label>${modelRows || '<p class="hint">未检测</p>'}
-        <div class="form-foot"><button class="btn small" data-act="open-models">打开模型目录</button></div>
-      </div>
+      <h3>本地模型 <button class="btn small" data-act="open-models">打开模型目录</button></h3>
+      <div class="pref-group">${modelRows || '<div class="pref-row">未检测到模型</div>'}</div>
     </section>
-
-
-    <section class="card-block">
-      <h3>启动</h3>
-      <p class="desc">Workbench 常驻托盘，关闭窗口不退出。</p>
-      <div class="switch"><div><b>开机启动</b><span>下次启动系统时自动运行</span></div>
-        <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" role="switch" aria-label="开机启动" aria-checked="${s.ui.launchAtLogin}" data-act="launch-toggle"></button></div>
-      <div class="kv"><span>版本</span><b>${esc(state.info.app.version)}</b></div>
-      <div class="kv"><span>Electron</span><b>${esc(state.info.app.electron)}</b></div>
+    <section data-title="启动">
+      <h3>登录与启动</h3>
+      <div class="pref-group">
+        <div class="pref-row"><span>开机启动<small>关闭窗口后，工作台仍会在后台运行</small></span>
+          <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" role="switch" aria-label="开机启动" aria-checked="${s.ui.launchAtLogin}" data-act="launch-toggle"></button></div>
+      </div>
+      <h3>关于 AI Market</h3>
+      <div class="pref-group">
+        <div class="pref-row"><span>工作台版本</span><span>${esc(state.info.app.version)}</span></div>
+        <div class="pref-row"><span>Electron</span><span>${esc(state.info.app.electron)}</span></div>
+      </div>
     </section>
   </div>`;
 }
@@ -725,7 +726,7 @@ const actions = {
     const value = {
       desktopName: $('#s-desktopName').value.trim(),
       workspaceRoot: $('#s-workspaceRoot').value.trim(),
-      permission: $('#s-permission').value,
+      permission: $('input[name=permission]:checked').value,
       network: {
         port: Number($('#s-net-port').value),
         publicUrl: $('#s-net-public').value.trim(),
@@ -765,6 +766,11 @@ const actions = {
     el.setAttribute('aria-checked', String(state.launchAtLogin));
   },
   'open-models': () => api.openPath(`${state.info.link?.endpoint ? '' : ''}`).catch(() => {}),
+  'choose-workspace': async () => {
+    const field = $('#s-workspaceRoot');
+    const selected = await api.selectDirectory(field.value);
+    if (selected) field.value = selected;
+  },
   'open-workspace': () => api.openPath($('#s-workspaceRoot').value.trim()).catch((error) => toast(String(error.message || error))),
   'open-path': (el) => api.openPath(el.dataset.path).catch((error) => toast(String(error.message || error))),
   'restart': async (el) => {
