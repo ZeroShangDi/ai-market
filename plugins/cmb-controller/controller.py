@@ -145,6 +145,17 @@ class CodexCliReadiness:
             self.last, self.checked = reason, time.monotonic()
 
 
+def session_prompt(native, provider, surface, detail, sid):
+    if not native:
+        return None
+    if provider == 'claude' and surface == 'desktop':
+        session = detail.get('session') or {}
+        if (session.get('id') != sid or session.get('backend') not in ('code', 'cowork')
+                or native.get('tool') != 'AskUserQuestion' or native.get('needsInput') is not True):
+            return None
+    return mobile_prompt(native, provider)
+
+
 def mobile_prompt(request, provider):
     identifier = request.get('id')
     if not isinstance(identifier, (str, int)):
@@ -355,13 +366,13 @@ def create_server(desktop, token):
                             if bridge.store.get(sid).get('origin') != surface:
                                 raise ValueError('此请求不属于所选 Codex 入口')
                             detail = bridge.view(sid, background=True)
-                        elif provider == 'deepseek' or (provider == 'claude' and surface == 'cli' and sessions.adapters['claude'].cli.contains(sid)):
+                        elif provider == 'deepseek' or (provider == 'claude' and sessions.adapters['claude'].cli.contains(sid) == (surface == 'cli')):
                             detail = sessions.call(provider, 'detail', sid)
                         else:
                             raise ValueError('请在原应用处理此请求')
                         pending = detail.get('requests') or detail.get('session', {}).get('requests') or []
                         native = next((row for row in pending if str(row.get('id')) == body.get('requestId')), None)
-                        prompt = mobile_prompt(native, provider) if native else None
+                        prompt = session_prompt(native, provider, surface, detail, sid)
                         if not prompt:
                             raise ValueError('原会话中的请求已处理、过期或不支持在手机操作')
                         if prompt['kind'] == 'approval':
@@ -437,8 +448,9 @@ def create_server(desktop, token):
                         if action == 'create' and provider == 'claude':
                             if not body.get('firstMessage'):
                                 raise ValueError('Claude 新建会话需要首条消息')
-                        if action not in ('create', 'list') and surface == 'cli' and not sessions.adapters['claude'].cli.contains(request.get('sid')):
-                            raise ValueError('此会话不属于本机 Claude Code CLI')
+                        if (provider == 'claude' and action not in ('create', 'list')
+                                and sessions.adapters['claude'].cli.contains(request.get('sid')) != (surface == 'cli')):
+                            raise ValueError('此会话不属于所选 Claude 入口')
                         if action == 'send' and body.get('attachments'):
                             images, files = uploads.resolve(provider, request['sid'], body.pop('attachments'))
                             body['resolvedImages'] = images
@@ -476,8 +488,7 @@ def create_server(desktop, token):
                     messages = [{'id': row.get('id'), 'role': row.get('role', row.get('author', '')), 'text': row.get('text', '')} for row in native_messages]
                     fingerprint = str(turn_id) if turn_id else json.dumps([assistant.get('id'), assistant['text']], ensure_ascii=False) if assistant else ''
                     pending = result.get('requests') or result.get('session', {}).get('requests') or []
-                    prompt = mobile_prompt(pending[0], provider) if pending and (
-                        provider in ('codex', 'deepseek') or provider == 'claude' and surface == 'cli') else None
+                    prompt = session_prompt(pending[0], provider, surface, result, request.get('sid')) if pending else None
                     input_reason = None
                     if provider == 'claude' and surface == 'cli':
                         if any(row.get('needsInput') is True for row in pending):

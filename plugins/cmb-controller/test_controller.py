@@ -183,6 +183,34 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(controller.mobile_prompt({'id': 'approval', 'tool': 'Bash',
                           'input': {'command': 'test'}}, 'deepseek'))
 
+    def test_desktop_question_round_trip(self):
+        self.sessions.adapters['claude'].cli.contains.return_value = False
+        question = {'question': 'Color?', 'options': [{'label': 'Blue'}, {'label': 'Red'}]}
+        native = {'id': 'req', 'tool': 'AskUserQuestion', 'needsInput': True, 'input': {'questions': [question]}}
+        detail = {'session': {'id': 'bound', 'backend': 'code', 'requests': [native]}}
+        self.sessions.call.side_effect = [detail, detail, {'status': 'accepted'}]
+        target = {'agentId': 'claude', 'sessionId': 'bound'}
+        with self.call({**target, 'action': 'session.read'}) as response:
+            prompt = json.load(response)['pendingInput']
+            self.assertEqual(prompt['questions'], [{**question, 'id': 'Color?'}])
+        with self.call({**target, 'action': 'session.respond', 'body': {
+                'operationId': 'op', 'requestId': prompt['id'], 'answers': {'Color?': ['Blue']}}}) as response:
+            self.assertEqual(response.status, 200)
+        self.sessions.call.assert_called_with('claude', 'respond', 'bound', {
+            'id': 'op', 'requestId': 'req', 'decision': 'accept', 'answers': {'Color?': {'answers': ['Blue']}}})
+
+    def test_desktop_rejects_cli_stale_and_approval(self):
+        body = {'operationId': 'op', 'requestId': 'req', 'answers': {'Q': ['A']}}
+        target = {'action': 'session.respond', 'agentId': 'claude', 'sessionId': 'bound', 'body': body}
+        native = {'id': 'req', 'tool': 'AskUserQuestion', 'needsInput': True, 'input': {'questions': [{'question': 'Q'}]}}
+        for cli, sid, pending in [(True, 'bound', [native]), (False, 'other', [native]), (False, 'bound', []),
+                                  (False, 'bound', [{'id': 'req', 'tool': 'Bash', 'input': {'command': 'pwd'}}])]:
+            self.sessions.adapters['claude'].cli.contains.return_value = cli
+            self.sessions.call.return_value = {'session': {'id': sid, 'backend': 'code', 'requests': pending}}
+            with self.assertRaises(urllib.error.HTTPError):
+                self.call(target)
+        self.assertTrue(all(c.args[1] == 'detail' for c in self.sessions.call.call_args_list))
+
     def test_claude_cli_answers_are_forwarded_to_the_original_session(self):
         self.sessions.adapters['claude'].cli.contains.return_value = True
         self.sessions.call.side_effect = [

@@ -31,6 +31,7 @@ macOS 上，如果本机账号已配置而共享 CLI 明确返回未登录，控
 | 入口 | 原生提问 | 手机审批范围 |
 | --- | --- | --- |
 | Codex Desktop / CLI | 支持的 requestUserInput 请求 | 支持本次允许或拒绝的命令执行请求 |
+| Claude Desktop | Code / Cowork 原生 AskUserQuestion（Code 已实测） | 暂留原客户端 |
 | Claude Code | AskUserQuestion | Bash 命令 |
 | DeepSeek Harness | user-questions | 暂留原客户端 |
 
