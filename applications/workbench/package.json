@@ -2,7 +2,7 @@
   "name": "@ai-market/workbench",
   "version": "0.1.2",
   "private": true,
-  "description": "AI Market PC Workbench",
+  "description": "统子哥 · Agent Hub",
   "main": "dist/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -1,4 +1,4 @@
-/* AI Market Workbench renderer */
+/* 统子哥 renderer */
 const api = window.workbench;
 const modeConfig = window.ConversationModeConfig;
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -361,7 +361,7 @@ function settingsPage() {
         <div class="pref-row"><span>开机启动<small>关闭窗口后，工作台仍会在后台运行</small></span>
           <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" role="switch" aria-label="开机启动" aria-checked="${s.ui.launchAtLogin}" data-act="launch-toggle"></button></div>
       </div>
-      <h3>关于 AI Market</h3>
+      <h3>关于统子哥</h3>
       <div class="pref-group">
         <div class="pref-row"><span>工作台版本</span><span>${esc(state.info.app.version)}</span></div>
         <div class="pref-row"><span>Electron</span><span>${esc(state.info.app.electron)}</span></div>
@@ -863,7 +863,7 @@ document.addEventListener('keydown', (event) => {
       else if (state.page === 'agents') openAgentDrawer(target).catch(() => {});
     }, 900);
   } catch (error) {
-    document.body.innerHTML = `<pre style="padding:40px;font:13px/1.6 monospace">Workbench 启动失败\n${esc(error.stack || error.message || error)}</pre>`;
+    document.body.innerHTML = `<pre style="padding:40px;font:13px/1.6 monospace">统子哥启动失败\n${esc(error.stack || error.message || error)}</pre>`;
   }
 })();
 
