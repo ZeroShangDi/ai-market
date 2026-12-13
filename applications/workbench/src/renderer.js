@@ -134,7 +134,7 @@ function agentsPage() {
   return `
     <section class="connections">
       <div class="section-head"><h2>本机 Agent</h2><span>${agents.filter(a => a.connected).length} / ${agents.length} 已连接</span></div>
-      <div class="agent-list">${agents.map(agentRow).join('') || '<div class="empty">没有可接入的 Agent</div>'}</div>
+      <div class="agent-grid">${agents.map(agentCard).join('') || '<div class="empty">没有可接入的 Agent</div>'}</div>
       <div class="section-head"><h2>手机</h2></div>
       ${phoneRow(link)}
     </section>`;
@@ -148,7 +148,7 @@ function phoneRow(link) {
         <div class="agent-identity"><b>${link.paired ? esc(link.device?.name || '已配对手机') : '尚未配对'}</b>
         <div class="agent-ws">${online ? transport : link.paired ? '已配对 · 离线' : '使用手机 App 扫码连接'}</div></div>
         ${link.paired ? '<button class="btn ghost" data-act="unpair">断开</button>' : ''}
-        <button class="btn ${link.paired ? '' : 'primary'}" data-act="scan">连接手机</button>
+        <button class="connect-action" data-act="scan">连接手机</button>
       </div>`;
 }
 
@@ -166,19 +166,26 @@ function agentBadges(agent) {
   return `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${label}</span>`;
 }
 
-function agentRow(agent) {
+function agentCard(agent) {
   const id = esc(agent.id);
   const path = esc(agent.workspace || '默认工作目录');
   const connect = agent.installed && !agent.connected;
-  return `<article class="agent-row">
-    ${avatarHtml(agent)}
-    <div class="agent-identity"><b>${esc(agent.name)}</b><div class="agent-ws" title="${path}">${path}</div></div>
-    <span class="surface">${agent.surface === 'cli' ? '命令行' : '桌面端'}</span>
-    ${agentBadges(agent)}
+  const name = esc(agent.name);
+  return `<article class="agent-card">
+    <button class="card-detail" title="查看详情 · ${path}" data-act="agent-detail" data-id="${id}" aria-label="查看 ${name} 详情">
+      ${avatarHtml(agent)}
+      <span class="agent-identity"><b>${name}</b><span class="surface">${agent.surface === 'cli' ? '命令行' : '桌面端'}</span></span>
+    </button>
     <div class="agent-actions">
-      ${connect ? `<button class="btn small primary" data-act="agent-connect" data-id="${id}">连接</button>` : ''}
-      <button class="btn small" data-act="agent-test" data-id="${id}">测试</button>
-      <button class="btn small ghost" data-act="agent-detail" data-id="${id}">详情</button>
+      ${agentBadges(agent)}
+      <button class="test-action" data-act="agent-test" data-id="${id}" aria-label="测试 ${name} 连接" title="测试 ${name} 连接">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+      </button>
+      ${connect ? `<button class="connect-action" data-act="agent-connect" data-id="${id}" aria-label="连接 ${name}">连接</button>` : ''}
+    </div>
+    <div class="agent-ws">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>
+      <span>${path}</span>
     </div>
   </article>`;
 }
