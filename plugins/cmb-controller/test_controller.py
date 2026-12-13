@@ -77,6 +77,20 @@ class ControllerTests(unittest.TestCase):
         self.sessions.toggle_client.assert_called_once_with(
             {'provider': 'codex', 'enabled': True, 'initializeDesktop': True, **body})
 
+    def test_existing_native_host_is_joined_without_initialization(self):
+        bridge, sessions = self.desktop.local_services.return_value
+        bridge.desktop_connection_ready.return_value = False
+        sessions.enabled.return_value = True
+        with patch.object(controller, 'hosted_endpoint', return_value={'generation': 'valid'}):
+            with self.call({'action': 'clients'}) as response:
+                self.assertEqual(response.status, 200)
+        bridge.ipc.connect.assert_called_once()
+        sessions.toggle_client.assert_not_called()
+        bridge.ipc.connect.reset_mock()
+        with patch.object(controller, 'hosted_endpoint', return_value=None):
+            self.call({'action': 'clients'}).close()
+        bridge.ipc.connect.assert_not_called()
+
     def test_cli_readiness_does_not_claim_desktop_connection(self):
         self.sessions.clients.return_value = {'clients': [
             {'id': 'claude', 'installed': True, 'configured': True, 'connected': False, 'running': True, 'enabled': True},
@@ -153,6 +167,21 @@ class ControllerTests(unittest.TestCase):
                        'body': {'requestId': '42', 'decision': 'decline'}}) as response:
             self.assertEqual(response.status, 200)
         bridge.respond.assert_called_once_with('bound', 42, {'decision': 'decline'})
+
+    def test_deepseek_question_roundtrip(self):
+        detail = {'session': {'requests': [{'id': 'input', 'needsInput': True,
+                  'input': {'questions': [{'id': 'q', 'question': 'Which option?'}]}}]}}
+        self.sessions.call.side_effect = [detail, detail, {'status': 'accepted'}]
+        session = {'agentId': 'dsh', 'sessionId': 'bound'}
+        with self.call({**session, 'action': 'session.read'}) as response:
+            self.assertEqual(json.load(response)['pendingInput']['questions'][0]['id'], 'q')
+        with self.call({**session, 'action': 'session.respond', 'body': {
+                'operationId': 'op', 'requestId': 'input', 'answers': {'q': ['A']}}}) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.sessions.call.call_args.args, ('deepseek', 'respond', 'bound', {
+            'id': 'op', 'requestId': 'input', 'decision': 'accept', 'answers': {'q': {'answers': ['A']}}}))
+        self.assertIsNone(controller.mobile_prompt({'id': 'approval', 'tool': 'Bash',
+                          'input': {'command': 'test'}}, 'deepseek'))
 
     def test_claude_cli_answers_are_forwarded_to_the_original_session(self):
         self.sessions.adapters['claude'].cli.contains.return_value = True

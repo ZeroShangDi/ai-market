@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import threading
+import tempfile
 import subprocess
 import time
 import uuid
@@ -31,6 +32,8 @@ from bridge.app.desktop import Desktop
 from bridge.app.lifecycle import read_record
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.codex.catalog import Catalog
+from bridge.clients.codex.desktop_runtime import hosted_endpoint
+from bridge.clients.codex.ipc import IPCError
 from bridge.clients.codex.app_server import CodexAppServer, AppServerError
 from bridge.clients.codex.cli_session import CliSessions, _local_cli
 
@@ -44,10 +47,71 @@ class CodexCliReadiness:
         self.last = None
         self.checked = 0
         self.worker = None
+        self.owned = None
+        self.directory = None
+        self.stopping = threading.Event()
+
+    def close(self):
+        self.stopping.set()
+        if self.worker:
+            self.worker.join(timeout=1)
+        self._stop_owned()
+
+    def _stop_owned(self):
+        process, self.owned = self.owned, None
+        if process is not None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        directory, self.directory = self.directory, None
+        if directory:
+            directory.cleanup()
+
+    def _try_local(self, cli, executable, key):
+        # The existing daemon may predate login. Do not stop it, copy credentials,
+        # or change a live client's transport. Verify the new process first.
+        if (sys.platform != 'darwin' or cli.alias or self.owned or self.stopping.is_set()
+                or cli.client.process or cli.joined):
+            return False
+        self.directory = tempfile.TemporaryDirectory(prefix='market-cli-', dir='/tmp')
+        endpoint = str(Path(self.directory.name) / 'cli.sock')
+        bound = False
+        try:
+            if self.stopping.is_set():
+                return False
+            self.owned = subprocess.Popen(
+                [executable, '-c', 'features.default_mode_request_user_input=true', 'app-server', '--listen', 'unix://' + endpoint],
+                env={**os.environ, 'CODEX_HOME': str(cli.home)}, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 5
+            while not Path(endpoint).exists():
+                if self.stopping.is_set() or self.owned.poll() is not None or time.monotonic() >= deadline or self.stopping.wait(.1):
+                    return False
+            with closing(CodexAppServer(endpoint, cli=executable, client_name='ai-market-readiness')) as probe:
+                info = probe.connect()
+                cli._runtime_home(info)
+                response = probe.request('account/read', {'refreshToken': False}, timeout=5, replay_safe=True)
+                if not response.get('account'):
+                    return False
+            with cli.client.connect_lock:
+                if self.stopping.is_set() or self.key != key or cli.client.process or cli.joined:
+                    return False
+                cli.client.socket_path = endpoint
+                cli.client.command = [executable, 'app-server', 'proxy', '--sock', endpoint]
+                bound = True
+            return True
+        finally:
+            if not bound:
+                self._stop_owned()
 
     def status(self, cli):
         if not isinstance(cli, CliSessions):
             return True, False, ''
+        if self.owned and self.owned.poll() is not None and not (self.worker and self.worker.is_alive()):
+            return False, False, '工作台的 Codex CLI 服务已退出，请重新打开工作台'
         try:
             socket = Path(cli.client.socket_path).stat()
         except FileNotFoundError:
@@ -71,6 +135,8 @@ class CodexCliReadiness:
                 probe.connect()
                 response = probe.request('account/read', {'refreshToken': False}, timeout=15, replay_safe=True)
             reason = '' if response.get('account') or response.get('requiresOpenaiAuth') is False else '共享服务未登录，请检查 Codex CLI'
+            if reason and self._try_local(cli, executable, key):
+                reason = ''
         except (OSError, AppServerError, ValueError) as error:
             message = str(error).lower()
             reason = ('Codex CLI 共享服务授权失败，请恢复共享服务'
@@ -84,11 +150,11 @@ def mobile_prompt(request, provider):
     if not isinstance(identifier, (str, int)):
         return None
     result = {'id': str(identifier)}
-    params = (request.get('input') if provider == 'claude' else request.get('params')) or {}
+    params = (request.get('input') if provider in ('claude', 'deepseek') else request.get('params')) or {}
     if not isinstance(params, dict):
         return None
     method = request.get('method')
-    is_question = (provider == 'claude' and request.get('needsInput') is True or provider == 'codex'
+    is_question = (provider in ('claude', 'deepseek') and request.get('needsInput') is True or provider == 'codex'
                    and request.get('supported') and method in ('item/tool/requestUserInput', 'tool/requestUserInput', 'bridge/requestUserInputAsync'))
     if is_question:
         questions = []
@@ -136,6 +202,14 @@ def create_server(desktop, token):
 
     def snapshot(bridge, sessions):
         nonlocal claude_cli_ready
+        # A running native host does not imply this controller has joined it.
+        # Only attach to an existing verified host, never initialize or launch.
+        if sessions.enabled('codex') and bridge.desktop_connection_ready() is False:
+            try:
+                if hosted_endpoint(bridge.codex_home):
+                    bridge.ipc.connect(deadline=time.monotonic() + 2)
+            except (IPCError, OSError, ValueError, KeyError, TypeError):
+                pass  # Keep CMB's unavailable state and explicit recovery path.
         raw = sessions.clients(refresh=True)
         by_id = {row['id']: row for row in raw.get('clients', [])}
         claude_cli = sessions.adapters['claude'].cli.status()
@@ -176,7 +250,7 @@ def create_server(desktop, token):
                 checking = False
                 if provider == 'codex':
                     row = codex_local
-                    checking = row.get('connectionState') == 'connecting'
+                    checking = row.get('connectionState') == 'connecting' or row.get('reason') == '正在检查账号配置'
                 installed = bool(row.get('installed'))
                 configured = bool(row.get('configured'))
                 if provider == 'claude':
@@ -281,7 +355,7 @@ def create_server(desktop, token):
                             if bridge.store.get(sid).get('origin') != surface:
                                 raise ValueError('此请求不属于所选 Codex 入口')
                             detail = bridge.view(sid, background=True)
-                        elif provider == 'claude' and surface == 'cli' and sessions.adapters['claude'].cli.contains(sid):
+                        elif provider == 'deepseek' or (provider == 'claude' and surface == 'cli' and sessions.adapters['claude'].cli.contains(sid)):
                             detail = sessions.call(provider, 'detail', sid)
                         else:
                             raise ValueError('请在原应用处理此请求')
@@ -403,7 +477,7 @@ def create_server(desktop, token):
                     fingerprint = str(turn_id) if turn_id else json.dumps([assistant.get('id'), assistant['text']], ensure_ascii=False) if assistant else ''
                     pending = result.get('requests') or result.get('session', {}).get('requests') or []
                     prompt = mobile_prompt(pending[0], provider) if pending and (
-                        provider == 'codex' or provider == 'claude' and surface == 'cli') else None
+                        provider in ('codex', 'deepseek') or provider == 'claude' and surface == 'cli') else None
                     input_reason = None
                     if provider == 'claude' and surface == 'cli':
                         if any(row.get('needsInput') is True for row in pending):
@@ -428,7 +502,12 @@ def create_server(desktop, token):
             self.end_headers()
             self.wfile.write(data)
 
-    return ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    class Server(ThreadingHTTPServer):
+        def server_close(self):
+            super().server_close()
+            codex_cli.close()
+
+    return Server(('127.0.0.1', 0), Handler)
 
 
 if __name__ == '__main__':
@@ -440,4 +519,5 @@ if __name__ == '__main__':
     try:
         server.serve_forever()
     finally:
+        server.server_close()
         desktop.close_local()
