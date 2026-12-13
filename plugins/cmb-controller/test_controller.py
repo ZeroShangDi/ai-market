@@ -91,6 +91,19 @@ class ControllerTests(unittest.TestCase):
             self.call({'action': 'clients'}).close()
         bridge.ipc.connect.assert_not_called()
 
+    def test_cli_model_fallback_requires_complete_chatgpt_catalog(self):
+        probe = Mock()
+        default = controller.CodexCliReadiness._account_default
+        self.assertIsNone(default(probe, {'type': 'apiKey'}))
+        probe.request.assert_not_called()
+        for model, cursor, expected in [('unavailable', None, 'available'), ('available', None, None),
+                                        ('unavailable', 'next', None)]:
+            probe.request.side_effect = [{'config': {'model': model}},
+                                         {'data': [{'model': 'available', 'isDefault': True}], 'nextCursor': cursor}]
+            self.assertEqual(default(probe, {'type': 'chatgpt'}), expected)
+        probe.request.side_effect = [{'config': {'model': 'custom', 'model_provider': 'other'}}]
+        self.assertIsNone(default(probe, {'type': 'chatgpt'}))
+
     def test_cli_readiness_does_not_claim_desktop_connection(self):
         self.sessions.clients.return_value = {'clients': [
             {'id': 'claude', 'installed': True, 'configured': True, 'connected': False, 'running': True, 'enabled': True},
@@ -182,6 +195,29 @@ class ControllerTests(unittest.TestCase):
             'id': 'op', 'requestId': 'input', 'decision': 'accept', 'answers': {'q': {'answers': ['A']}}}))
         self.assertIsNone(controller.mobile_prompt({'id': 'approval', 'tool': 'Bash',
                           'input': {'command': 'test'}}, 'deepseek'))
+
+    def test_codex_history_questions_do_not_block_or_receive_new_answers(self):
+        bridge, _ = self.desktop.local_services.return_value
+        bridge.store.get.return_value = {'origin': 'cli'}
+        old = {'id': 'async:previous:card', 'method': 'bridge/requestUserInputAsync', 'supported': True,
+               'params': {'questions': [{'id': 'q', 'question': 'Color?'}]}}
+        current = {**old, 'id': 'async:current:card'}
+        view = {'turns': [{'id': 'previous', 'status': 'completed'}, {'id': 'current', 'status': 'completed'}],
+                'requests': [old]}
+        bridge.view.return_value = view
+        target = {'agentId': 'codex-cli', 'sessionId': 'bound'}
+        with self.call({**target, 'action': 'session.read'}) as response:
+            self.assertFalse(json.load(response)['waitingForInput'])
+        view['requests'].append(current)
+        with self.call({**target, 'action': 'session.read'}) as response:
+            self.assertEqual(json.load(response)['pendingInput']['id'], current['id'])
+        with self.assertRaises(urllib.error.HTTPError):
+            self.call({**target, 'action': 'session.respond', 'body': {
+                'requestId': old['id'], 'answers': {'q': ['Blue']}}})
+        bridge.respond.assert_not_called()
+        approval = {'method': 'item/commandExecution/requestApproval', 'id': 'req'}
+        view['requests'] = [old, approval]
+        self.assertEqual(controller.session_requests(view, 'codex'), [approval])
 
     def test_desktop_question_round_trip(self):
         self.sessions.adapters['claude'].cli.contains.return_value = False

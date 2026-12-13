@@ -74,10 +74,16 @@ export class AgentControlClient implements AgentControl {
     return result.id;
   }
 }
-export async function waitForSession(control: AgentControl, sessionId: string, timeoutMs = 30000): Promise<SessionView> {
+export async function waitForSession(control: AgentControl, sessionId: string, timeoutMs = 30000, resume?: { onPrompt?: HandleAgentPrompt; signal?: AbortSignal }): Promise<SessionView> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const view = await control.readSession(sessionId);
+    const view = await control.readSession(sessionId, resume?.signal);
+    // A restarted Hub no longer has the previous prompt listener. Reattach
+    // before sending new work. Diagnostics never supply an interaction handler.
+    if (view.waitingForInput && view.pendingInput && resume?.onPrompt) {
+      const baseline = view.answer.complete ? view.answer.fingerprint : '';
+      return waitForReply(control, sessionId, baseline, resume.signal, resume.onPrompt);
+    }
     if (view.waitingForInput) throw new AgentControlError(view.inputReason || '会话等待人工回答或权限确认', 'NEEDS_USER_INPUT');
     if (view.ready !== false) return view;
     await new Promise(resolve => setTimeout(resolve, 800));

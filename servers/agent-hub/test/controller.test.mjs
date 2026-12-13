@@ -164,3 +164,24 @@ test('create-with-initial-message confirms acceptance before waiting for final r
     return { id: 'existing', messages: [], waitingForInput: false, answer: { fingerprint: 'done', text: 'answer', failed: false, complete: true } };
   });
 });
+
+test('restored CLI question is delivered before new work, without replaying the old task', async () => {
+  const writes = [];
+  await fixture(async config => {
+    fs.writeFileSync(config.sessionFile, JSON.stringify({ id: 'existing', workspace: config.workspace }));
+    const dialogue = new ControllerDialogue({ ...config, provider: 'codex-cli' });
+    const result = await dialogue.reply('new task', [], { onPrompt: async prompt => {
+      assert.equal(prompt.id, 'q1');
+      return { answers: { color: ['blue'] } };
+    } });
+    assert.equal(result, 'new answer');
+    assert.deepEqual(writes, ['q1', 'new task']);
+  }, request => {
+    assert.equal(request.sessionId, 'existing');
+    if (request.action === 'session.respond') writes.push(request.body.requestId);
+    if (request.action === 'session.send') writes.push(request.body.text);
+    return { waitingForInput: !writes.length, messages: [],
+      pendingInput: writes.length ? undefined : { id: 'q1', kind: 'question', questions: [{ id: 'color', question: 'Color?' }] },
+      answer: { complete: true, text: writes.length === 2 ? 'new answer' : 'old', fingerprint: String(writes.length) } };
+  });
+});

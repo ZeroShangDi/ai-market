@@ -70,7 +70,24 @@ class CodexCliReadiness:
         if directory:
             directory.cleanup()
 
-    def _try_local(self, cli, executable, key):
+    @staticmethod
+    def _account_default(probe, account):
+        if account.get('type') != 'chatgpt':
+            return None
+        try:
+            config = probe.request('config/read', {'includeLayers': False}, timeout=5, replay_safe=True)['config']
+            model = config.get('model')
+            if not model or config.get('model_provider') not in (None, 'openai'):
+                return None
+            catalog = probe.request('model/list', {'limit': 100, 'includeHidden': True}, timeout=8, replay_safe=True)
+            rows = catalog['data']
+            if catalog.get('nextCursor') or any(model in (m.get('model'), m.get('id')) for m in rows):
+                return None
+            return next((m['model'] for m in rows if m.get('isDefault') and m.get('model')), None)
+        except (AppServerError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None  # An incomplete probe must never override a configured model.
+
+    def _try_local(self, cli, executable, key, model=None):
         # The existing daemon may predate login. Do not stop it, copy credentials,
         # or change a live client's transport. Verify the new process first.
         if (sys.platform != 'darwin' or cli.alias or self.owned or self.stopping.is_set()
@@ -83,7 +100,9 @@ class CodexCliReadiness:
             if self.stopping.is_set():
                 return False
             self.owned = subprocess.Popen(
-                [executable, '-c', 'features.default_mode_request_user_input=true', 'app-server', '--listen', 'unix://' + endpoint],
+                [executable, '-c', 'features.default_mode_request_user_input=true',
+                 *(['-c', 'model=' + json.dumps(model)] if model else []),
+                 'app-server', '--listen', 'unix://' + endpoint],
                 env={**os.environ, 'CODEX_HOME': str(cli.home)}, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             deadline = time.monotonic() + 5
@@ -96,6 +115,12 @@ class CodexCliReadiness:
                 response = probe.request('account/read', {'refreshToken': False}, timeout=5, replay_safe=True)
                 if not response.get('account'):
                     return False
+                fallback = None if model else self._account_default(probe, response['account'])
+            if fallback:
+                # Only replace our own unbound process, before any thread is joined.
+                self._stop_owned()
+                bound = self._try_local(cli, executable, key, fallback)
+                return bound
             with cli.client.connect_lock:
                 if self.stopping.is_set() or self.key != key or cli.client.process or cli.joined:
                     return False
@@ -143,6 +168,21 @@ class CodexCliReadiness:
                       if '401' in message or 'unauthorized' in message else '无法连接 Codex CLI 共享服务')
         if key == self.key:
             self.last, self.checked = reason, time.monotonic()
+
+
+def session_requests(detail, provider):
+    pending = detail.get('requests') or detail.get('session', {}).get('requests') or []
+    turns = detail.get('turns') or []
+    if provider != 'codex' or not turns:
+        return pending
+    # CMB also reconstructs optional async cards from completed history. A card
+    # from a previous turn must not block or answer on behalf of the current one.
+    latest = turns[-1].get('turnId') or turns[-1].get('id')
+    if not latest:
+        return pending
+    return [row for row in pending if row.get('method') != 'bridge/requestUserInputAsync'
+            or not str(row.get('id')).startswith('async:')
+            or str(row['id']).startswith(f'async:{latest}:')]
 
 
 def session_prompt(native, provider, surface, detail, sid):
@@ -370,7 +410,7 @@ def create_server(desktop, token):
                             detail = sessions.call(provider, 'detail', sid)
                         else:
                             raise ValueError('请在原应用处理此请求')
-                        pending = detail.get('requests') or detail.get('session', {}).get('requests') or []
+                        pending = session_requests(detail, provider)
                         native = next((row for row in pending if str(row.get('id')) == body.get('requestId')), None)
                         prompt = session_prompt(native, provider, surface, detail, sid)
                         if not prompt:
@@ -487,7 +527,7 @@ def create_server(desktop, token):
                                      assistant_rows[-1] if assistant_rows else {})
                     messages = [{'id': row.get('id'), 'role': row.get('role', row.get('author', '')), 'text': row.get('text', '')} for row in native_messages]
                     fingerprint = str(turn_id) if turn_id else json.dumps([assistant.get('id'), assistant['text']], ensure_ascii=False) if assistant else ''
-                    pending = result.get('requests') or result.get('session', {}).get('requests') or []
+                    pending = session_requests(result, provider)
                     prompt = session_prompt(pending[0], provider, surface, result, request.get('sid')) if pending else None
                     input_reason = None
                     if provider == 'claude' and surface == 'cli':
