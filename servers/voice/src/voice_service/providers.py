@@ -1,5 +1,6 @@
 """Provider details stay inside the optional voice capability."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import re
@@ -189,6 +190,34 @@ class StreamingPCMService(TTSService):
         super().__init__(sample_rate=int(os.environ.get("VOICE_TTS_SAMPLE_RATE", "24000")),
                          settings=TTSSettings(model=self.model, voice=self.voice, language=Language.ZH))
 
+        self.synthesis_pool = ThreadPoolExecutor(max_workers=1) if self.local_model is not None else None
+
+    def _local_chunks(self, segment):
+        results = self.local_model.generate(
+            text=segment,
+            ref_audio=self.local_reference,
+            ref_text=self.local_reference_text,
+            lang_code="chinese",
+            stream=True,
+            verbose=False,
+            temperature=0.7,
+            top_p=0.9,
+            repetition_penalty=1.1,
+            max_tokens=768,
+        )
+        try:
+            for result in results:
+                samples = np.asarray(result.audio).reshape(-1)
+                if samples.size and np.isfinite(samples).all():
+                    yield (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+        finally:
+            results.close()
+
+    async def cleanup(self):
+        if self.synthesis_pool:
+            self.synthesis_pool.shutdown(wait=False)
+        await super().cleanup()
+
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         logging.getLogger(__name__).info("tts_run chars=%d", len(text))
         yield TTSStartedFrame(context_id=context_id)
@@ -196,29 +225,17 @@ class StreamingPCMService(TTSService):
             logging.getLogger(__name__).info("local_tts_start chars=%d", len(text))
             try:
                 for segment in speech_segments(text):
-                    results = self.local_model.generate(
-                        text=segment,
-                        ref_audio=self.local_reference,
-                        ref_text=self.local_reference_text,
-                        lang_code="chinese",
-                        stream=True,
-                        verbose=False,
-                        temperature=0.7,
-                        top_p=0.9,
-                        repetition_penalty=1.1,
-                        max_tokens=768,
-                    )
+                    chunks = self._local_chunks(segment)
+                    loop = asyncio.get_running_loop()
                     try:
-                        for result in results:
-                            samples = np.asarray(result.audio).reshape(-1)
-                            if not np.isfinite(samples).all():
-                                continue
-                            pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
-                            if pcm:
-                                logging.getLogger(__name__).info("local_tts_chunk bytes=%d", len(pcm))
-                                yield TTSAudioRawFrame(pcm, self.sample_rate, 1, context_id=context_id)
+                        while True:
+                            pcm = await loop.run_in_executor(self.synthesis_pool, next, chunks, None)
+                            if pcm is None:
+                                break
+                            yield TTSAudioRawFrame(pcm, self.sample_rate, 1, context_id=context_id)
                     finally:
-                        results.close()
+                        # Serialize close behind any in-flight MLX call, even on interruption.
+                        self.synthesis_pool.submit(chunks.close)
             except Exception as error:
                 logging.getLogger(__name__).warning("local_tts_failed error_type=%s", type(error).__name__)
                 yield ErrorFrame("语音合成失败，可以继续对话")

@@ -21,7 +21,7 @@ from .tickets import issue_ticket, verify_ticket
 MAX_SESSIONS = 4
 ESTABLISH_TIMEOUT = 30
 DISCONNECT_GRACE = 15
-active_workers = set()
+active_workers = {}
 
 
 def create_app():
@@ -206,6 +206,7 @@ def create_app():
         except Exception:
             raise HTTPException(503, "TTS is not configured") from None
 
+    @app.post("/speak/session")
     @app.post("/speak")
     async def speak(request: Request):
         if not host_token or len(host_token) < 16:
@@ -215,14 +216,20 @@ def create_app():
             raise HTTPException(401, "Unauthorized")
         body = await request.json()
         text = str(body.get("text") or "").strip()
-        if not text:
-            raise HTTPException(400, "text is required")
-        for worker in list(active_workers):
-            try:
-                await worker.queue_frame(TTSSpeakFrame(text[:1000]))
-                return {"ok": True, "workers": len(active_workers)}
-            except Exception:
+        key = body.get("noticeId")
+        cancel = body.get("cancel") is True
+        if key is not None and (not isinstance(key, str) or not 0 < len(key) <= 100):
+            raise HTTPException(400, "invalid noticeId")
+        if (cancel and not key) or (not cancel and not text):
+            raise HTTPException(400, "missing speech or noticeId")
+        for worker, nonce in list(active_workers.items()):
+            if request.url.path == "/speak/session" and body.get("callId") != nonce:
                 continue
+            if cancel:
+                worker.call_playback.withdraw(key)
+            elif not worker.call_playback.enqueue(text[:1000], key):
+                raise HTTPException(429, "playback queue full")
+            return {"ok": True, "workers": len(active_workers)}
         raise HTTPException(409, "no active call")
 
     @app.post("/session")
@@ -281,7 +288,6 @@ def create_app():
             # Lazy imports keep health/session/tests independent of the media stack.
             from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
             from pipecat.workers.runner import WorkerRunner
-            from pipecat.frames.frames import TTSSpeakFrame
             from .pipeline import build_pipeline
 
             connection = SmallWebRTCConnection()
@@ -292,7 +298,7 @@ def create_app():
                 raise HTTPException(503, "语音连接初始化失败，请稍后重试") from None
             try:
                 worker = build_pipeline(connection, identity)
-                active_workers.add(worker)
+                active_workers[worker] = identity["nonce"]
             except Exception as error:
                 logging.getLogger(__name__).warning("voice_pipeline_unavailable error_type=%s", type(error).__name__)
                 await connection.disconnect()
@@ -314,7 +320,7 @@ def create_app():
                     )
                     connection.send_app_message({"type": "voice", "state": "error", "message": "语音连接已结束，请重新打开"})
                 finally:
-                    active_workers.discard(worker)
+                    active_workers.pop(worker, None)
                     logging.getLogger("uvicorn.error").info(
                         "voice_session_finished state=%s duration_seconds=%d",
                         connection.pc.connectionState, int(loop.time() - started),
