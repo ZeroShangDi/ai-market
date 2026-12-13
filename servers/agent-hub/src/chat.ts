@@ -183,6 +183,7 @@ export class ChatService {
       attachments: attachments.length ? message.attachments || [] : []
     };
     const entry = this.agents.get(message.agent);
+    let handedOff = false;
     let markedRead = false;
     const onAccepted = async () => {
       if (!markedRead && this.link) {
@@ -197,15 +198,21 @@ export class ChatService {
         turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route, mode: this.mode,
         direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.lifetime.signal,
         onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
-        notify: (text) => this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement' }, entry.id)
+        notify: (text) => {
+          handedOff = true;
+          return this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement',
+            taskId: message.id, taskStatus: 'processing' }, entry.id);
+        }
       });
       const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
+      if (handedOff) Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
       else await this.reply(result.text, source, entry.id);
     } catch (error) {
       this.lifetime.signal.throwIfAborted();
       const detail = (error as Error).message.slice(0, 120);
-      await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`, undefined, entry.id);
+      await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`,
+        handedOff ? { target: 'agent', taskId: message.id, taskStatus: 'failed' } : undefined, entry.id);
     }
   }
 

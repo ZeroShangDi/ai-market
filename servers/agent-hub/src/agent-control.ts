@@ -10,7 +10,7 @@ export interface AgentStatus {
 export interface AgentSession { id: string; initialMessageSent: boolean }
 export type AgentPrompt = { id: string; kind: 'approval'; title: string; reason: string }
   | { id: string; kind: 'question'; title: string; questions: Array<{ id: string; question: string }> };
-export type AgentPromptResponse = { decision: 'accept' | 'decline' } | { answers: Record<string, string[]> };
+export type AgentPromptResponse = { decision: 'accept' | 'decline' } | { answers: Record<string, string[]>; confirm?: (delivered: boolean) => Promise<void> };
 export type HandleAgentPrompt = (prompt: AgentPrompt, signal: AbortSignal) => Promise<AgentPromptResponse>;
 export interface SessionView {
   id: string; ready?: boolean; readinessReason?: string; messages: Array<{ id?: string; role: string; text: string }>;
@@ -65,7 +65,8 @@ export class AgentControlClient implements AgentControl {
   }
   readSession(sessionId: string, signal?: AbortSignal): Promise<SessionView> { return this.call('session.read', {}, sessionId, signal); }
   async respond(sessionId: string, requestId: string, response: AgentPromptResponse): Promise<void> {
-    await this.call('session.respond', { requestId, operationId: randomUUID(), ...response }, sessionId);
+    const payload = 'answers' in response ? { answers: response.answers } : { decision: response.decision };
+    await this.call('session.respond', { requestId, operationId: randomUUID(), ...payload }, sessionId);
   }
   async stopSession(sessionId: string): Promise<void> { await this.call('session.stop', {}, sessionId); }
   async upload(sessionId: string, attachment: { buffer: Buffer; name: string; mime: string }): Promise<string> {
@@ -109,9 +110,15 @@ export async function waitForReply(control: AgentControl, sessionId: string, bas
           const item = { id: prompt.id, cancel: new AbortController(), error: undefined as unknown };
           pending = item;
           void onPrompt(prompt, item.cancel.signal).then(async response => {
-            item.cancel.signal.throwIfAborted();
-            signal?.throwIfAborted();
-            await control.respond(sessionId, prompt.id, response);
+            let delivered = false;
+            try {
+              item.cancel.signal.throwIfAborted();
+              signal?.throwIfAborted();
+              await control.respond(sessionId, prompt.id, response);
+              delivered = true;
+            } finally {
+              if ('answers' in response) await response.confirm?.(delivered);
+            }
           }).catch(error => { if (!item.cancel.signal.aborted) item.error = error; });
         }
       } else if (view.answer.fingerprint !== baseline) {

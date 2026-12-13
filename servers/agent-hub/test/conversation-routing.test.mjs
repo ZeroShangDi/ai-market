@@ -10,7 +10,7 @@ const router = new TurnRouter(new RuleTextIntentRouter());
 const turn = (text, extra = {}) => ({ kind: 'text', text, fromVoice: false, attachments: [], ...extra });
 
 test('text and transcribed speech share routing; attachments cannot enter fast text mode', async () => {
-  for (const [text, target] of [['你好', 'direct'], ['解释一下光合作用', 'direct'], ['查询任务进度', 'read'], ['翻看上次聊天记录', 'read'], ['继续上次的任务', 'agent'], ['搜索今天的天气', 'agent']]) {
+  for (const [text, target] of [['你好', 'direct'], ['补充回答桌面 Agent 的提问：\n格式？\n我的回答：PDF', 'agent'], ['解释一下光合作用', 'direct'], ['查询任务进度', 'read'], ['翻看上次聊天记录', 'read'], ['继续上次的任务', 'agent'], ['搜索今天的天气', 'agent']]) {
     const textRoute = await router.route(turn(text));
     const voiceRoute = await router.route(turn(text, { kind: 'voice', fromVoice: true }));
     assert.equal(textRoute.target, target, text);

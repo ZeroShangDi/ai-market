@@ -41,6 +41,9 @@ test('classification and acknowledgement do not mark read; uncertain or unconfig
   const { chat, reads, sent } = setup({ name: 'llm', reply: async () => 'unused' }, { name: 'cmb', reply: async () => { throw new Error('unknown'); } }, router);
   await chat.handle(incoming);
   assert.equal(sent[0].source.reason, 'acknowledgement'); assert.deepEqual(reads, []);
+  assert.equal(sent[0].source.taskStatus, 'processing');
+  assert.equal(sent[1].source.taskId, incoming.id);
+  assert.equal(sent[1].source.taskStatus, 'failed');
   const missing = setup(new UnconfiguredDialogue(), null);
   await missing.chat.handle(incoming); assert.deepEqual(missing.reads, []);
 });

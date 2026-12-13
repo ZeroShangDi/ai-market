@@ -185,3 +185,15 @@ test('restored CLI question is delivered before new work, without replaying the 
       answer: { complete: true, text: writes.length === 2 ? 'new answer' : 'old', fingerprint: String(writes.length) } };
   });
 });
+
+test('closed native request reports failed delivery instead of confirming an answer', async () => {
+  const receipts = [];
+  const control = {
+    readSession: async () => ({ waitingForInput: true, pendingInput: { id: 'original', kind: 'question' } }),
+    respond: async () => { throw Error('closed'); }
+  };
+  await assert.rejects(waitForReply(control, 'bound', '', AbortSignal.timeout(3000), async () => ({
+    answers: { q: ['A'] }, confirm: async ok => { receipts.push(ok); }
+  })), /closed/);
+  assert.deepEqual(receipts, [false]);
+});
