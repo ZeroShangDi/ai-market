@@ -1,10 +1,11 @@
+import { startTriggers } from './triggers';
 import path from 'node:path';
 import fs from 'node:fs';
 import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
+import { clipboard, app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
 import { startAgentLink, startHub, startVoice, type HubHandle, type LinkHandle, type VoiceHandle } from './services';
 import { loadSettings, publicSettings, saveSettings, type WorkbenchSettings } from './settings';
 import { installedAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
@@ -329,6 +330,32 @@ app.whenReady().then(async () => {
   settingsFile = path.join(app.getPath('userData'), 'settings.json');
   settings = loadSettings(settingsFile);
   try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
+  const triggerRoot = path.join(path.dirname(settingsFile), 'triggers');
+  try {
+    const triggers = startTriggers(triggerRoot, id => installedAgents(settings).some(a => a.id === id),
+      async (binding, text, onAccepted) => {
+        const agent = installedAgents(settings).find(a => a.id === binding.agentId);
+        if (!controller || !agent?.connected) throw Object.assign(new Error(), { code: 'UNAVAILABLE' });
+        // Load the same built adapter as Agent Hub, keeping the controller token in the main process.
+        const { ControllerDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/adapters/controller.js'));
+        const dialogue = new ControllerDialogue({
+          endpoint: controller.endpoint, token: controller.token, provider: agent.entry,
+          createRequiresMessage: agent.createRequiresMessage, workspace: binding.workspace,
+          sessionFile: path.join(triggerRoot, binding.id + '.json')
+        });
+        return dialogue.reply(text, [], { signal: AbortSignal.timeout(30 * 60_000), onAccepted: async () => onAccepted() });
+      });
+    ipcMain.handle('triggers:list', triggers.list);
+    ipcMain.handle('triggers:create', (_, input) => triggers.create(input));
+    ipcMain.handle('triggers:copy', (_, id) => {
+      const secret = triggers.secret(id);
+      if (!secret) throw new Error('触发器不存在');
+      clipboard.writeText(secret);
+    });
+    ipcMain.handle('triggers:remove', (_, id) => triggers.remove(id));
+  } catch {
+    ipcMain.handle('triggers:list', () => { throw new Error('无法读取触发器配置'); });
+  }
   seedCharacters(repoRoot);
   ensureWorkspaces(settings);
   void startAll().catch(() => { /* Show startup failure in Agent state. */ });

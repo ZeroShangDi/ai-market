@@ -16,6 +16,7 @@ const state = {
 };
 
 const PAGES = {
+  triggers: { title: '触发器', subtitle: '' },
   agents: {
     title: 'Agent',
     subtitle: '一台电脑，多个好友。手机扫码后，这里启用的 Agent 会分别出现在手机上。'
@@ -88,7 +89,7 @@ function renderTopbar() {
 
   } else if (state.page === 'characters') {
     // TODO: 新增人物入口。
-  } else {
+  } else if (state.page === 'settings') {
     actions.push('<button class="btn ghost" data-act="diagnose">检测网络</button>');
     actions.push('<button class="btn primary" data-act="save-settings">保存设置</button>');
   }
@@ -119,6 +120,7 @@ function renderPage() {
   const pages = $('#pages');
   if (state.page === 'agents') pages.innerHTML = agentsPage();
   else if (state.page === 'characters') pages.innerHTML = charactersPage();
+  else if (state.page === 'triggers') renderTriggers(pages);
   else pages.innerHTML = settingsPage();
   pages.classList.toggle('settings-mode', state.page === 'settings');
 }
@@ -751,6 +753,82 @@ const actions = {
     toast('检测完成');
   }
 };
+
+function renderTriggers(pages) {
+  const agents = state.info.agents.filter(a => a.installed);
+  const signature = JSON.stringify(agents.map(a => [a.id, a.name, a.workspace]));
+  if ($('#trigger-list')?.dataset.agents === signature) return;
+  const draft = $('#trigger-name')?.value || '';
+  pages.innerHTML = `
+    <section class="trigger-layout">
+      <div class="card-block">
+        <div class="field"><label for="trigger-name">名称</label>
+          <input id="trigger-name" maxlength="60" placeholder="例如，企微助手"></div>
+        <div class="field"><label for="trigger-agent">Agent</label>
+          <select id="trigger-agent">${agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option>暂无已安装的 Agent</option>'}</select></div>
+        <div class="field"><label for="trigger-dir">工作目录</label>
+          <div class="row"><input id="trigger-dir" readonly value="${esc(agents[0]?.workspace)}">
+          <button class="btn ghost" data-act="trigger-dir">选择目录</button></div></div>
+        <button class="btn primary" data-act="trigger-create" ${agents.length ? '' : 'disabled'}>创建触发器</button>
+      </div>
+      <div id="trigger-list"></div>
+    </section>`;
+  $('#trigger-list').dataset.agents = signature;
+  $('#trigger-name').value = draft;
+  $('#trigger-agent').onchange = event => {
+    $('#trigger-dir').value = agents.find(a => a.id === event.target.value)?.workspace || '';
+  };
+  refreshTriggers().catch(error => toast(error.message));
+}
+
+async function refreshTriggers() {
+  const list = $('#trigger-list');
+  const { url, items } = await api.triggers();
+  if (!list?.isConnected) return;
+  list.innerHTML = `
+    <div class="trigger-row"><code>${esc(url || 'WS 未监听，请检查 34210 端口并重启工作台')}</code>
+      ${url ? '<button class="btn small" data-act="trigger-copy">复制地址</button>' : ''}</div>
+    ${items.map(item => `
+      <article class="card-block">
+        <h3>${esc(item.name)} · ${esc(state.info.agents.find(a => a.id === item.agentId)?.name || item.agentId)}</h3>
+        <div class="desc">${esc(item.workspace)}</div>
+        <div class="trigger-row"><code>${esc(item.id)}</code>
+          <button class="btn small" data-act="trigger-copy">复制 ID</button>
+          <button class="btn small" data-act="trigger-secret" data-id="${esc(item.id)}">复制密钥</button>
+          <button class="btn small" data-act="trigger-remove" data-id="${esc(item.id)}">删除</button>
+        </div>
+      </article>`).join('') || '<div class="muted">暂无触发器</div>'}`;
+}
+
+Object.assign(actions, {
+  'trigger-dir': async () => {
+    const input = $('#trigger-dir');
+    const selected = await api.selectDirectory(input.value);
+    if (selected) input.value = selected;
+  },
+  'trigger-create': async button => {
+    button.disabled = true;
+    const name = $('#trigger-name');
+    try {
+      await api.createTrigger({ name: name.value, agentId: $('#trigger-agent').value, workspace: $('#trigger-dir').value });
+      name.value = '';
+      await refreshTriggers();
+    } finally { button.disabled = false; }
+  },
+  'trigger-copy': async button => {
+    await navigator.clipboard.writeText(button.parentNode.querySelector('code').textContent);
+    toast('已复制');
+  },
+  'trigger-secret': async button => {
+    await api.copyTriggerSecret(button.dataset.id);
+    toast('密钥已复制，请妥善保管');
+  },
+  'trigger-remove': async button => {
+    if (!confirm('删除触发器并断开连接？已提交给 Agent 的任务可能继续执行。')) return;
+    await api.removeTrigger(button.dataset.id);
+    await refreshTriggers();
+  }
+});
 
 /* fix open-models */
 actions['open-models'] = async () => {

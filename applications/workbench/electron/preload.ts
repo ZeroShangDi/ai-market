@@ -1,6 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 const api = {
+  triggers: () => ipcRenderer.invoke('triggers:list'),
+  createTrigger: (input: unknown) => ipcRenderer.invoke('triggers:create', input),
+  copyTriggerSecret: (id: string) => ipcRenderer.invoke('triggers:copy', id),
+  removeTrigger: (id: string) => ipcRenderer.invoke('triggers:remove', id),
   onInfoChanged: (listener: (state: unknown) => void) => {
     const handler = (_event: unknown, state: unknown) => listener(state);
     ipcRenderer.on('workbench:info-changed', handler);

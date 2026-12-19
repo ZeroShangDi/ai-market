@@ -50,3 +50,5 @@ Workbench 会尝试启动 `servers/voice/.venv/bin/python -m voice_service.serve
 验证：`npm run build`、`npm --prefix ../../servers/agent-hub test`、`python3 ../../plugins/cmb-controller/test_controller.py`。运行状态不是模型收发验收结果；手机端往返、权限待办和不同客户端附件支持范围仍需逐项实测。
 
 Agent 页面固定展示插件声明的五类入口；未安装、已连接、已启动、手机端启停分别展示。详情支持选择目录与查看异常原因。`node --test test/agents.test.cjs` 验证独立状态和全部停用的目录投影。兼容修复由控制器启动时按 `plugins/cmb-controller/patches` 中的可重现补丁核验应用，保留 CMB 自身的平台和客户端边界。
+
+- [触发器 WebSocket 接入文档](TRIGGERS.md)
