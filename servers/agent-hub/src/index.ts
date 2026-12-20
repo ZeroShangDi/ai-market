@@ -7,11 +7,10 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createHubServer } from './server.js';
 import { AgentLinkClient } from './agent-link.js';
-import { LlmClient } from './llm.js';
 import { CmbAdapter } from './adapters/cmb.js';
 import { ChatService } from './chat.js';
 import { createVoiceTranscriber } from './voice.js';
-import { createRouter } from './routing/index.js';
+import { configuredRouter, configuredDialogue } from './routing/index.js';
 import { CmbDialogue, LlmDialogue, UnconfiguredDialogue, type DialogueBackend } from './dialogue.js';
 import { DshAdapter } from './adapters/dsh.js';
 import { DshConnectorAdapter } from './adapters/dsh-connector.js';
@@ -49,8 +48,7 @@ function llmConfig(): { url: string; key: string; model: string } | null {
 }
 
 function llmDialogue(): LlmDialogue | null {
-  const config = llmConfig();
-  return config ? new LlmDialogue(new LlmClient({ url: config.url, apiKey: config.key, model: config.model })) : null;
+  return configuredDialogue(llmConfig());
 }
 
 function cmbDialogue(entry: string): CmbDialogue | null {
@@ -151,9 +149,8 @@ async function main() {
   const voiceToken = process.env.VOICE_HOST_TOKEN || '';
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
-  const intentLlm = config ? new LlmClient({ url: config.url, apiKey: config.key, model: config.model, timeoutMs: 8000 }) : undefined;
   const mode = loadConversationPlugin().normalizeMode(process.env.HUB_CONVERSATION_MODE, Boolean(config));
-  const chat = new ChatService(registry, transcriber, createRouter(intentLlm), mode);
+  const chat = new ChatService(registry, transcriber, configuredRouter(config), mode);
   const managed = Boolean(process.env.CMB_CONTROLLER_URL);
   let refreshingController = false;
   let link: AgentLinkClient | null = null;

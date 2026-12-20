@@ -9,6 +9,7 @@ interface Context {
   files: { buffer: Buffer; name: string; mime: string }[];
   kind?: string;
   signal: AbortSignal;
+  notify(text: string): void;
   addOutput(buffer: Buffer, name: string, mime: string): void;
   setStop(callback: () => Promise<boolean>): void;
   onPrompt(prompt: Prompt, signal: AbortSignal): Promise<unknown>;
@@ -47,6 +48,7 @@ export async function startTriggers(root: string, installed: (id: string) => boo
       const signal = AbortSignal.any([revoked.signal, AbortSignal.timeout(24 * 3600000)]);
       const outputs: { id: string; name: string; mime: string; size: number }[] = [];
       const context: Context = {
+        notify: text => channel.progress(requestId, 'notification', text),
         addOutput: (buffer, name, mime) => { outputs.push(files.save(buffer, name, mime)); },
         signal, kind: job.kind,
         files: (job.attachments || []).map(id => {
@@ -72,7 +74,7 @@ export async function startTriggers(root: string, installed: (id: string) => boo
         })
       };
       try {
-        const text = await run(binding, job.text, () => publish({ type: 'accepted', requestId }), context);
+        const text = await run(binding, job.text, () => channel.progress(requestId, 'accepted'), context);
         return { type: 'reply', text, ...(outputs.length ? { attachments: outputs } : {}) };
       } finally { pending = undefined; stop = undefined; }
     }, publish);
@@ -101,6 +103,7 @@ export async function startTriggers(root: string, installed: (id: string) => boo
       }
       if (msg.type === 'cancel') {
         if (channel.cancel(requestId)) return;
+        if (msg.onlyQueued === true) throw problem('NOT_QUEUED');
         if (!stop || channel.status().running !== requestId || !await stop()) throw problem('STOP_UNCONFIRMED');
         return reply({ type: 'stop_requested' });
       }
@@ -145,7 +148,8 @@ export async function startTriggers(root: string, installed: (id: string) => boo
           (msg.kind === 'audio' && attachments.length !== 1)) throw problem('INVALID_MESSAGE');
       const job = channel.enqueue({ requestId, text, attachments, kind: ['image','audio','file','voiceText'].includes(msg.kind) ? msg.kind : 'text' });
       if (job.result) return send(ws, job.result);
-      reply({ type: job.state });
+      if (job.state === 'running') reply({ type: job.state });
+      else if (!channel.announce(job.requestId)) reply({ type: job.state });
       await channel.tick();
     }
     return {

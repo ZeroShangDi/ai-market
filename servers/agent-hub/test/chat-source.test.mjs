@@ -38,10 +38,9 @@ test('replies carry direct or desktop agent source metadata', async () => {
   await chat.handle(message('查一下天气', 'm2'));
   assert.deepEqual(sent.map((item) => item.source), [
     { target: 'direct', backend: 'llm', reason: 'direct-text' },
-    { target: 'agent', backend: 'router', reason: 'acknowledgement' },
     { target: 'agent', backend: 'dsh', reason: 'search' }
   ]);
-  assert.deepEqual(sent.map((item) => item.agent), ['dsh', 'dsh', 'dsh']);
+  assert.deepEqual(sent.map((item) => item.agent), ['dsh', 'dsh']);
 });
 
 test('routing to an unavailable agent does not fabricate tool results using the fast model', async () => {

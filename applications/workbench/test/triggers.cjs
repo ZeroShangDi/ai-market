@@ -102,6 +102,7 @@ test('durable offline queue, dedup, prompts, files, cancellation and missed resu
       calls++;
       accept();
       if (text === 'ask') {
+        ctx.notify('模型提示');
         assert.equal(ctx.files[0].buffer.toString(), 'abc');
         const { decision } = await ctx.onPrompt({ kind: 'approval', title: 'permit' }, ctx.signal);
         assert.equal(decision, 'accept');
@@ -137,10 +138,13 @@ test('durable offline queue, dedup, prompts, files, cancellation and missed resu
   other.send(ask);
   assert.equal((await other.next('error')).code, 'INVALID_MESSAGE');
   c.send(ask);
-  await c.next('queued');
+  await c.next('received','a');
+  assert.equal((await c.next('queued')).position, 1);
+  await c.next('waiting_agent','a');
   c.send({ type: 'message', requestId: 'b', text: 'never' });
-  await c.next('queued','b');
+  assert.equal((await c.next('queued','b')).position, 2);
   c.send({ type: 'cancel', requestId: 'b' });
+  await c.next('cancelled','b');
   assert.equal((await c.next('error','b')).code, 'CANCELLED');
   assert.equal(calls, 0);
   await close();
@@ -148,7 +152,10 @@ test('durable offline queue, dedup, prompts, files, cancellation and missed resu
   c = await connect(a);
   assert.equal(c.ready.pending, 1);
   online = true;
+  assert.equal((await c.next('notification','a')).text, '模型提示');
   const prompt = await c.next('prompt');
+  c.send({ type: 'cancel', requestId: 'a', onlyQueued: true });
+  assert.equal((await c.next('error','a')).code, 'NOT_QUEUED');
   c.send({ type: 'approval', requestId: 'a', id: 'stale', decision: 'allow' });
   assert.equal((await c.next('error','a')).code, 'STALE_PROMPT');
   c.send({ type: 'approval', requestId: 'a', id: prompt.id, decision: 'allow' });

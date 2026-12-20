@@ -856,6 +856,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const body = await readBody(req);
       if (!Array.isArray(body.ids) || body.ids.length > 100 || body.ids.some((id: unknown) => typeof id !== 'string')) return json(res, 400, { ok: false, error: 'INVALID_IDS' });
       store.markRead(body.ids);
+      chatSocket.accepted(body.ids);
       return json(res, 200, { ok: true });
     }
 
@@ -900,6 +901,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const source = replySource(body.source);
       const agent = String(body.agent || '').trim().slice(0, 40) || defaultAgent();
+      if (source?.reason === 'acknowledgement') chatSocket.notify(agent, text);
       const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       flushWaiters();
       return json(res, 200, { ok: true, id: message.id, seq: message.seq });

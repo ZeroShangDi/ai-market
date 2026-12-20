@@ -61,12 +61,14 @@ test('read-only query avoids reply/send, and acknowledgement remains distinct fr
   const sent = [], activity = [], prompts = [];
   const direct = { name: 'llm', reply: async () => 'fast', summarize: async text => `摘要：${text}` };
   const agent = { name: 'cmb', reply: async text => { prompts.push(text); return '真实结果'; }, read: async query => `只读${query}` };
-  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null, router);
+  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null,
+    new TurnRouter(new RuleTextIntentRouter(), { complete: async () => JSON.stringify({notify:true,text:'模型决定提示'}) }));
   chat.attach({ send: async (text, attachments, source) => sent.push({ text, source }), setActivity: async (id, state) => activity.push(state) });
   await chat.handle({ id: '1', agent: 'codex', direction: 'in', text: '查询任务进度' });
   assert.equal(sent[0].text, '只读status'); assert.equal(prompts.length, 0);
   await chat.handle({ id: '2', agent: 'codex', direction: 'in', text: '部署这个项目' });
   assert.equal(sent[1].source.reason, 'acknowledgement');
+  assert.equal(sent[1].text, '模型决定提示');
   assert.equal(sent[2].text, '摘要：真实结果');
   assert.equal(sent[2].source.target, 'agent');
   assert.deepEqual(prompts, ['部署这个项目']);
@@ -95,3 +97,15 @@ test('short audio without ASR is rejected instead of being silently sent to a de
   assert.match(sent[0], /语音识别服务未配置/);
   assert.deepEqual(activity, []);
 });
+
+test('shared route only emits opt-in model notifications, even in Agent mode',async()=>{
+  const {runMessage,createRouter}=await import('../dist/routing/index.js')
+  for(const raw of ['{"notify":false}', 'bad', null, '{"notify":true,"text":"模型提示"}']) {
+    const notes=[]
+    const model={complete:async()=>{if(!raw)throw Error('offline');return raw}}
+    const {result}=await runMessage(createRouter(model),{mode:'agent',turn:turn('整理项目'),
+      direct:{name:'llm'},agent:{name:'ds',reply:async()=> 'done'},notify:async text=>notes.push(text)})
+    assert.equal(result.text,'done')
+    assert.deepEqual(notes,raw?.includes('模型提示')?['模型提示']:[])
+  }
+})

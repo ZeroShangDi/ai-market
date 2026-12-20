@@ -8,6 +8,7 @@ import { cleanForSpeech } from './skills.js';
 import { AgentControlError } from './agent-control.js';
 
 import { collectOutputs } from './outputs.js';
+import { runMessage } from './routing/index.js';
 import { prepareMedia } from './media.js';
 
 interface ActivityLease {
@@ -150,10 +151,8 @@ export class ChatService {
       await startActivity();
     };
     try {
-      const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
-      const started = Date.now();
-      const result = await loadConversationPlugin().run({
-        turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route, mode: this.mode,
+      const { result, route, started } = await runMessage(this.router, {
+        turn: { ...turn, attachments }, mode: this.mode,
         direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
         onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
         notify: (text) => this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement' }, entry.id)

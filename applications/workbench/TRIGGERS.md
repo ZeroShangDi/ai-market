@@ -2,6 +2,12 @@
 
 通过本机服务把企微、邮件或其他渠道的一组消息交给指定桌面 Agent。一个触发器绑定一个 Agent、一个目录和一个持续会话。不同群或用户需要隔离上下文时，分别创建触发器。
 
+## 调用链
+
+手机配对 WS / 外部触发器 WS → Agent Link 的 Channel → Agent Hub 的 runMessage → Conversation Router → Control → 对应 Agent。手机走 Agent Link 服务，外部触发器在工作台进程直接加载同一 Channel 模块。两个入口分别鉴权，队列和会话隔离。扫码、手机控制、实时语音保持独立。
+
+两个入口使用工作台的路由模式和模型配置。自动模式可由快模型直接答复，仅 Agent 模式保留指定 Agent 和只读查询。配置模型后，交给 Agent 的任务也会将最多 4000 字符输入及附件数交给路由模型判断是否提示。模型未配置、选择静默、输出无效或超时时，不发送固定回执。渠道不要把状态码拼成聊天回复。
+
 ## 基础用法
 
 1. 在工作台「触发器」填写名称，选择已安装的 Agent 和目录，点击「创建触发器」。
@@ -68,7 +74,7 @@ socket.onclose = ({ code }) => console.log('连接结束', code)
 |history|可选 offset、requestId|从 0 起按接收顺序分页，每页最多 20 项|
 |resume|可选 requestId|补发本触发器未确认的终态结果和当前待办，以 resumed 结束|
 |ack|原 requestId|确认已消费结果，返回 acknowledged|
-|cancel|原 requestId|撤销排队请求，运行中则请求 Control 停止|
+|cancel|原 requestId、可选 onlyQueued|撤销排队请求，运行中则请求 Control 停止。onlyQueued 为 true 时队列已变化返回 NOT_QUEUED，保留正在执行的任务|
 |approval|原 requestId、待办 id、decision|人工选择 allow 或 deny|
 |answer|原 requestId、待办 id、answers|提交人工回答，每个问题恰好一项|
 
@@ -78,7 +84,11 @@ socket.onclose = ({ code }) => console.log('连接结束', code)
 |---|---|---|
 |ready|id、online、connected、pending、running、queuedId、waiting|认证成功。online 表示 Agent 可用，connected 是本触发器连接数|
 |status|online、pending、running、queuedId|状态变化推送。主动查询还包含 connected 和 waiting|
-|queued|requestId|已持久化，含等待 Agent 上线或前一轮结束的时间|
+|received|requestId|新请求首次持久化，重复投递不再触发|
+|queued|requestId、position|入队或重查时的等待序号，从 1 开始，不含正在执行的任务|
+|waiting_agent|requestId|本次入队或重查时 Agent 离线|
+|notification|requestId、text|路由模型选择发送的非终态提示，不代表后端已接收，不发送 ack|
+|cancelled|requestId|任务已取消，兼容旧协议仍随后发送 error/CANCELLED，终态只处理一次|
 |running|requestId|开始调度。重复请求也可能返回当前状态|
 |accepted|requestId|后端确认已接收，继续等待结果|
 |prompt|requestId、id、prompt|人工审批或问题，重连时重新展示有效待办|

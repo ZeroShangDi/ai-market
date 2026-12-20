@@ -37,7 +37,7 @@ test('fast backend confirms read only after a successful HTTP response; rejected
 });
 
 test('classification and acknowledgement do not mark read; uncertain or unconfigured backend stays unread', async () => {
-  const router = new TurnRouter(new LlmTextIntentRouter({ complete: async () => '{"target":"agent","needsSearch":false,"needsTask":true,"reason":"task"}' }));
+  const router = new TurnRouter(new LlmTextIntentRouter({ complete: async () => '{"target":"agent","needsSearch":false,"needsTask":true,"reason":"task"}' }), {complete: async () => JSON.stringify({notify:true,text:"模型提示"})});
   const { chat, reads, sent } = setup({ name: 'llm', reply: async () => 'unused' }, { name: 'cmb', reply: async () => { throw new Error('unknown'); } }, router);
   await chat.handle(incoming);
   assert.equal(sent[0].source.reason, 'acknowledgement'); assert.deepEqual(reads, []);

@@ -80,6 +80,18 @@ export class Channel {
     return Array.isArray(list) && list.some(item => item.id === fileId);
   }
   history() { return structuredClone(this.rows); }
+  progress(requestId: string, type: 'notification' | 'accepted', text?: string) {
+    if (this.status().running !== requestId) return;
+    this.trace(type, requestId);
+    this.emit({ type, requestId, ...(text ? { text } : {}) });
+  }
+  announce(requestId: string) {
+    const index = this.rows.filter(r => r.state === 'queued').findIndex(r => r.requestId === requestId);
+    if (index < 0) return false;
+    this.emit({ type: 'queued', requestId, position: index + 1 });
+    if (!this.online()) this.emit({ type: 'waiting_agent', requestId });
+    return true;
+  }
   enqueue(turn: Turn) {
     if (!validId(turn.requestId)) throw problem('INVALID_MESSAGE');
     const prior = this.rows.find(r => r.requestId === turn.requestId);
@@ -93,6 +105,7 @@ export class Channel {
     this.rows = this.rows.filter(r => r.state !== 'done' || r.at > Date.now() - 7 * 86400000);
     this.rows.push(row);
     try { this.save(); } catch (e) { this.rows.pop(); throw e; }
+    this.emit({ type: 'received', requestId: row.requestId });
     this.trace('queued', row.requestId);
     return row;
   }
@@ -114,6 +127,7 @@ export class Channel {
     row.result = { ...result, requestId: row.requestId };
     this.save();
     this.trace(String(result.type), row.requestId, result.code as string | undefined);
+    if (result.code === 'CANCELLED') this.emit({ type: 'cancelled', requestId: row.requestId });
     this.emit(row.result);
   }
   close() { this.closed = true; }

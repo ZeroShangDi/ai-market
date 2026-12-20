@@ -8,6 +8,7 @@ interface ConversationPlugin {
   normalizeMode(mode: unknown, hasLlm: boolean): ConversationMode;
   directPrompt: string;
   intentPrompt: string;
+  notification(model: unknown, turn: Turn): Promise<string | undefined>;
   ruleRoute(text: string): TextIntent;
   validateIntent(value: unknown): TextIntent;
   routeMode(mode: ConversationMode, turn: Turn, hasLlm: boolean, automatic: () => Promise<RouteDecision>): Promise<RouteDecision>;

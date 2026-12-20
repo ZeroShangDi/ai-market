@@ -145,6 +145,7 @@ export function phoneChat(access: Access, token: string) {
         const channel = bind(agent);
         if (type === 'message') {
           const row = channel.enqueue(access.prepare(msg));
+          channel.announce(row.requestId);
           reply({ id: row.id, seq: 0, state: row.state });
           void channel.tick().catch(() => {});
           return;
@@ -167,6 +168,18 @@ export function phoneChat(access: Access, token: string) {
   return {
     wss, tick, reset,
     flush() { for (const peer of peers.values()) peer.flush(); },
+    accepted(ids: string[]) {
+      for (const [agent, item] of running) {
+        const channel = channels.get(agent);
+        const id = channel?.status().running;
+        if (id && ids.includes(item.id)) channel!.progress(id, 'accepted');
+      }
+    },
+    notify(agent: string, text: string) {
+      const channel = channels.get(agent);
+      const id = channel?.status().running;
+      if (id) channel!.progress(id, 'notification', text);
+    },
     done(agent: string, id: string) {
       const item = running.get(agent);
       if (item?.id === id) item.finish();

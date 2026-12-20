@@ -346,7 +346,10 @@ app.whenReady().then(async () => {
           createRequiresMessage: agent.createRequiresMessage, workspace: binding.workspace,
           sessionFile: path.join(triggerRoot, binding.id + '.json')
         });
-        const { loadConversationPlugin } = require(path.join(repoRoot, 'servers/agent-hub/dist/conversation-plugin.js'));
+        const { runMessage, configuredRouter, configuredDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/routing/index.js'));
+        const { UnconfiguredDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/dialogue.js'));
+        const router = configuredRouter(settings.model);
+        const direct = configuredDialogue(settings.model) || new UnconfiguredDialogue();
         const { collectOutputs } = require(path.join(repoRoot, 'servers/agent-hub/dist/outputs.js'));
         const { cleanForSpeech } = require(path.join(repoRoot, 'servers/agent-hub/dist/skills.js'));
         const { prepareMedia } = require(path.join(repoRoot, 'servers/agent-hub/dist/media.js'));
@@ -356,13 +359,14 @@ app.whenReady().then(async () => {
         const turn = await prepareMedia(context.kind, text, context.files, transcriber);
         context.setStop(() => dialogue.stopTurn(context.signal));
         let accepted = false;
-        const started = Date.now();
-        const result = await loadConversationPlugin().run({
-          turn, mode: 'agent', direct: dialogue, agent: dialogue,
+        const { started, result, route } = await runMessage(router, {
+          turn: { ...turn, kind: turn.fromVoice ? 'voice' : context.kind || 'text' },
+          mode: settings.conversationMode, direct, agent: dialogue,
+          notify: async (text: string) => context.notify(text),
           signal: context.signal, onPrompt: context.onPrompt,
           onAccepted: async () => { if (!accepted) onAccepted(); accepted = true; }
         });
-        for (const file of collectOutputs(binding.workspace, result.text, started)) {
+        if (result.target === 'agent' && route?.target !== 'read') for (const file of collectOutputs(binding.workspace, result.text, started)) {
           context.addOutput(file.buffer, file.name, file.mime);
         }
         if (transcriber && turn.fromVoice) {
