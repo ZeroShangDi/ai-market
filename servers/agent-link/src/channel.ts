@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 
 export interface Turn {
@@ -65,6 +65,20 @@ export class Channel {
       queuedId: this.rows.find(r => r.state === 'queued')?.requestId || null,
       running: this.rows.find(r => r.state === 'running')?.requestId || null };
   }
+  trace(event: string, requestId: string, code?: string) {
+    try {
+      const trace = path.join(path.dirname(this.file), 'events.ndjson');
+      if (fs.existsSync(trace) && fs.statSync(trace).size > 1024 * 1024) fs.renameSync(trace, trace + '.old');
+      const ref = createHash('sha256').update(requestId).digest('hex').slice(0, 12);
+      const at = Date.now();
+      const elapsed = at - (this.rows.find(r => r.requestId === requestId)?.at ?? at);
+      fs.appendFileSync(trace, JSON.stringify({ at, ref, event, elapsed, code }) + '\n', { mode: 0o600 });
+    } catch { /* Diagnostics never affect dispatch. */ }
+  }
+  hasOutput(requestId: string, fileId: string) {
+    const list = this.rows.find(row => row.requestId === requestId)?.result?.attachments;
+    return Array.isArray(list) && list.some(item => item.id === fileId);
+  }
   history() { return structuredClone(this.rows); }
   enqueue(turn: Turn) {
     if (!validId(turn.requestId)) throw problem('INVALID_MESSAGE');
@@ -79,11 +93,13 @@ export class Channel {
     this.rows = this.rows.filter(r => r.state !== 'done' || r.at > Date.now() - 7 * 86400000);
     this.rows.push(row);
     try { this.save(); } catch (e) { this.rows.pop(); throw e; }
+    this.trace('queued', row.requestId);
     return row;
   }
   ack(id: string) {
     const row = this.rows.find(r => r.requestId === id && r.result);
     if (!row) throw problem('NOT_FOUND');
+    this.trace('ack', id);
     row.ack = true;
     this.save();
   }
@@ -97,6 +113,7 @@ export class Channel {
     row.state = 'done';
     row.result = { ...result, requestId: row.requestId };
     this.save();
+    this.trace(String(result.type), row.requestId, result.code as string | undefined);
     this.emit(row.result);
   }
   close() { this.closed = true; }
@@ -117,12 +134,13 @@ export class Channel {
     try {
       row.state = 'running';
       try { this.save(); } catch (error) { row.state = 'queued'; throw error; }
+      this.trace('running', row.requestId);
       this.emit({ type: 'running', requestId: row.requestId });
       let result;
       try { result = await this.execute(row); }
       catch (error: any) {
         const code = error?.code;
-        result = { type: 'error', code: ['NEEDS_USER_INPUT','OUTCOME_UNKNOWN','UNAVAILABLE','CANCELLED','VOICE_UNAVAILABLE'].includes(code) ? code : 'AGENT_FAILED' };
+        result = { type: 'error', code: ['SESSION_NOT_READY','NEEDS_USER_INPUT','OUTCOME_UNKNOWN','UNAVAILABLE','CANCELLED','VOICE_UNAVAILABLE'].includes(code) ? code : 'AGENT_FAILED' };
       }
       this.finish(row, result);
     } finally { this.active = false; }

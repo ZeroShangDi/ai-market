@@ -7,6 +7,7 @@ import { loadConversationPlugin } from './conversation-plugin.js';
 import { cleanForSpeech } from './skills.js';
 import { AgentControlError } from './agent-control.js';
 
+import { collectOutputs } from './outputs.js';
 import { prepareMedia } from './media.js';
 
 interface ActivityLease {
@@ -150,6 +151,7 @@ export class ChatService {
     };
     try {
       const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
+      const started = Date.now();
       const result = await loadConversationPlugin().run({
         turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route, mode: this.mode,
         direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
@@ -159,6 +161,16 @@ export class ChatService {
       const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
       else await this.reply(result.text, source, entry.id);
+      if (result.target === 'agent' && route?.target !== 'read') {
+        for (const output of collectOutputs(entry.workspace, result.text, started)) {
+          try {
+            const attachment = await this.link!.upload(output.buffer, output.name, output.mime);
+            await this.link!.send('', [attachment.id], source, entry.id);
+          } catch {
+            await this.reply('有附件未能送达，请在原会话查看。', source, entry.id);
+          }
+        }
+      }
     } catch (error) {
       this.lifetime.signal.throwIfAborted();
       const detail = (error as Error).message.slice(0, 120);

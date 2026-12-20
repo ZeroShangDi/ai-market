@@ -154,6 +154,39 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         bridge.respond.assert_called_once_with('bound', 42, {'decision': 'decline'})
 
+    def test_ds_document_resolves_only_in_original_session(self):
+        base = {'agentId': 'dsh', 'sessionId': 'bound'}
+        self.sessions.call.return_value = {}
+        fid = '435fb650-da69-4102-9508-b114feeebd95'
+        with self.call({**base, 'action': 'session.upload', 'body': {'id': fid, 'name': 'note.txt', 'data': 'aGVsbG8='}}) as response:
+            self.assertEqual(json.load(response)['id'], fid)
+        with self.call({**base, 'action': 'session.send', 'body': {'id': 'op', 'text': 'read', 'attachments': [fid]}}) as response:
+            self.assertEqual(response.status, 200)
+        body = self.sessions.call.call_args.args[-1]
+        self.assertEqual(body['resolvedImages'], [])
+        reference = json.loads(body['text'].split('：')[-1])[0]
+        self.assertEqual(Path(reference['path']).read_bytes(), b'hello')
+        with self.assertRaises(urllib.error.HTTPError):
+            self.call({**base, 'sessionId': 'other', 'action': 'session.send', 'body': {'attachments': [fid]}})
+
+    def test_ds_prompt_and_scoped_answers(self):
+        request = {'id': 'p', 'tool': 'write', 'needsInput': False, 'input': {'reason': 'create note'}}
+        self.sessions.call.side_effect = [{'requests': [request]}, {'requests': [request]}, {'status': 'accepted'}]
+        base = {'agentId': 'dsh', 'sessionId': 'bound'}
+        with self.call({**base, 'action': 'session.read'}) as response:
+            self.assertEqual(json.load(response)['pendingInput']['kind'], 'approval')
+        with self.call({**base, 'action': 'session.respond', 'body': {'operationId': 'op', 'requestId': 'p', 'decision': 'decline'}}) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.sessions.call.call_args.args, ('deepseek', 'respond', 'bound', {
+            'id': 'op', 'requestId': 'p', 'decision': 'decline'}))
+        request['input']['reason'] = 'x' * 301
+        self.assertIsNone(controller.mobile_prompt(request, 'deepseek'))
+        request.update(needsInput=True, input={'questions': [{'id': 'q', 'question': 'which?'}]})
+        self.sessions.call.side_effect = [{'requests': [request]}, {'status': 'accepted'}]
+        with self.call({**base, 'action': 'session.respond', 'body': {'operationId': 'op', 'requestId': 'p', 'answers': {'q': ['A']}}}) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.sessions.call.call_args.args[-1]['answers']['q']['answers'], ['A'])
+
     def test_claude_cli_answers_are_forwarded_to_the_original_session(self):
         self.sessions.adapters['claude'].cli.contains.return_value = True
         self.sessions.call.side_effect = [

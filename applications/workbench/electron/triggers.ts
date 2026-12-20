@@ -9,6 +9,7 @@ interface Context {
   files: { buffer: Buffer; name: string; mime: string }[];
   kind?: string;
   signal: AbortSignal;
+  addOutput(buffer: Buffer, name: string, mime: string): void;
   setStop(callback: () => Promise<boolean>): void;
   onPrompt(prompt: Prompt, signal: AbortSignal): Promise<unknown>;
 }
@@ -43,8 +44,10 @@ export async function startTriggers(root: string, installed: (id: string) => boo
       if (directory(row.workspace) !== row.workspace) throw problem('UNAVAILABLE');
       const { secret, ...binding } = row;
       const { requestId } = job;
-      const signal = AbortSignal.any([revoked.signal, AbortSignal.timeout(1800000)]);
+      const signal = AbortSignal.any([revoked.signal, AbortSignal.timeout(24 * 3600000)]);
+      const outputs: { id: string; name: string; mime: string; size: number }[] = [];
       const context: Context = {
+        addOutput: (buffer, name, mime) => { outputs.push(files.save(buffer, name, mime)); },
         signal, kind: job.kind,
         files: (job.attachments || []).map(id => {
           const { name, mime } = files.get(id)!;
@@ -52,20 +55,25 @@ export async function startTriggers(root: string, installed: (id: string) => boo
         }),
         setStop: fn => { stop = fn; },
         onPrompt: (prompt, cancelled) => new Promise((resolve, reject) => {
-          const event = { type: 'prompt', id: randomUUID(), requestId, prompt };
+          const { id: nativeId, ...visible } = prompt as Prompt & { id?: string };
+          const event = { type: 'prompt', id: randomUUID(), requestId, prompt: visible };
           const abort = () => {
-            if (pending?.event === event) pending = undefined;
+            if (pending?.event === event) {
+              pending = undefined;
+              publish({ type: 'prompt_closed', requestId, id: event.id });
+            }
             reject(problem('NEEDS_USER_INPUT'));
           };
           if (cancelled.aborted || signal.aborted) return abort();
           pending = { event, resolve };
           AbortSignal.any([signal, cancelled]).addEventListener('abort', abort, { once: true });
+          channel.trace('prompt', requestId, prompt.kind);
           publish(event);
         })
       };
       try {
         const text = await run(binding, job.text, () => publish({ type: 'accepted', requestId }), context);
-        return { type: 'reply', text };
+        return { type: 'reply', text, ...(outputs.length ? { attachments: outputs } : {}) };
       } finally { pending = undefined; stop = undefined; }
     }, publish);
     function status() {
@@ -107,12 +115,25 @@ export async function startTriggers(root: string, installed: (id: string) => boo
             [a.id, [...a.selected, ...(a.custom?.trim() ? [a.custom.trim()] : [])]])) });
         } else throw problem('INVALID_ANSWER');
         pending = undefined;
-        return reply({ type: 'submitted' });
+        channel.trace('submitted', requestId);
+        return reply({ type: 'submitted', id: msg.id });
+      }
+      if (msg.type === 'download') {
+        const file = typeof msg.id === 'string' && Object.hasOwn(files.data.files, msg.id) && files.get(msg.id);
+        if (!file || !channel.hasOutput(requestId, file.id)) throw problem('INVALID_FILE');
+        const offset = msg.offset ?? 0;
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) throw problem('INVALID_OFFSET');
+        const buffer = Buffer.alloc(Math.min(512 * 1024, file.size - offset));
+        const fd = fs.openSync(files.pathOf(file.id)!, 'r');
+        try {
+          if (fs.readSync(fd, buffer, 0, buffer.length, offset) !== buffer.length) throw problem('INVALID_FILE');
+        } finally { fs.closeSync(fd); }
+        return reply({ type: 'downloaded', id: file.id, offset, data: buffer.toString('base64') });
       }
       if (msg.type === 'upload') {
         if (typeof msg.data !== 'string' || !msg.data || !/^[A-Za-z0-9+/]+={0,2}$/.test(msg.data)) throw problem('INVALID_FILE');
         const buffer = Buffer.from(msg.data, 'base64');
-        if (buffer.length > 8 * 1024 * 1024 || buffer.toString('base64') !== msg.data) throw problem('INVALID_FILE');
+        if (buffer.length > 20 * 1024 * 1024 || buffer.toString('base64') !== msg.data) throw problem('INVALID_FILE');
         return reply({ type: 'uploaded', file: files.save(buffer, msg.name, msg.mime) });
       }
       const attachments: string[] = msg.attachments ?? [];
@@ -122,7 +143,7 @@ export async function startTriggers(root: string, installed: (id: string) => boo
           attachments.reduce((n, id) => n + files.get(id)!.size, 0) > 25 * 1024 * 1024 ||
           (!text && !attachments.length) || text.length > 65536 ||
           (msg.kind === 'audio' && attachments.length !== 1)) throw problem('INVALID_MESSAGE');
-      const job = channel.enqueue({ requestId, text, attachments, kind: ['image','audio','file'].includes(msg.kind) ? msg.kind : 'text' });
+      const job = channel.enqueue({ requestId, text, attachments, kind: ['image','audio','file','voiceText'].includes(msg.kind) ? msg.kind : 'text' });
       if (job.result) return send(ws, job.result);
       reply({ type: job.state });
       await channel.tick();
@@ -136,7 +157,7 @@ export async function startTriggers(root: string, installed: (id: string) => boo
   const channels = new Map(rows.map(row => [row.id, createChannel(row)]));
   let url = '';
   const server = new WebSocketServer({
-    host: '127.0.0.1', port, path: '/v1/triggers', maxPayload: 12 * 1024 * 1024,
+    host: '127.0.0.1', port, path: '/v1/triggers', maxPayload: 28 * 1024 * 1024,
     verifyClient: ({ req }: { req: import('node:http').IncomingMessage }) => !req.headers.origin
   });
   const clock = setInterval(() => {

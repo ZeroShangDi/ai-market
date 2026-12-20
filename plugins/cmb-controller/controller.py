@@ -84,11 +84,11 @@ def mobile_prompt(request, provider):
     if not isinstance(identifier, (str, int)):
         return None
     result = {'id': str(identifier)}
-    params = (request.get('input') if provider == 'claude' else request.get('params')) or {}
+    params = (request.get('input') if provider in ('claude', 'deepseek') else request.get('params')) or {}
     if not isinstance(params, dict):
         return None
     method = request.get('method')
-    is_question = (provider == 'claude' and request.get('needsInput') is True or provider == 'codex'
+    is_question = (provider in ('claude', 'deepseek') and request.get('needsInput') is True or provider == 'codex'
                    and request.get('supported') and method in ('item/tool/requestUserInput', 'tool/requestUserInput', 'bridge/requestUserInputAsync'))
     if is_question:
         questions = []
@@ -102,6 +102,15 @@ def mobile_prompt(request, provider):
                               'id': key, 'options': [{k: item[k] for k in ('label', 'description') if k in item}
                                                      for item in row.get('options') or [] if isinstance(item, dict)]})
         return {**result, 'kind': 'question', 'title': 'Agent 需要你回答', 'questions': questions} if questions else None
+    if provider == 'deepseek' and request.get('needsInput') is False:
+        reason = params.get('reason')
+        tool = request.get('tool')
+        if not isinstance(reason, str) or not reason.strip() or not isinstance(tool, str) or not tool.strip():
+            return None
+        summary = tool + '\n' + reason
+        if len(summary.encode('utf-16-le')) > 600:
+            return None  # Never authorize a truncated operation.
+        return {**result, 'kind': 'approval', 'title': '允许本次操作？', 'reason': summary}
     if provider == 'claude' and request.get('tool') == 'Bash':
         command = params.get('command')
     elif provider == 'codex' and request.get('supported') and method == 'item/commandExecution/requestApproval':
@@ -281,7 +290,7 @@ def create_server(desktop, token):
                             if bridge.store.get(sid).get('origin') != surface:
                                 raise ValueError('此请求不属于所选 Codex 入口')
                             detail = bridge.view(sid, background=True)
-                        elif provider == 'claude' and surface == 'cli' and sessions.adapters['claude'].cli.contains(sid):
+                        elif provider == 'deepseek' or (provider == 'claude' and surface == 'cli' and sessions.adapters['claude'].cli.contains(sid)):
                             detail = sessions.call(provider, 'detail', sid)
                         else:
                             raise ValueError('请在原应用处理此请求')
@@ -366,7 +375,15 @@ def create_server(desktop, token):
                         if action not in ('create', 'list') and surface == 'cli' and not sessions.adapters['claude'].cli.contains(request.get('sid')):
                             raise ValueError('此会话不属于本机 Claude Code CLI')
                         if action == 'send' and body.get('attachments'):
-                            images, files = uploads.resolve(provider, request['sid'], body.pop('attachments'))
+                            identifiers = body.pop('attachments')
+                            if provider == 'deepseek':
+                                # DS supports native images only. Resolve ordinary files in this session's private upload storage.
+                                rows = uploads.store.resolve(uploads.scope(provider, request['sid']), identifiers)
+                                identifiers = [row['id'] for row in rows if row.get('image')]
+                                references = [{'name': row['name'], 'path': row['localPath']} for row in rows if not row.get('image')]
+                                if references:
+                                    body['text'] = body.get('text', '') + '\n附件（本次会话本地文件）：' + json.dumps(references, ensure_ascii=False)
+                            images, files = uploads.resolve(provider, request['sid'], identifiers) if identifiers else ([], [])
                             body['resolvedImages'] = images
                             if files:
                                 body['resolvedFiles'] = files
@@ -403,7 +420,7 @@ def create_server(desktop, token):
                     fingerprint = str(turn_id) if turn_id else json.dumps([assistant.get('id'), assistant['text']], ensure_ascii=False) if assistant else ''
                     pending = result.get('requests') or result.get('session', {}).get('requests') or []
                     prompt = mobile_prompt(pending[0], provider) if pending and (
-                        provider == 'codex' or provider == 'claude' and surface == 'cli') else None
+                        provider in ('codex', 'deepseek') or provider == 'claude' and surface == 'cli') else None
                     input_reason = None
                     if provider == 'claude' and surface == 'cli':
                         if any(row.get('needsInput') is True for row in pending):
@@ -414,6 +431,7 @@ def create_server(desktop, token):
                               'answer': {'text': assistant.get('text', ''), 'fingerprint': fingerprint,
                                          'complete': turn.get('status') == 'completed', 'failed': turn.get('status') in ('failed', 'error', 'interrupted', 'aborted', 'cancelled')},
                               'waitingForInput': bool(pending),
+                              'busy': provider == 'deepseek' and (result.get('session', {}).get('status') in ('active', 'running') or turn.get('status') in ('inProgress', 'running')),
                               **({'pendingInput': prompt} if prompt else {}),
                               **({'inputReason': input_reason} if input_reason else {})}
                 elif unified and action == 'upload':

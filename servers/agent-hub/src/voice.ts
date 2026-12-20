@@ -24,7 +24,7 @@ export function createVoiceTranscriber(baseUrl: string, hostToken: string): Voic
       const response = await fetch(`${baseUrl.replace(/\/$/, '')}/tts`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${hostToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
+        body: JSON.stringify({ text }), signal: AbortSignal.timeout(30000)
       });
       if (!response.ok) throw new Error(`TTS ${response.status}`);
       return Buffer.from(await response.arrayBuffer());

@@ -8,8 +8,8 @@ const defaults: Record<string, string> = {
 };
 
 export async function prepareMedia(kind: string, text: string, attachments: DialogueAttachment[], voice?: VoiceTranscriber | null) {
-  const fromVoice = kind === 'audio';
-  if (fromVoice && attachments.length) {
+  const fromVoice = kind === 'audio' || kind === 'voiceText';
+  if (kind === 'audio' && attachments.length) {
     if (!voice) throw Object.assign(new Error('语音识别服务未配置，请在电脑端配置语音服务或改用文字。'), { code: 'VOICE_UNAVAILABLE' });
     try { text = await voice.transcribe(attachments[0].buffer, attachments[0].mime); }
     catch (error) { throw new Error('语音转写失败：' + (error as Error).message.slice(0, 100)); }

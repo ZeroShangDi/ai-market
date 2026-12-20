@@ -347,18 +347,33 @@ app.whenReady().then(async () => {
           sessionFile: path.join(triggerRoot, binding.id + '.json')
         });
         const { loadConversationPlugin } = require(path.join(repoRoot, 'servers/agent-hub/dist/conversation-plugin.js'));
+        const { collectOutputs } = require(path.join(repoRoot, 'servers/agent-hub/dist/outputs.js'));
+        const { cleanForSpeech } = require(path.join(repoRoot, 'servers/agent-hub/dist/skills.js'));
         const { prepareMedia } = require(path.join(repoRoot, 'servers/agent-hub/dist/media.js'));
         const { createVoiceTranscriber } = require(path.join(repoRoot, 'servers/agent-hub/dist/voice.js'));
-        const transcriber = voice?.state.status === 'running' && context.kind === 'audio'
+        const transcriber = voice?.state.status === 'running' && ['audio', 'voiceText'].includes(context.kind || '')
           ? createVoiceTranscriber(resolveVoicePublicUrl(), voice.token) : null;
         const turn = await prepareMedia(context.kind, text, context.files, transcriber);
         context.setStop(() => dialogue.stopTurn(context.signal));
         let accepted = false;
+        const started = Date.now();
         const result = await loadConversationPlugin().run({
           turn, mode: 'agent', direct: dialogue, agent: dialogue,
           signal: context.signal, onPrompt: context.onPrompt,
           onAccepted: async () => { if (!accepted) onAccepted(); accepted = true; }
         });
+        for (const file of collectOutputs(binding.workspace, result.text, started)) {
+          context.addOutput(file.buffer, file.name, file.mime);
+        }
+        if (transcriber && turn.fromVoice) {
+          try {
+            const speech = cleanForSpeech(result.text);
+            if (speech && speech.length <= 180) {
+              const audio = await transcriber.synthesize(speech);
+              if (audio.length <= 8 * 1024 * 1024) context.addOutput(audio, 'reply.wav', 'audio/wav');
+            }
+          } catch { /* Preserve the complete text when local TTS is unavailable. */ }
+        }
         return result.text;
       }, 34210, id => Boolean(controller && !controller.snapshot().error && installedAgents(settings).some(a => a.id === id && a.connected)));
     ipcMain.handle('triggers:list', triggers.list);

@@ -39,7 +39,7 @@ export function phoneChat(access: Access, token: string) {
         const timer = setTimeout(() => {
           running.delete(agent);
           reject(problem('OUTCOME_UNKNOWN'));
-        }, 1800000);
+        }, 24 * 3600000);
         timer.unref();
         running.set(agent, { id: job.id, finish() {
           clearTimeout(timer);

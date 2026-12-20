@@ -44,7 +44,7 @@ export class ControllerDialogue implements DialogueBackend {
       fs.writeFileSync(this.config.sessionFile, JSON.stringify({ id: this.sessionId, workspace: this.config.workspace }), { mode: 0o600 });
     }
     if (!initialMessageSent) await this.control.prepareSession(this.sessionId);
-    const baseline = initialMessageSent ? '' : (await waitForSession(this.control, this.sessionId)).answer.fingerprint;
+    const baseline = initialMessageSent ? '' : (await waitForSession(this.control, this.sessionId, 30000, meta.signal, meta.onPrompt)).answer.fingerprint;
     const ids = [];
     for (const attachment of attachments) ids.push(await this.control.upload(this.sessionId, attachment));
     if (!initialMessageSent) {

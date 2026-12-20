@@ -63,6 +63,7 @@ socket.onclose = ({ code }) => console.log('连接结束', code)
 |ping|可选 requestId|应用层探活，返回 pong|
 |status|可选 requestId|查询 Agent、执行、排队和连接数|
 |message|requestId、text、可选 kind 和 attachments|发送文本或附件，正文和附件至少有一项|
+|download|原 requestId、id、offset|按字节偏移读取本轮结果文件|
 |upload|requestId、name、mime、data|上传 Base64，返回当前触发器独享的文件 ID|
 |history|可选 offset、requestId|从 0 起按接收顺序分页，每页最多 20 项|
 |resume|可选 requestId|补发本触发器未确认的终态结果和当前待办，以 resumed 结束|
@@ -82,7 +83,9 @@ socket.onclose = ({ code }) => console.log('连接结束', code)
 |accepted|requestId|后端确认已接收，继续等待结果|
 |prompt|requestId、id、prompt|人工审批或问题，重连时重新展示有效待办|
 |submitted|requestId|已收取人工答复，继续等待执行结果|
-|reply|requestId、text|本轮完整回复|
+|prompt_closed|requestId、id|待办已在其他入口关闭，撤销答复按钮|
+|reply|requestId、text、attachments?|本轮完整回复及可选文件元数据|
+|downloaded|requestId、id、offset、data|至多 512 KiB 的 Base64 编码前数据|
 |error|requestId、code|请求错误或任务失败，格式无效时请求号可能为空|
 |stop_requested|requestId|已向提供方请求停止，实际中断以原会话为准|
 |uploaded|requestId、file|文件元数据，使用 file.id 发送|
@@ -101,7 +104,7 @@ socket.onclose = ({ code }) => console.log('连接结束', code)
 
 ### 图片、文件和语音消息
 
-先发 upload，data 为标准 Base64，不带 data URL 前缀。单文件最多 8 MiB，上传帧最多 12 MiB。下面三行依次为请求、示意响应和引用文件的请求。
+先发 upload，data 为标准 Base64，不带 data URL 前缀。单文件最多 20 MiB，上传帧最多 28 MiB。下面三行依次为请求、示意响应和引用文件的请求。
 
 ```jsonl
 {"type":"upload","requestId":"u1","name":"note.txt","mime":"text/plain","data":"YWJj"}
@@ -109,7 +112,7 @@ socket.onclose = ({ code }) => console.log('连接结束', code)
 {"type":"message","requestId":"mail-42","text":"总结附件","kind":"file","attachments":["FILE_ID"]}
 ```
 
-kind 支持 text、image、file、audio。最多 8 个文件、合计 25 MiB。图片和文件依赖目标 Agent 的支持，部分 Agent 需要先用文字建立会话。audio 仅传一个录音文件，由桌面语音服务转成文字，回复仍为文本。文件 ID 不能跨触发器使用。
+kind 支持 text、image、file、audio、voiceText。最多 8 个文件、合计 25 MiB。图片和文件依赖目标 Agent 的支持，部分 Agent 需要先用文字建立会话。audio 仅传一个录音文件，由桌面语音服务转成文字，voiceText 用于上游已转写的语音，直接传 text。启用语音服务且朗读内容不超过 180 字符时尝试追加 WAV，合成不可用仍返回文本。文件 ID 不能跨触发器使用。
 
 ### 人工审批和回答
 
@@ -122,9 +125,23 @@ kind 支持 text、image、file、audio。最多 8 个文件、合计 25 MiB。�
 {"type":"answer","requestId":"r2","id":"p2","answers":[{"id":"scope","selected":[],"custom":"仅 docs"}]}
 ```
 
+### 接收结果附件
+
+已支持的 DS 提问或审批会等待显式答复，普通追问留在队列。DS 原生接收图片，其他文档通过当前会话的本机上传存储提供，实际访问仍取决于 Agent 权限。无法完整描述的待办需回到原会话处理。
+
+手机和触发器从最终回复的 Markdown 链接收集本轮新建的常见文档、图片和媒体，最多 8 个、合计 25 MiB。只处理工作目录内符合类型和路径限制的普通文件，跳过旧文件、隐藏路径、敏感名称和链接文件。裸路径不触发下载。不会按客户端传来的磁盘路径读取文件。
+
+```jsonl
+{"type":"reply","requestId":"r1","text":"[说明](note.txt)","attachments":[{"id":"F","name":"note.txt","mime":"text/plain","size":5}]}
+{"type":"download","requestId":"r1","id":"F","offset":0}
+{"type":"downloaded","requestId":"r1","id":"F","offset":0,"data":"aGVsbG8="}
+```
+
+从 0 开始，每次按解码后字节数累加 offset，直到 size。核对原 requestId、文件 id 和偏移，全部交付后再 ack。INVALID_OFFSET 表示超出文件范围。触发器目录下 events.ndjson 用 ref 关联阶段和耗时，取 requestId 的 SHA-256 十六进制前 12 位。诊断日志不含正文和凭据。
+
 ### 断线恢复
 
-1. 在发送前保存外部消息 ID 到 requestId 的映射。每个触发器串行处理，最多 100 条未完成请求，排队超过 24 小时过期。
+1. 在发送前保存外部消息 ID 到 requestId 的映射。每个触发器串行处理，最多 100 条未完成请求，排队超过 24 小时过期。执行等待上限另计 24 小时，超时需核实原会话，不能推断操作被撤销。
 2. 连接断开后用递增退避重新认证，发送 `{"type":"resume"}`。按 requestId 处理补发，按待办 id 去重。队列和状态可通过 history 和 status 核对。
 3. 若提交回执丢失，在保留期内用相同 requestId 和原始内容重试。已有记录返回原状态或结果，不重复执行。不同内容复用同一 ID 会冲突。避免复用旧 ID，完成记录在后续入队时清理 7 天前的项目。
 4. 先保存终态并完成业务侧去重，再发送 `{"type":"ack","requestId":"mail-42"}`。确认按触发器共享。相同密钥的连接都可接收实时事件，推荐一个桥接进程负责分发。

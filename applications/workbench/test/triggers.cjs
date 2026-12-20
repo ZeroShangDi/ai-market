@@ -106,6 +106,7 @@ test('durable offline queue, dedup, prompts, files, cancellation and missed resu
         const { decision } = await ctx.onPrompt({ kind: 'approval', title: 'permit' }, ctx.signal);
         assert.equal(decision, 'accept');
         const { answers } = await ctx.onPrompt({ kind: 'question', questions: [{ id: 'q', question: '?' }] }, ctx.signal);
+        ctx.addOutput(Buffer.from('hello'), 'out.txt', 'text/plain');
         return answers.q[0];
       }
       if (text === 'stop') await new Promise(resolve => ctx.setStop(async () => {
@@ -153,7 +154,13 @@ test('durable offline queue, dedup, prompts, files, cancellation and missed resu
   c.send({ type: 'approval', requestId: 'a', id: prompt.id, decision: 'allow' });
   const question = await c.next('prompt');
   c.send({ type: 'answer', requestId: 'a', id: question.id, answers: [{ id: 'q', selected: ['yes'] }] });
-  assert.equal((await c.next('reply','a')).text, 'yes');
+  const result = await c.next('reply','a');
+  assert.equal(result.text, 'yes');
+  const id = result.attachments[0].id;
+  c.send({ type: 'download', requestId: 'wrong', id });
+  assert.equal((await c.next('error','wrong')).code, 'INVALID_FILE');
+  c.send({ type: 'download', requestId: 'a', id, offset: 1 });
+  assert.equal((await c.next('downloaded','a')).data, 'ZWxsbw==');
   c.ws.terminate();
   c = await connect(a);
   c.send({ type: 'resume' });
