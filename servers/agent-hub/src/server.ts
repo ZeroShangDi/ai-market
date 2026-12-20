@@ -12,6 +12,7 @@ interface HubOptions {
   host?: string;
   port?: number;
   version?: string;
+  stopTurn?: (agent: string, id: string) => Promise<boolean>;
   voiceTurn?: (text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
@@ -84,6 +85,13 @@ export function createHubServer(options: HubOptions) {
       });
     }
 
+    if (url.pathname === '/api/host/stop-turn' && req.method === 'POST') {
+      const token = process.env.LINK_STOP_TOKEN;
+      if (!token || !safeEqual(req.headers.authorization || '', 'Bearer ' + token)) return json(res, 401, { ok: false });
+      const body = await readBody(req);
+      const ok = await options.stopTurn?.(body.agent, body.id);
+      return json(res, ok ? 200 : 409, { ok: Boolean(ok) });
+    }
     if (url.pathname === '/api/host/agent-tests' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
       if (!options.agentTests) return json(res, 503, { error: '控制器未就绪' });

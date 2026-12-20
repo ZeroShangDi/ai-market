@@ -14,8 +14,11 @@ assets/               图标
 ## 运行
 
 ```sh
+# 从仓库根目录开始，先构建通信与会话模块
+(cd servers/agent-link && npm ci && npm run build)
+(cd servers/agent-hub && npm ci && npm run build)
 cd applications/workbench
-npm install
+npm ci
 npm start
 ```
 

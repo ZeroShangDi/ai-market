@@ -164,3 +164,29 @@ test('create-with-initial-message confirms acceptance before waiting for final r
     return { id: 'existing', messages: [], waitingForInput: false, answer: { fingerprint: 'done', text: 'answer', failed: false, complete: true } };
   });
 });
+
+test('stop targets only the active turn and waits for the provider response', async () => {
+  let running;
+  const ready = new Promise(resolve => { running = resolve; });
+  let stopped = false;
+  await fixture(async config => {
+    const backend = new ControllerDialogue(config);
+    const controller = new AbortController();
+    const pending = backend.reply('run', [], { signal: controller.signal });
+    await ready;
+    assert.equal(await backend.stopTurn(new AbortController().signal), false);
+    assert.equal(stopped, false);
+    assert.equal(await backend.stopTurn(controller.signal), true);
+    await assert.rejects(pending, /未完成/);
+    assert.equal(await backend.stopTurn(controller.signal), false);
+  }, request => {
+    if (request.action === 'session.create') return { id: 's1', initialMessageSent: true };
+    if (request.action === 'session.stop') {
+      assert.equal(request.sessionId, 's1');
+      stopped = true;
+      return {};
+    }
+    running();
+    return { answer: { fingerprint: 'one', complete: false, failed: stopped } };
+  });
+});

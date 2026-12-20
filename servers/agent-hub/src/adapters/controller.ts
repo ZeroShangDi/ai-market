@@ -7,6 +7,12 @@ export class ControllerDialogue implements DialogueBackend {
   readonly name = 'cmb';
   readonly control: AgentControlClient;
   private sessionId: string | null = null;
+  private current?: AbortSignal;
+  async stopTurn(signal: AbortSignal): Promise<boolean> {
+    if (!this.sessionId || this.current !== signal) return false;
+    await this.control.stopSession(this.sessionId);
+    return true;
+  }
   private queue: Promise<unknown> = Promise.resolve();
   constructor(private readonly config: { endpoint: string; token: string; provider: string; createRequiresMessage?: boolean; workspace?: string; sessionFile: string }) {
     this.control = new AgentControlClient({ ...config, agentId: config.provider });
@@ -42,9 +48,12 @@ export class ControllerDialogue implements DialogueBackend {
     const ids = [];
     for (const attachment of attachments) ids.push(await this.control.upload(this.sessionId, attachment));
     if (!initialMessageSent) {
+      meta.signal?.throwIfAborted();
       await this.control.sendMessage(this.sessionId, text, ids);
       await meta.onAccepted?.();
     }
-    return (await waitForReply(this.control, this.sessionId, baseline, meta.signal, meta.onPrompt)).answer.text;
+    this.current = meta.signal;
+    try { return (await waitForReply(this.control, this.sessionId, baseline, meta.signal, meta.onPrompt)).answer.text; }
+    finally { this.current = undefined; }
   }
 }

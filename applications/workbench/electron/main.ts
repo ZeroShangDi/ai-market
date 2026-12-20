@@ -109,6 +109,7 @@ async function startAll(): Promise<void> {
     const hubToken = randomBytes(24).toString('base64url');
     currentHubToken = hubToken;
     const hubPort = 34200;
+    const stopToken = randomBytes(32).toString('base64url');
     if (settings.voice.enabled && process.env.WORKBENCH_SKIP_VOICE !== '1') {
       voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken, settings: settings.voice, publicUrl: voicePublicUrl });
     }
@@ -125,6 +126,7 @@ async function startAll(): Promise<void> {
             window.webContents.send('workbench:info-changed', info());
           }
         },
+        stopToken,
         port: settings.network.port,
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
@@ -141,6 +143,7 @@ async function startAll(): Promise<void> {
       settings.model,
       { url: voicePublicUrl, token: voice?.token },
       {
+        stopToken,
         port: hubPort,
         token: hubToken,
         dataDir: process.env.WORKBENCH_HUB_DATA_DIR || undefined,
@@ -332,8 +335,8 @@ app.whenReady().then(async () => {
   try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
   const triggerRoot = path.join(path.dirname(settingsFile), 'triggers');
   try {
-    const triggers = startTriggers(triggerRoot, id => installedAgents(settings).some(a => a.id === id),
-      async (binding, text, onAccepted) => {
+    const triggers = await startTriggers(triggerRoot, id => installedAgents(settings).some(a => a.id === id),
+      async (binding, text, onAccepted, context) => {
         const agent = installedAgents(settings).find(a => a.id === binding.agentId);
         if (!controller || !agent?.connected) throw Object.assign(new Error(), { code: 'UNAVAILABLE' });
         // Load the same built adapter as Agent Hub, keeping the controller token in the main process.
@@ -343,8 +346,21 @@ app.whenReady().then(async () => {
           createRequiresMessage: agent.createRequiresMessage, workspace: binding.workspace,
           sessionFile: path.join(triggerRoot, binding.id + '.json')
         });
-        return dialogue.reply(text, [], { signal: AbortSignal.timeout(30 * 60_000), onAccepted: async () => onAccepted() });
-      });
+        const { loadConversationPlugin } = require(path.join(repoRoot, 'servers/agent-hub/dist/conversation-plugin.js'));
+        const { prepareMedia } = require(path.join(repoRoot, 'servers/agent-hub/dist/media.js'));
+        const { createVoiceTranscriber } = require(path.join(repoRoot, 'servers/agent-hub/dist/voice.js'));
+        const transcriber = voice?.state.status === 'running' && context.kind === 'audio'
+          ? createVoiceTranscriber(resolveVoicePublicUrl(), voice.token) : null;
+        const turn = await prepareMedia(context.kind, text, context.files, transcriber);
+        context.setStop(() => dialogue.stopTurn(context.signal));
+        let accepted = false;
+        const result = await loadConversationPlugin().run({
+          turn, mode: 'agent', direct: dialogue, agent: dialogue,
+          signal: context.signal, onPrompt: context.onPrompt,
+          onAccepted: async () => { if (!accepted) onAccepted(); accepted = true; }
+        });
+        return result.text;
+      }, 34210, id => Boolean(controller && !controller.snapshot().error && installedAgents(settings).some(a => a.id === id && a.connected)));
     ipcMain.handle('triggers:list', triggers.list);
     ipcMain.handle('triggers:create', (_, input) => triggers.create(input));
     ipcMain.handle('triggers:copy', (_, id) => {

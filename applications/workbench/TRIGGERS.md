@@ -1,89 +1,157 @@
-# Trigger 触发器
+# Trigger 统一触发通道
 
-将一个可信的本机服务接入固定的桌面 Agent 会话。适用于企微机器人、邮件网关等服务端适配器。不同用户或群组需要隔离上下文时，分别创建触发器。
+通过本机服务把企微、邮件或其他渠道的一组消息交给指定桌面 Agent。一个触发器绑定一个 Agent、一个目录和一个持续会话。不同群或用户需要隔离上下文时，分别创建触发器。
 
 ## 基础用法
 
-在工作台「触发器」填写名称，选择已安装的 Agent 和工作目录，点击「创建触发器」。复制地址、ID、密钥。保持工作台运行、Agent 已连接。无需配对手机。
-
-使用 Node.js 24 的内置 WebSocket。将 ID、密钥分别放入本机环境变量 TRIGGER_ID、TRIGGER_SECRET，保存以下示例为 bot.mjs，执行 `node bot.mjs "查看项目结构"`。
+1. 在工作台「触发器」填写名称，选择已安装的 Agent 和目录，点击「创建触发器」。
+2. 复制地址、ID、密钥。将后两项配置为桥接服务的环境变量 `TRIGGER_ID` 和 `TRIGGER_SECRET`。无需配对手机。
+3. 将示例保存为 `bot.mjs`，用 Node.js 24 运行 `node bot.mjs "查看项目结构"`。工作台需保持运行。若 Agent 离线，已入队的请求会等待恢复。
 
 ```js
 import { randomUUID } from 'node:crypto'
 
 const { TRIGGER_ID: id, TRIGGER_SECRET: secret } = process.env
-if (!id || !secret) throw new Error('请配置触发器 ID 和密钥')
+if (!id || !secret) throw new Error('缺少触发器凭据')
+const requestId = randomUUID()
 const socket = new WebSocket('ws://127.0.0.1:34210/v1/triggers')
 const send = event => socket.send(JSON.stringify(event))
-const requestId = randomUUID()
+
 socket.onopen = () => send({ type: 'auth', id, secret })
 socket.onmessage = ({ data }) => {
-  const event = JSON.parse(data)
-  if (event.type === 'ready') {
+  const e = JSON.parse(data)
+  if (e.type === 'ready') {
     send({ type: 'message', requestId, text: process.argv[2] || '你好' })
-  } else if (event.type === 'reply') {
-    console.log(event.text)
-    socket.close()
-  } else if (event.type === 'error') {
-    console.error(event.code)
+    return
+  }
+  if (e.requestId !== requestId) return
+  if (e.type === 'reply') {
+    console.log(e.text)
+    send({ type: 'ack', requestId })
+  } else if (e.type === 'prompt') {
+    console.log('请在原 Agent 会话中处理待办', e.prompt.title)
+  } else if (e.type === 'acknowledged') {
+    socket.close(1000)
+  } else if (e.type === 'error') {
+    console.error(e.code)
     socket.close()
   }
 }
-socket.onclose = ({ code }) => console.log('连接结束', code)
 socket.onerror = () => console.error('请检查工作台监听状态')
+socket.onclose = ({ code }) => console.log('连接结束', code)
 ```
+
+示例只演示一轮请求。长连接桥接服务还需按下文处理重连、结果确认和人工待办。
 
 ## Attributes 配置项
 
 |名称|类型|必填|说明|
 |---|---|---|---|
-|name|string|是|工作台名称，去除首尾空白后 1–60 字符|
-|agentId|string|是|桌面已安装的 Agent|
-|workspace|string|是|本机可读写的工作目录，默认选中 Agent 的目录|
-|id|string|自动|触发器 UUID，重连沿用同一会话|
-|secret|string|自动|独立密钥，仅通过工作台复制|
+|name|string|是|工作台显示名，去除首尾空白后 1–60 字符|
+|agentId|string|是|已安装的 Agent，不允许客户端覆盖|
+|workspace|string|是|本机可读写目录，默认使用 Agent 配置|
+|id|string|自动|触发器 UUID，重连使用原值|
+|secret|string|自动|独立密钥，工作台列表不展示明文|
 
 ## Methods 客户端消息
 
-每帧一个 UTF-8 JSON 对象，最大 64 KiB。连接后 5 秒内认证，收到 ready 后再发消息。客户端不能覆盖 Agent、目录或会话。
+每帧一个 UTF-8 JSON 对象，常规帧最大 64 KiB。建立连接后 5 秒内发送 auth，收到 ready 后再操作。请求号为 1–96 位英文字母、数字、下划线、点或短横线。
 
-|type|必填参数|说明|
+|type|字段|行为|
 |---|---|---|
-|auth|id, secret|每条连接认证一次|
-|message|requestId, text|非空文本。requestId 为 1–64 位字母、数字、下划线、点或短横线，仅用于关联，不提供去重|
+|auth|id、secret|每条连接认证一次|
+|ping|可选 requestId|应用层探活，返回 pong|
+|status|可选 requestId|查询 Agent、执行、排队和连接数|
+|message|requestId、text、可选 kind 和 attachments|发送文本或附件，正文和附件至少有一项|
+|upload|requestId、name、mime、data|上传 Base64，返回当前触发器独享的文件 ID|
+|history|可选 offset、requestId|从 0 起按接收顺序分页，每页最多 20 项|
+|resume|可选 requestId|补发本触发器未确认的终态结果和当前待办，以 resumed 结束|
+|ack|原 requestId|确认已消费结果，返回 acknowledged|
+|cancel|原 requestId|撤销排队请求，运行中则请求 Control 停止|
+|approval|原 requestId、待办 id、decision|人工选择 allow 或 deny|
+|answer|原 requestId、待办 id、answers|提交人工回答，每个问题恰好一项|
 
 ## Events 服务端事件
 
-|type|字段|触发时机|
+|type|字段|含义|
 |---|---|---|
-|ready|id|认证成功|
-|accepted|requestId|Agent 已接收，继续等待结果|
-|reply|requestId, text|本轮完整回复，可在原连接继续发下一条|
-|error|requestId, code|本次请求失败，无效请求号返回 null|
+|ready|id、online、connected、pending、running、queuedId、waiting|认证成功。online 表示 Agent 可用，connected 是本触发器连接数|
+|status|online、pending、running、queuedId|状态变化推送。主动查询还包含 connected 和 waiting|
+|queued|requestId|已持久化，含等待 Agent 上线或前一轮结束的时间|
+|running|requestId|开始调度。重复请求也可能返回当前状态|
+|accepted|requestId|后端确认已接收，继续等待结果|
+|prompt|requestId、id、prompt|人工审批或问题，重连时重新展示有效待办|
+|submitted|requestId|已收取人工答复，继续等待执行结果|
+|reply|requestId、text|本轮完整回复|
+|error|requestId、code|请求错误或任务失败，格式无效时请求号可能为空|
+|stop_requested|requestId|已向提供方请求停止，实际中断以原会话为准|
+|uploaded|requestId、file|文件元数据，使用 file.id 发送|
+|history|items、total|请求内容、时间戳 at（毫秒）、状态 state、终态 result 和确认标记 ack|
+|pong / resumed / acknowledged|请求携带的 requestId|探活、补发结束、确认完成|
+
+## 示例
+
+### 判断在线状态
 
 ```json
-{"type":"message","requestId":"mail-42","text":"总结今天的项目变更"}
-```
-```json
-{"type":"reply","requestId":"mail-42","text":"今天更新了接入文档。"}
+{"type":"status","online":false,"connected":1,"pending":2,"queuedId":"mail-42","running":null,"waiting":false}
 ```
 
-## 异常处理
+此时 WS 已连接，Agent 离线，2 条任务在等待。桌面列表也显示连接数、Agent 在线状态、当前任务和排队数。WS 有协议层 Ping/Pong，每 25 秒探测。应用还可自行发送 ping。
 
-|code|处理方式|
+### 图片、文件和语音消息
+
+先发 upload，data 为标准 Base64，不带 data URL 前缀。单文件最多 8 MiB，上传帧最多 12 MiB。下面三行依次为请求、示意响应和引用文件的请求。
+
+```jsonl
+{"type":"upload","requestId":"u1","name":"note.txt","mime":"text/plain","data":"YWJj"}
+{"type":"uploaded","requestId":"u1","file":{"id":"FILE_ID","name":"note.txt","mime":"text/plain","size":3}}
+{"type":"message","requestId":"mail-42","text":"总结附件","kind":"file","attachments":["FILE_ID"]}
+```
+
+kind 支持 text、image、file、audio。最多 8 个文件、合计 25 MiB。图片和文件依赖目标 Agent 的支持，部分 Agent 需要先用文字建立会话。audio 仅传一个录音文件，由桌面语音服务转成文字，回复仍为文本。文件 ID 不能跨触发器使用。
+
+### 人工审批和回答
+
+将 prompt 转发给经授权的真人，仅在人作出决定后回传。不要根据提示词自动授权。原生待办由服务端绑定，外部只持有本轮临时 id。以下为两组独立示例。
+
+```jsonl
+{"type":"prompt","requestId":"r1","id":"p1","prompt":{"kind":"approval","title":"确认操作","reason":"需要写入文件"}}
+{"type":"approval","requestId":"r1","id":"p1","decision":"deny"}
+{"type":"prompt","requestId":"r2","id":"p2","prompt":{"kind":"question","title":"选择范围","questions":[{"id":"scope","question":"哪个目录？"}]}}
+{"type":"answer","requestId":"r2","id":"p2","answers":[{"id":"scope","selected":[],"custom":"仅 docs"}]}
+```
+
+### 断线恢复
+
+1. 在发送前保存外部消息 ID 到 requestId 的映射。每个触发器串行处理，最多 100 条未完成请求，排队超过 24 小时过期。
+2. 连接断开后用递增退避重新认证，发送 `{"type":"resume"}`。按 requestId 处理补发，按待办 id 去重。队列和状态可通过 history 和 status 核对。
+3. 若提交回执丢失，在保留期内用相同 requestId 和原始内容重试。已有记录返回原状态或结果，不重复执行。不同内容复用同一 ID 会冲突。避免复用旧 ID，完成记录在后续入队时清理 7 天前的项目。
+4. 先保存终态并完成业务侧去重，再发送 `{"type":"ack","requestId":"mail-42"}`。确认按触发器共享。相同密钥的连接都可接收实时事件，推荐一个桥接进程负责分发。
+5. 工作台重启后继续未开始的任务。已开始且无法核实的写操作标为 OUTCOME_UNKNOWN，不会自动重新执行。不要把恢复结果当作再次执行的指令。
+
+## Errors 异常处理
+
+|code|处理建议|
 |---|---|
-|INVALID_MESSAGE|检查消息类型、请求号和正文|
-|BUSY|同一 ID 跨连接只允许一轮执行，先排队|
-|UNAVAILABLE|检查 Agent 连接和目录|
-|NEEDS_USER_INPUT|回到原 Agent 会话完成人工确认或回答，WS 无审批接口|
-|OUTCOME_UNKNOWN / AGENT_FAILED|核对原会话后再决定是否重试|
-|4401 / 4403|认证失败 / 已删除，重新获取凭据|
-|1003 / 1007 / 1009|二进制 / 非法 JSON 或编码 / 超限|
+|INVALID_MESSAGE / INVALID_FILE|检查字段、文件 ID、大小和编码|
+|ID_CONFLICT / QUEUE_FULL|核对请求号，或等待队列释放|
+|EXPIRED / CANCELLED|排队过期或已取消|
+|STALE_PROMPT / INVALID_ANSWER|重新获取当前待办，核对问题和人工答复|
+|NOT_FOUND|没有可确认的终态记录|
+|STOP_UNCONFIRMED|未确认停止，检查原 Agent，会话可能仍在执行|
+|UNAVAILABLE / VOICE_UNAVAILABLE|检查 Agent、目录或语音服务|
+|NEEDS_USER_INPUT|回到原会话处理无法转发的待办|
+|OUTCOME_UNKNOWN / AGENT_FAILED / REQUEST_FAILED|核对原会话和 history，避免重复产生外部动作|
+|4401 / 4403|认证失败或触发器被删除|
+|1003 / 1007 / 1009|二进制、非法 JSON 或编码、帧过大|
 
-断线后重新认证，不补发历史事件。删除立即撤销凭据并断开连接，已提交的动作可能继续执行。请勿自动重发结果未知的任务。
+## Mobile 手机通道
 
-## 企微与邮件接入
+手机通过原二维码配对，在 Agent Link 的 `/api/chat/socket` 建立 WS。首帧为 auth + 配对 token，每个调用包含 rpc 和 agent，响应携带同一 rpc 及 data 或 error。同一台电脑的多个好友共用连接。status、history、wait、message、approval、answer、cancel、ping 使用 WS。history 和 wait 用 after 游标补拉，聊天页以消息 ID 去重。手机图片、语音消息和文件先通过原 HTTP 上传，再由 WS 提交引用。
 
-本机桥接进程先校验来源和发送人权限，再将允许的文本及唯一请求号发给触发器。维护 requestId 到原消息的映射，收到 reply 后回传原渠道。对渠道重投做去重。工作目录不限制 Agent 的系统权限，避免直接执行未经审核的邮件内容。
+已成功使用新版 WS 的绑定会在手机保存待发文本和已上传的附件引用，恢复连接后按原请求号补交，最长 24 小时。未上传成功的原始文件需重新上传。旧工作台继续使用 HTTP。扫码、解绑、手机控制和实时语音保持原有独立入口。手机身份保留好友列表及会话路由权限，外部触发器只访问自己的固定会话。
 
-仅监听 IPv4 回环地址，拒绝带 Origin 的浏览器连接。密钥以本机用户权限保存在工作台数据目录，勿放入 URL、日志或前端。轮换时创建新触发器并删除旧项，新 ID 使用新会话。
+## 安全与范围
+
+触发器仅监听本机 IPv4 回环，拒绝带 Origin 的浏览器连接。密钥能控制该会话和答复待办，限可信服务端使用，禁止写入 URL、前端或日志。桥接程序需校验来源、发送人和待办权限，工作目录不提供操作系统沙箱。删除触发器会撤销凭据并断开连接，不保证撤回已提交的动作，也不会删除原 Agent 会话。当前不提供流式回复、多会话切换、跨机器触发器直连或独立定时任务通知。

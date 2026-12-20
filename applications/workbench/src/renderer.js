@@ -781,6 +781,23 @@ function renderTriggers(pages) {
   refreshTriggers().catch(error => toast(error.message));
 }
 
+function triggerStatus(item) {
+  const task = item.waiting ? '等待答复' : item.running ? '执行中' : '空闲';
+  return [item.online ? 'Agent 在线' : 'Agent 离线', item.connected + ' 个连接', task, '排队 ' + item.pending].join(' · ');
+}
+
+setInterval(async () => {
+  const list = $('#trigger-list');
+  if (!list || document.hidden) return;
+  try {
+    const { items } = await api.triggers();
+    for (const item of items) {
+      const node = list.querySelector('[data-trigger-status="' + item.id + '"]');
+      if (node) node.textContent = triggerStatus(item);
+    }
+  } catch { /* Refresh on next tick. */ }
+}, 2500);
+
 async function refreshTriggers() {
   const list = $('#trigger-list');
   const { url, items } = await api.triggers();
@@ -792,6 +809,7 @@ async function refreshTriggers() {
       <article class="card-block">
         <h3>${esc(item.name)} · ${esc(state.info.agents.find(a => a.id === item.agentId)?.name || item.agentId)}</h3>
         <div class="desc">${esc(item.workspace)}</div>
+        <div class="desc" data-trigger-status="${esc(item.id)}">${esc(triggerStatus(item))}</div>
         <div class="trigger-row"><code>${esc(item.id)}</code>
           <button class="btn small" data-act="trigger-copy">复制 ID</button>
           <button class="btn small" data-act="trigger-secret" data-id="${esc(item.id)}">复制密钥</button>
