@@ -193,12 +193,12 @@ function agentCard(agent) {
       <span class="agent-identity"><b>${name}</b><span class="surface">${agent.surface === 'cli' ? '命令行' : '桌面端'}</span></span>
     </button>
     <div class="agent-actions">
-      ${agentBadges(agent)}
       <button class="test-action" data-act="agent-test" data-id="${id}" aria-label="测试 ${name} 连接" title="测试 ${name} 连接">
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
       </button>
       ${connect ? `<button class="connect-action" data-act="agent-connect" data-id="${id}" aria-label="连接 ${name}">连接</button>` : ''}
     </div>
+    <div class="agent-card-status">${agentBadges(agent)}</div>
     <div class="agent-ws">
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>
       <span>${path}</span>

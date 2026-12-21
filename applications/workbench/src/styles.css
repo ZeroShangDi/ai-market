@@ -139,6 +139,7 @@ h1, h2, h3, p { margin: 0; }
 .agent-card .agent-ws { grid-column: 1 / -1; display: flex; align-items: center; gap: 7px; border-top: 1px solid var(--line); padding-top: 11px; margin: 0; }
 .agent-ws svg { flex: none; }
 .agent-ws span { overflow: hidden; text-overflow: ellipsis; }
+.agent-card-status { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .agent-actions { display: flex; align-items: center; gap: 7px; }
 .agent-actions button { position: relative; }
 .test-action, .connect-action { display: inline-grid; place-items: center; border: none; border-radius: 8px; height: 30px; padding: 0 12px; font-weight: 500; }
