@@ -18,3 +18,32 @@ test('ancestor fallback rejects malformed or offscreen geometry before native di
   assert.equal(result.status,'failed');assert.equal(result.error.code,code);assert.equal(calls,0);
  }
 });
+
+test('an explicit long-press duration uses node geometry without requiring the semantic action', async () => {
+ const {Operator}=await import('../src/modules/mobile-control/operator/index.mjs');
+ const state={...snapshot({longClickable:false}),foregroundPackage:'com.test'};
+ const calls=[];
+ const operator=new Operator({
+  capabilities:['longClick'],
+  observe:async()=>state,
+  perform:async(action,context)=>{
+   calls.push({action,target:context.resolved.target});
+   return {status:'completed'};
+  },
+ });
+ const args={expectedPackage:'com.test',target:{snapshotId:'current',nodeRef:'n:0.0'}};
+ const semantic=await operator.execute({operation:'longClick',arguments:args});
+ assert.equal(semantic.error.code,'TARGET_NOT_ACTIONABLE');
+ assert.equal(calls.length,0);
+
+ const timed=await operator.execute({operation:'longClick',arguments:{...args,durationMs:700}});
+ assert.equal(timed.status,'completed');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].action.arguments.durationMs,700);
+ assert.equal(calls[0].target.nodeRef,'n:0.0');
+ assert.deepEqual(calls[0].target.point,{x:55,y:55});
+
+ const stale=await operator.execute({operation:'longClick',arguments:{...args,target:{...args.target,snapshotId:'old'},durationMs:700}});
+ assert.equal(stale.error.code,'STALE_SNAPSHOT');
+ assert.equal(calls.length,1);
+});

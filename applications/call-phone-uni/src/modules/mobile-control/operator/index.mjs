@@ -48,7 +48,14 @@ export class Operator {
     snapshot=await this.#observe(signal);
     if(args.expectedPackage&&snapshot.foregroundPackage!==args.expectedPackage)throw error('WRONG_APPLICATION');
    }
-   if(args.target){resolved.target=resolveTarget(snapshot,args.target,{clickable:operation==='click',longClickable:operation==='longClick',editable:operation==='setText',scrollable:operation==='scroll'});
+   if(args.target){
+    resolved.target=resolveTarget(snapshot,args.target,{
+     clickable:operation==='click',
+     // An explicit duration selects a touch gesture at the target center.
+     longClickable:operation==='longClick'&&args.durationMs===undefined,
+     editable:operation==='setText',
+     scrollable:operation==='scroll',
+    });
     if(operation==='setText'&&snapshot.nodes.find(n=>n.nodeRef===resolved.target.nodeRef)?.password)throw error('PASSWORD_TARGET');
    }
    if(args.from){resolved.from=resolveTarget(snapshot,args.from);resolved.to=resolveTarget(snapshot,args.to);}
