@@ -1,3 +1,4 @@
+import { Integrations } from './integrations';
 import { startTriggers } from './triggers';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -5,7 +6,7 @@ import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { clipboard, app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
+import { safeStorage, clipboard, app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
 import { startAgentLink, startHub, startVoice, type HubHandle, type LinkHandle, type VoiceHandle } from './services';
 import { loadSettings, publicSettings, saveSettings, type WorkbenchSettings } from './settings';
 import { installedAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
@@ -335,6 +336,8 @@ app.whenReady().then(async () => {
   try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
   const triggerRoot = path.join(path.dirname(settingsFile), 'triggers');
   try {
+    const manager = new Integrations(triggerRoot,path.join(repoRoot,'plugins'),safeStorage);
+    app.once('before-quit',()=>manager.close());
     const triggers = await startTriggers(triggerRoot, id => installedAgents(settings).some(a => a.id === id),
       async (binding, text, onAccepted, context) => {
         const agent = installedAgents(settings).find(a => a.id === binding.agentId);
@@ -379,9 +382,10 @@ app.whenReady().then(async () => {
           } catch { /* Preserve the complete text when local TTS is unavailable. */ }
         }
         return result.text;
-      }, 34210, id => Boolean(controller && !controller.snapshot().error && installedAgents(settings).some(a => a.id === id && a.connected)));
+      }, 34210, id => Boolean(controller && !controller.snapshot().error && installedAgents(settings).some(a => a.id === id && a.connected)), manager);
     ipcMain.handle('triggers:list', triggers.list);
-    ipcMain.handle('triggers:create', (_, input) => triggers.create(input));
+    ipcMain.handle('triggers:create', (_, input) => triggers.manage('create',input));
+    ipcMain.handle('triggers:manage', (_, action, input) => triggers.manage(action,input));
     ipcMain.handle('triggers:copy', (_, id) => {
       const secret = triggers.secret(id);
       if (!secret) throw new Error('触发器不存在');

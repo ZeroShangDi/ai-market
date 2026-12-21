@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 const api = {
+  manageTrigger: (action:string,input:unknown) => ipcRenderer.invoke('triggers:manage',action,input),
   triggers: () => ipcRenderer.invoke('triggers:list'),
   createTrigger: (input: unknown) => ipcRenderer.invoke('triggers:create', input),
   copyTriggerSecret: (id: string) => ipcRenderer.invoke('triggers:copy', id),

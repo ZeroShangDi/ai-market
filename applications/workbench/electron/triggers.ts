@@ -3,7 +3,8 @@ import path from 'node:path';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 
-interface Binding { id: string; name: string; agentId: string; workspace: string; secret: string }
+import type { Integrations, Link } from './integrations';
+interface Binding { enabled?: boolean; integration?: Link; id: string; name: string; agentId: string; workspace: string; secret: string }
 type Prompt = { kind: 'approval' | 'question'; title: string; reason?: string; questions?: { id: string; question: string }[] };
 interface Context {
   files: { buffer: Buffer; name: string; mime: string }[];
@@ -22,12 +23,16 @@ function directory(value: string) {
   return fs.realpathSync(value);
 }
 
-export async function startTriggers(root: string, installed: (id: string) => boolean, run: Run, port = 34210, online = installed) {
+export async function startTriggers(root: string, installed: (id: string) => boolean, run: Run, port = 34210, online = installed, manager?: Integrations) {
   const { Channel, heartbeat, problem, validAnswers, validId } = await import('../../../servers/agent-link/dist/channel.js');
   const { FileStore } = await import('../../../servers/agent-link/dist/files.js');
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const file = path.join(root, 'bindings.json');
   let rows: Binding[] = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+  // Internal sockets are authenticated with a fresh, memory-only key per launch.
+  const legacyKey = rows.some(row => row.integration && row.secret);
+  for (const row of rows) if (row.integration) row.secret = randomBytes(32).toString('base64url');
+  if (legacyKey) save(rows);
   const peers = new Map<WebSocket, Binding>();
   function send(ws: WebSocket, event: object) {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event));
@@ -41,9 +46,9 @@ export async function startTriggers(root: string, installed: (id: string) => boo
     let pending: { event: { type: string; id: string; requestId: string; prompt: Prompt }; resolve(answer: unknown): void } | undefined;
     let stop: (() => Promise<boolean>) | undefined;
     const revoked = new AbortController();
-    const channel = new Channel(path.join(dir, 'turns.json'), () => online(row.agentId), async job => {
+    const channel = new Channel(path.join(dir, 'turns.json'), () => row.enabled!==false && online(row.agentId), async job => {
       if (directory(row.workspace) !== row.workspace) throw problem('UNAVAILABLE');
-      const { secret, ...binding } = row;
+      const { secret, integration, ...binding } = row;
       const { requestId } = job;
       const signal = AbortSignal.any([revoked.signal, AbortSignal.timeout(24 * 3600000)]);
       const outputs: { id: string; name: string; mime: string; size: number }[] = [];
@@ -168,17 +173,26 @@ export async function startTriggers(root: string, installed: (id: string) => boo
     if (url) for (const item of channels.values()) void item.tick();
   }, 1000);
   clock.unref();
-  server.on('close', () => { clearInterval(clock); channels.forEach(c => c.close()); });
+  server.on('close', () => { clearInterval(clock); manager?.close(); channels.forEach(c => c.close()); });
   server.on('error', () => { url = ''; });
   server.on('listening', () => {
     const address = server.address();
     if (address && typeof address !== 'string') url = 'ws://127.0.0.1:' + address.port + '/v1/triggers';
+    for (const row of rows) manager?.start(row,url);
   });
   function save(next: Binding[]) {
     const tmp = file + '.' + randomUUID();
-    fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600, flag: 'wx' });
+    const persisted = next.map(row => row.integration ? { ...row, secret: undefined } : row);
+    fs.writeFileSync(tmp, JSON.stringify(persisted), { mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, file);
     rows = next;
+  }
+  function update(row: Binding, patch: Partial<Binding>) {
+    // Channels retain the original binding reference. Mutate only after the atomic save.
+    const current = rows;
+    save(current.map(item => item === row ? { ...item, ...patch } : item));
+    Object.assign(row, patch);
+    rows = current;
   }
   server.on('connection', socket => {
     const timer = setTimeout(() => socket.terminate(), 5000);
@@ -193,7 +207,7 @@ export async function startTriggers(root: string, installed: (id: string) => boo
       if (!row) {
         const found = rows.find(item => item.id === msg?.id);
         const key = Buffer.from(typeof msg?.secret === 'string' ? msg.secret : '');
-        if (!found || msg.type !== 'auth' || key.length !== Buffer.byteLength(found.secret)
+        if (!found || found.enabled===false || msg.type !== 'auth' || key.length !== Buffer.byteLength(found.secret)
           || !timingSafeEqual(key, Buffer.from(found.secret))) return socket.close(4401, 'Unauthorized');
         clearTimeout(timer);
         peers.set(socket, found);
@@ -213,19 +227,64 @@ export async function startTriggers(root: string, installed: (id: string) => boo
   });
   return {
     server,
-    list: () => ({ url, items: rows.map(({ secret, ...item }) => ({ ...item, ...channels.get(item.id)!.status() })) }),
-    create(input: Pick<Binding, 'name' | 'workspace' | 'agentId'>) {
+    list: () => ({ url, catalog: manager?.catalog() || [], items: rows.map(row => {
+      const { secret, integration, ...item } = row;
+      return { ...item, kind:integration?.kind || 'ws', channel:integration ? manager?.status(row) : undefined,
+        ...channels.get(item.id)!.status(), online:online(row.agentId) };
+    }) }),
+    async manage(action:string, input:any) {
+      const row=rows.find(r=>r.id===input.id);
+      if(!manager)throw Error('集成管理不可用');
+      if(action==='check'||action==='create'){
+        if(!url)throw Error('本机触发通道未就绪');
+        if(!input.kind||input.kind==='ws'){
+          if(action==='check')throw Error('请选择内置集成');
+          return this.create(input);
+        }
+        if(action==='create'){
+          if(!input.name?.trim()||input.name.trim().length>60||!installed(input.agentId))throw Error('请填写名称并选择已安装的 Agent');
+          directory(input.workspace);
+        }
+        const link=await manager.prepare(input.kind,input.values,rows);
+        if(action==='check')return;
+        if(rows.some(r=>r.integration?.identity===link.identity))throw Error('该账号已绑定');
+        return this.create(input,link);
+      }
+      if(!row)throw Error('触发器不存在');
+      if(action==='logs'){
+        const file=path.join(root,row.id,'events.ndjson');
+        const events=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').slice(-40):[];
+        return [...events,...manager.logs(row.id)].filter(Boolean).map(line=>JSON.parse(line)).sort((a,b)=>b.at-a.at).slice(0,40);
+      }
+      if(action==='edit'){
+        if(!row.integration||row.enabled!==false)throw Error('请先停用渠道');
+        const integration=await manager.prepare(row.integration.kind,input.values,rows,row);
+        if(!rows.includes(row)||row.enabled!==false)throw Error('配置已变化');
+        update(row,{integration});
+        return;
+      }
+      if(!['enable','disable','restart'].includes(action))throw Error('不支持的操作');
+      if(action==='disable'&&(channels.get(row.id)?.status().running||channels.get(row.id)?.status().pending))throw Error('请等待当前任务和队列结束');
+      const enabled=action!=='disable';
+      update(row,{enabled});
+      for(const [socket,item] of peers)if(item.id===row.id){peers.delete(socket);socket.terminate();}
+      manager.start(row,url);
+    },
+    create(input: Pick<Binding, 'name' | 'workspace' | 'agentId'>, integration?: Link) {
       const name = input.name.trim();
       if (!name || name.length > 60 || !installed(input.agentId)) throw new Error('请填写名称并选择已安装的 Agent');
-      const row = { id: randomUUID(), name, agentId: input.agentId, workspace: directory(input.workspace),
+      const row = { integration, id: randomUUID(), name, agentId: input.agentId, workspace: directory(input.workspace),
         secret: randomBytes(32).toString('base64url') };
       const channel = createChannel(row);
       save([...rows, row]);
       channels.set(row.id, channel);
+      manager?.start(row,url);
+      return row.id;
     },
-    secret(id: string) { return rows.find(item => item.id === id)?.secret; },
+    secret(id: string) { return rows.find(item => item.id === id && !item.integration)?.secret; },
     remove(id: string) {
       save(rows.filter(item => item.id !== id));
+      manager?.stop(id);
       channels.get(id)?.close();
       channels.delete(id);
       for (const [socket, item] of peers) if (item.id === id) socket.close(4403, 'Revoked');
