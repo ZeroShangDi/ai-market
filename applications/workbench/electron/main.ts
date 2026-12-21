@@ -159,6 +159,8 @@ async function discoverAgents(): Promise<void> {
   const current = controller;
   if (!current) throw new Error(startFailure || '控制器正在启动');
   await current.call('scan');
+  // Recovery previews must inspect interrupted initialization without restarting clients.
+  if (process.env.WORKBENCH_SKIP_AUTO_CONNECT === '1') return;
   for (const agent of installedAgents(settings)) {
     if (agent.connected || !agent.autoConnect) continue;
     try { await current.call('enable', agent.entry, { enabled: true }); }

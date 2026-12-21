@@ -216,3 +216,40 @@
 - R7｜对象：39e9d119之后的F12/F13界面与共享状态整改diff｜阶段检查通过，非交付结论。工作台TypeScript构建、3项共享状态回归、chat/renderer语法与diff检查通过；Electron真实窗口与逐Agent链路尚未执行，共享窗口由#2正式源码版占用。不启动第二实例。已fetch核对最新main为9e4faa91（仅#2已发布），先保存本轮整改提交再合入main复核；不合dev。
 
 - main同步复核：已将仅包含#2正式三模式的main 9e4faa91合入本需求，未合dev。冲突同时保留#1显式清除/0600保护/聊天脚本与#2配置规范和设置选择器；按main已发布语义，不完整模型草稿保存为仅Agent，空Key保留旧Key，显式清除三项为空且模式归Agent。聊天初始模式标签读取已生效配置，不另造路由。受影响的状态、设置安全和模式配置11项检查通过；真实UI与逐Agent矩阵仍待排单，不代表验收。
+
+## 2026-12-08 Codex连接后退出故障（待核验）
+
+- F15｜未关闭｜用户在HEAD1c1efee3隔离预览点击连接Codex后反馈两个软件断开，具体软件与初始化确认框操作待用户确认。不重启、不再连接、不关闭其他客户端。工作台/34120/34200已退出，原exec会话失效；无本次系统崩溃报告，预览日志保全于本机0600证据目录（不提交敏感日志）。CMB accounts/switch.json于18:42:31停在stopping/desktopRuntime，无error，未写入applying/starting完成证据。
+- 代码核对：确认框同意后CMB正常重启Codex；macOS按PID+精确可执行路径请求合作退出，当前未发现按通用Electron名称/bundle误杀工作台的证据。工作台由Codex工具exec前台会话启动，宿主重启连带回收子进程是待证实解释，不能写成确定根因。
+- 启动方式独立缺陷与预防：原命令及start.cjs前台子进程继承调用会话；仅合成Python进程组实验确认普通子进程随组终止、start_new_session子进程存活。现start.cjs增加显式WORKBENCH_DETACHED=1独立进程组、无继承stdio、0600日志及unref选项，默认前台不变，可指定已核验真实Electron路径。2项隔离启动契约回归通过，未重新启动工作台/Codex，未宣称修复F15真实故障。后续获准的单实例启动须改用独立方式并核验实际生命周期。
+
+- 12/8恢复：用户确认工作台+Codex均退出且点击了初始化确认。授权恢复后仅独立启动工作台，未再次initialize/重启Codex；显式WORKBENCH_SKIP_AUTO_CONNECT=1只扫描不自动启用客户端，保留stopping记录。实际主进程27304，PPID1且PGID27304，启动工具已退出后仍存活；link/hub健康200，CUA确认主目录#1聊天页可见。运行输入为HEAD1c1efee3加未提交启动脚本/恢复防自动连接改动，不是干净SHA。
+- 实际Agent页Codex已安装/已运行但等待接入，提示“上次连接初始化中断，请重新初始化连接”；CLI后续显示可发起。Codex桌面无法被动恢复为可发送；再次连接仍须初始化确认并会正常重启Codex，可能中断任务，本轮未执行。F15保持未关闭，独立启动成功不能证明真实初始化故障已消除。
+
+## 2026-12-21 聊天页续开发
+
+- D5｜用户本轮明确限定 D4 的实现范围，仅调整聊天列表、顶部及聊天交互，其他菜单和共享状态不变。已连接表示可发送，含按需启动的 CLI。替代早前要求跨菜单同步整改的部分。仅在用户重新开放范围时重评。
+- F16｜基于 1c1efee3 的未提交工作区。按 agent-link 的 availableAgents() 过滤结果及控制器可用性判断，缺行时不回退旧快照，轮询恢复重绘列表。顶部将思考、来源和连接分开，支持悬停或键盘聚焦查看原因。切换收起表情，发送回执不覆盖后续输入。
+- 在 applications/workbench 执行 node --test test/agent-presentation.test.cjs test/chat-page.test.cjs test/chat-interactions.cjs，11/11 通过。后者使用手机项目已有 jsdom。三组分别按插件目录的 Agent ID 和 surface 驱动同一合成 IPC，验证两轮文字展示、提问提交、拒绝合成审批、图片与文件上传参数、预览和保存请求。没有真实 Agent 读取、图片解码、系统保存或落盘证据。chat.js 和 chat-ui.cjs 语法、git diff --check 通过。chat.test.cjs 监听 127.0.0.1 被 EPERM 拒绝，沙箱外审批请求失败，未通过。未启动 Electron UI 测试。
+- 本轮真实矩阵全部保留待测。lsof 只读观察 34120/34200 由本目录 Electron PID 25384/25385 监听，不证明实例使用本轮源码。electron/chat.ts 的 history 为共享历史，send 仅指定 Agent，不能选择独立 workspace/session。无已核验的专用实例或隔离绑定，未读取历史、发消息或操作窗口。
+  - DSH 可定位 dsh 命令，未确认专用新会话，连接及其余八项待测。
+  - Codex Desktop 沿用 F15 风险记录，本轮未确认当前连接，未初始化或重启，九项待测。
+  - Codex CLI 可定位 codex 命令，按需启动仅验证页面逻辑，未确认专用新会话，九项待测。
+- 待总控安排加载本轮源码、绑定空测试工作区及新会话的单实例后，按 D4 逐项补服务端回执与附件内容证据。Claude 和语音按用户决定免测。
+
+### D5 本轮实际开发与验证结果
+
+- 实际输入：HEAD `1c1efee3` 加工作区聊天页改动及既有独立启动/恢复改动，未提交。仅新增聊天切换即时调用renderStatus，修复顶部仍显示旧Agent、发送按钮短暂沿用旧状态；测试覆盖切换未连接Agent即时禁发、切回恢复和收起表情。其他菜单/共享状态未作本轮调整。工作台/link/hub构建、13项页面/状态/启动检查及2项聊天IPC检查通过；之前EPERM的IPC测试本轮获得本机监听权限后通过。
+- 已用唯一独立Electron33实例加载本轮源码，主进程34811，新的profile/link/hub/workspace均位于 `.local/dev-control/issue-1-validation-1797841338/`；旧本任务测试实例25297正常关闭，Codex/DSH原客户端未被关闭或重启。沿用兼容CMB与controller目录但禁用自动连接；新hub初始无session绑定。所有发送来自真实CUA，服务回执仅核对本轮空隔离消息，DSH与CLI绑定工作目录均为新目录，不读写用户原会话。
+- 真实UI视觉检查：手机式头像、名称/时间/状态点/摘要、独立来源标记、双方头像气泡及文件卡片可见；未连接Codex发送/图片/文件按钮禁用。真实切换未连接Codex→DSH，顶部与发送按钮即时恢复、表情收起。截图观察已完成，不能当用户视觉验收。
+
+| Agent | 真实连接/文字收发 | 同会话续聊 | 原生提问/审批 | 发送图片 | 发送文件 | 接收图片/文件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| DSH | 通过：固定DSH-CHAT-8F21，已读及cmb最终回复 | 通过：下一轮BLUE-42匹配 | 上游未支持转发；按Agent绑定的真实服务合成提问A/拒绝均通过，不能替代原生待办 | 通过：真实UI选图，实际回复32×32纯红色，已读 | 实际失败：上游明确仅支持图片，不能记通过 | 真实服务合成来源图片解码/预览通过；系统保存txt并逐字节匹配，不声称Agent生成附件 |
+| Codex Desktop | 阻断：尚未建立原生连接，UI未连接禁发 | 未执行，需先连接 | 原生未执行；按Agent绑定的真实服务合成提问A/拒绝均通过 | 未执行 | 未执行 | 同上：合成来源预览/实际保存字节通过，不能代表原生Agent输出 |
+| Codex CLI | 已确认真实接收/已读，但本轮失败：unauthorized，账号刷新令牌失效，需重新登录；不能算往返通过 | 未执行，避免重复已知认证失败 | 原生未执行；按Agent绑定真实服务合成提问A/拒绝均通过 | 未执行，认证阻断 | 未执行，认证阻断 | 同上：合成来源预览/实际保存字节通过，不能代表原生Agent输出 |
+| Claude Desktop / Code | 用户豁免 | 豁免 | 豁免 | 豁免 | 豁免 | 豁免 |
+
+- 回执证据：DSH首轮入站709d2e33、最终5683e715；续聊入站e640e408、最终25d75092，均真实已读。CLI入站185420ac已读，最终ecce134f为失败反馈；只读其本轮新会话确认原生turn.status=failed、codexErrorInfo=unauthorized，未输出或修改凭据。DSH文件失败原因为上游 `bridge/clients/uploads.py` 对deepseek非图片拒绝；插件controller.py只为codex与claude-cli投影/回应原生pendingInput，未擅自扩展共享插件或绕过权限。
+- 六项真实合成待办均通过CUA明确操作，服务返回question答案A或approval deny；这是无业务副作用的传输/绑定验证。三个接收文件分别received-dsh.txt、received-codex.txt、received-codex-cli.txt与原sample.txt字节一致，三张图片均实际弹窗解码显示纯红色。完整ID/结果与摘要仅保存在上述本机测试目录prompt-evidence.json、incoming-evidence.json、各Agent evidence.json与validation-summary.json，不提交敏感运行日志。
+- F16聊天交互修复已完成针对性检查；F14逐Agent完整链路仍未满足，F15真实初始化故障仍未关闭。当前真实外部条件：CLI需要用户重新登录；Codex桌面需要在确认任务安全后由用户决定再次初始化（会重启Codex）。本轮未初始化、未重启Codex、未猜配账号。DSH非图片和原生待办属于上游/插件能力限制，D5不允许靠修改其他菜单或共享状态掩盖。尚不能宣称全部开发/验收完成。

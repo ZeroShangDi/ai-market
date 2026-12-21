@@ -30,11 +30,11 @@ async function run() {
   await win.loadFile(path.join(root, 'src/index.html'), { hash: 'chat' });
   await wait("document.querySelectorAll('.chat-friend').length === 2 && document.querySelectorAll('.chat-message').length === 1");
   assert.equal(await js('window.bad'), undefined);
-  assert.match(await js("document.querySelector('[data-chat-status]').textContent"), /等待接入/);
+  assert.match(await js("document.querySelector('[data-chat-status]').textContent"), /未连接/);
   agentState = 'ready';
   await wait("document.querySelector('[data-chat-status]').textContent.includes('已连接')");
   agentState = 'stopped';
-  await wait("document.querySelector('[data-chat-status]').textContent.includes('等待接入')");
+  await wait("document.querySelector('[data-chat-status]').textContent.includes('未连接')");
   agentState = 'ready';
   await wait("!document.querySelector('[data-chat-send]').disabled");
   assert.equal(await js("document.querySelectorAll('.chat-friend .chat-avatar').length"), 2);
