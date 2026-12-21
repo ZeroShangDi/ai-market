@@ -76,8 +76,24 @@ async function run() {
   await wait("document.querySelector('[data-chat-record]').textContent === '录音'");
   assert.equal(uploads.length, uploadCount);
   await js(`HTMLInputElement.prototype.click = function() { if(this.type !== 'file') return; const transfer=new DataTransfer(); transfer.items.add(new File(['attachment'],'note.txt',{type:'text/plain'})); this.files=transfer.files; this.onchange(); }; document.querySelector('[data-chat-file]').click();`);
-  await wait("document.querySelector('[data-chat-save]') !== null");
-  assert.equal(sent.at(-1).type, 'file'); assert.equal(uploads.at(-1).name, 'note.txt');
+  await wait("document.querySelector('.chat-chip') !== null");
+  assert.equal(uploads.length, uploadCount);
+  await js(`(() => {
+    const transfer = new DataTransfer();
+    for (let n = 0; n < 5; n++) transfer.items.add(new File(['test'], 'drag-' + n + '.txt', {type:'text/plain'}));
+    const input = document.querySelector('.chat-input');
+    input.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    input.value = 'combined';
+    document.querySelector('.chat-remove').click();
+  })()`);
+  assert.equal(await js("document.querySelectorAll('.chat-chip').length"), 5);
+  assert.equal(await js("document.querySelector('.chat-tray').scrollWidth > document.querySelector('.chat-tray').clientWidth"), true);
+  assert.equal(uploads.length, uploadCount);
+  await js("document.querySelector('[data-chat-send]').click()");
+  await wait("document.querySelectorAll('[data-chat-save]').length === 5");
+  assert.equal(sent.at(-1).attachments.length, 5);
+  assert.equal(sent.at(-1).text, 'combined');
+  assert.equal(sent.at(-1).type, 'file'); assert.equal(uploads.at(-1).name, 'drag-4.txt');
   await js("document.querySelector('[data-chat-call]').click()");
   await wait("document.querySelector('.chat-call').hidden");
   assert.match(await js("document.querySelector('.chat-messages').textContent"), /未接通/);

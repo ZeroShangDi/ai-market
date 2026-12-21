@@ -40,6 +40,38 @@ describe('agent-link', () => {
 
   const headers = () => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
 
+  it('新配对不能替原手机答题，过期审批拒绝迟到的允许操作', async () => {
+    const cancel = new AbortController();
+    const pending = link.requestQuestion({ agent: 'dsh', signal: cancel.signal, questions: [{ id: 'q', question: '测试' }] });
+    try {
+      const [row] = await history();
+      const payload = new URL(link.refresh().payload);
+      const response = await fetch(started.baseUrl + '/api/pair/claim', {
+        method: 'POST', headers: headers(), body: JSON.stringify({ code: payload.searchParams.get('c'), secret: payload.searchParams.get('s'), deviceName: 'next' })
+      });
+      expect(response.status).toBe(200);
+      token = (await response.json()).token;
+      const answer = await fetch(started.baseUrl + '/api/questions/answer', {
+        method: 'POST', headers: headers(), body: JSON.stringify({ id: row.requestId, answers: [{ id: 'q', selected: ['A'] }] })
+      });
+      expect(answer.status).toBe(404);
+    } finally {
+      cancel.abort();
+      await pending.catch(() => null);
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const decision = link.requestApproval({ agent: 'dsh', timeoutMs: 10000 });
+      vi.advanceTimersByTime(10001);
+      await expect(decision).resolves.toBe('deny');
+    } finally { vi.useRealTimers(); }
+    const approval = link.messagesAfter(0).find(m => m.type === 'approval')!;
+    const late = await fetch(started.baseUrl + '/api/approvals/decision', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ id: approval.approvalId, decision: 'allow' })
+    });
+    expect(late.status).toBe(404);
+  });
+
   it('桌面独立待办保留Agent绑定和管理式答案校验，不要求手机配对', async () => {
     await fetch(`${started.baseUrl}/api/unbind`, { method: 'POST', headers: headers() });
     const hostHeaders = { Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' };

@@ -7,7 +7,7 @@ const AgentPresentation = require('../src/agent-state.js');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 // Exercise the actual renderer with empty history and isolated IPC.
-function page(id) {
+function page(id, extra = []) {
   const nodes = new Map(), handlers = {};
   function get(key) {
     if (!nodes.has(key)) nodes.set(key, { children: [], dataset: {}, setAttribute() {}, getAttribute: () => '' });
@@ -25,8 +25,8 @@ function page(id) {
   const document = { body: { appendChild() {} }, createElement: tag => tag === 'section' ? root : { addEventListener() {} } };
   let poll;
   vm.runInNewContext(fs.readFileSync(require.resolve('../src/chat.js'), 'utf8'),
-    { window, document, crypto: require('node:crypto'), setInterval(fn) { poll = fn; } });
-  window.DesktopChatView.mount({ replaceChildren() {} }, { agents: [agent], link: service, hub: service });
+    { window, document, clearTimeout, crypto: require('node:crypto'), setInterval(fn) { poll = fn; } });
+  window.DesktopChatView.mount({ replaceChildren() {} }, { agents: [agent, ...extra.map(id => ({ ...agent, id, name: id }))], link: service, hub: service });
   return { api, get, handlers, refresh: async () => { poll(); await flush(); } };
 }
 
@@ -69,4 +69,35 @@ test('typing during send preserves next draft', async () => {
   finish();
   await sending;
   assert.equal(input.value, 'next');
+});
+
+test('search matches earlier messages, escapes previews and resets the count', async () => {
+  const { api, get, refresh, handlers } = page('codex', ['dsh']);
+  await flush();
+  api.chatHistory = async () => ({ messages: ['<Blue>', 'later'].map((text, seq) =>
+    ({ id: String(seq), seq, text, agent: 'dsh', type: 'text' })) });
+  await refresh();
+  const search = value => handlers.input({ target: { value, matches: s => s === '.chat-search' } });
+  search(' blue ');
+  assert.match(get('.chat-friend-items').innerHTML, /&lt;Blue&gt;/);
+  assert.equal(get('[data-chat-count]').textContent, '1 / 2');
+  search('missing');
+  assert.match(get('.chat-friend-items').innerHTML, /没有匹配/);
+  search('');
+  assert.equal(get('[data-chat-count]').textContent, '2 位 Agent');
+  assert.match(get('.chat-friend-items').innerHTML, /later/);
+});
+
+test('switch shows an escaped draft and restores it only for its owner', async () => {
+  const { handlers, get } = page('dsh', ['codex']);
+  await flush();
+  const select = chatAgent => handlers.click({ target: { closest: () => ({ dataset: { chatAgent } }) } });
+  handlers.input({ target: { value: '<draft>', matches: s => s === '.chat-input' } });
+  await select('codex');
+  assert.equal(get('.chat-input').value, '');
+  assert.match(get('.chat-friend-items').innerHTML, /\[草稿\] &lt;draft&gt;/);
+  await select('dsh');
+  assert.equal(get('.chat-input').value, '<draft>');
+  assert.equal(get('[data-chat-record] span').textContent, '录音');
+  assert.equal(get('[data-chat-cancel-record]').hidden, true);
 });
