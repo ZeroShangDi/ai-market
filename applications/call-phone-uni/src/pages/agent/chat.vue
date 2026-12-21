@@ -10,7 +10,7 @@
         <view class="peer">
           <ChatAvatar :name="peer.name" :color="peer.color" :src="peer.avatar" :fallback-src="peer.fallbackAvatar" :size="34" :radius="10" />
           <view class="peer-copy">
-            <view class="peer-title"><text class="peer-name">{{ peer.name }}</text><text v-if="thinking" class="thinking" aria-live="polite">思考中…</text></view>
+            <view class="peer-title"><text class="peer-name">{{ peer.name }}</text><text v-if="queuedTurn" class="thinking">已排队</text><text v-else-if="thinking" class="thinking" aria-live="polite">思考中…</text></view>
             <view class="peer-meta">
               <view class="dot" :class="peer.status" />
               <text>{{ peer.typeLabel }} · {{ statusText(peer.status) }}</text>
@@ -27,6 +27,7 @@
         </view>
 
         <view class="actions">
+          <view v-if="runningTurn || queuedTurn" class="action" role="button" :aria-label="runningTurn ? '停止当前任务' : '取消首条排队消息'" @tap="stopTurn">■</view>
           <view v-if="remote" class="action" role="button" aria-label="语音通话" @tap="startCall">
             <ChatIcon name="phone" :size="20" color="#1a1f2e" />
           </view>
@@ -37,6 +38,11 @@
       </view>
     </view>
 
+    <view v-if="pendingQuestions.length" class="todo-strip" role="button" @tap="jumpQuestion">
+      <text class="todo-count">待回答 {{ pendingQuestions.length }}</text>
+      <text class="todo-title">{{ pendingQuestions[0].text }}</text>
+      <AppIcon name="chevron-right" :size="15" color="#3156bf" />
+    </view>
     <scroll-view
       class="messages"
       scroll-y
@@ -48,10 +54,11 @@
       @scroll="onMessagesScroll"
       @scrolltolower="onScrollToLower"
     >
-      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`">
+      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
         <ChatMessage
           :message="message"
           :peer="peer"
+          @question="openQuestion"
           @longpress="onLongPress"
           @preview="previewImage"
           @play-voice="playVoice"
@@ -73,7 +80,7 @@
             v-if="!voiceMode"
             v-model="draft"
             class="input"
-            :maxlength="500"
+            :maxlength="4000"
             :auto-height="true"
             :show-confirm-bar="false"
             :cursor-spacing="16"
@@ -123,7 +130,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onUnmounted, ref } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
@@ -133,6 +140,9 @@ import ChatEmojiPanel from '@/components/chat/ChatEmojiPanel.vue';
 import ChatMorePanel from '@/components/chat/ChatMorePanel.vue';
 import ChatVoiceOverlay from '@/components/chat/ChatVoiceOverlay.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
+import { showQuestion } from '@/services/approval-watcher';
+import { promptState } from '@/services/prompt-store';
+import { questionTitle, reconcileInteractions } from '@/modules/chat-interactions';
 import { agentAvatar } from '@/modules/agent-avatar';
 import { applyReadReceipts } from '@/modules/read-receipts';
 import { loadCallRecords, callRecordText } from '@/modules/call-history';
@@ -140,6 +150,7 @@ import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { originText, statusText, type AgentStatus, type ChatMessage as ChatMessageItem, type MessageOrigin } from '@/types/chat';
 import {
+  cancelTurn,
   fileUrl,
   uploadAttachment,
   AgentLinkError,
@@ -172,10 +183,58 @@ const draft = ref('');
 const voiceMode = ref(false);
 const panel = ref('');
 const anchor = ref('');
+const pendingQuestions = computed(() => messages.value.filter(item => item.question?.status === 'pending'));
+const highlighted = ref('');
+let highlightTimer: ReturnType<typeof setTimeout>;
+
+function jumpQuestion() {
+  const pending = pendingQuestions.value;
+  const jump = (item: ChatMessageItem) => {
+    clearTimeout(bottomTimer);
+    clearTimeout(highlightTimer);
+    stickToBottom = false;
+    anchor.value = '';
+    highlighted.value = item.id;
+    nextTick(() => { anchor.value = 'msg-' + item.id; });
+    highlightTimer = setTimeout(() => { highlighted.value = ''; }, 1800);
+  };
+  if (pending.length === 1) jump(pending[0]);
+  else if (pending.length) uni.showActionSheet({
+    itemList: pending.map(item => (item.text || '待回答').slice(0, 30)),
+    success: ({ tapIndex }) => jump(pending[tapIndex])
+  });
+}
+
+function openQuestion(item: ChatMessageItem) {
+  if (!remote.value || !item.question || promptState.current) return;
+  showQuestion(remote.value, item.question, text => {
+    voiceMode.value = false;
+    if (text.length + draft.value.length + 1 > 4000) {
+      uni.showToast({ title: '引用过长，请手动补充回答', icon: 'none' });
+      return;
+    }
+    draft.value = [text, draft.value].filter(Boolean).join('\n');
+    scrollToBottom();
+  });
+}
+
 const recording = ref(false);
 const recordSeconds = ref(0);
 const holding = ref(false);
 const menuVisible = ref(false);
+const runningTurn = ref('');
+const queuedTurn = ref('');
+async function stopTurn() {
+  const target = runningTurn.value || queuedTurn.value;
+  if (!remote.value || !target) return;
+  try {
+    await cancelTurn(remote.value, target);
+    uni.showToast({ title: '已请求停止', icon: 'none' });
+  } catch {
+    uni.showToast({ title: '未确认停止，请检查原会话', icon: 'none' });
+  }
+  void refreshStatus();
+}
 const thinking = ref(false);
 
 const STATUS_INTERVAL = 10000;
@@ -279,6 +338,7 @@ onHide(() => {
 });
 
 onUnmounted(() => {
+  clearTimeout(highlightTimer);
   if (keyboardHandler) (uni as any).offKeyboardHeightChange?.(keyboardHandler);
   clearTimeout(keyboardTimer);
   clearTimeout(bottomTimer);
@@ -309,41 +369,53 @@ async function refreshStatus() {
   statusBusy = true;
   try {
     const status = await fetchLinkStatus(binding);
+
     if (remote.value?.agentId !== binding.agentId || remote.value?.baseUrl !== binding.baseUrl) return;
-    peer.value.status = bindingConnection(binding);
+    runningTurn.value = status.channel?.running || '';
+    queuedTurn.value = status.channel?.queuedId || '';
+    if (!remoteReady) void loadRemote();
+    const agent = status.agents?.find(item => item.id === binding.agentId);
+    const available = !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
+    peer.value.status = available ? bindingConnection(binding) : 'offline';
     if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
       const page = await fetchMessages(binding, 0);
+      for (const row of page.messages) {
+        if (row.direction !== 'in' || !row.clientId) continue;
+        const pending = messages.value.find(item => item.id === 'pending:' + row.clientId);
+        if (pending) pending.id = row.id;
+      }
       applyReadReceipts(messages.value, page.messages);
     }
-    thinking.value = isThinking(status.activityByAgent?.[binding.agentId]);
-    const agent = status.agents?.find(item => item.id === binding.agentId);
+    thinking.value = available && isThinking(status.activityByAgent?.[binding.agentId]);
     if (agent) {
       binding.name = agent.name || binding.name;
       binding.icon = agent.icon || '';
       updateBinding(binding.agentId, { name: binding.name, icon: binding.icon }, binding.baseUrl);
       peer.value.name = binding.name;
     }
-    peer.value.avatar = agentAvatar(binding, true);
+    peer.value.avatar = agentAvatar(binding, available);
   } catch {
     peer.value.status = 'offline';
     peer.value.avatar = agentAvatar(binding, false);
+    runningTurn.value = '';
+    queuedTurn.value = '';
     thinking.value = false;
   } finally {
     statusBusy = false;
     clearTimeout(activityTimer);
-    if (thinking.value && remoteVisible) activityTimer = setTimeout(() => void refreshStatus(), 2000);
+    if ((thinking.value || runningTurn.value) && remoteVisible) activityTimer = setTimeout(() => void refreshStatus(), 2000);
   }
 }
 
 function isChatRow(row: RemoteMessage) {
-  return !row.type || row.type === 'text' || row.type === 'image' || row.type === 'audio' || row.type === 'file';
+  return (row.type === 'question' && !!row.requestId) || !row.type || row.type === 'text' || row.type === 'image' || row.type === 'audio' || row.type === 'file';
 }
 
 function toOrigin(row: RemoteMessage): MessageOrigin | undefined {
   if (row.direction !== 'out' || !row.source) return undefined;
   const target = row.source.target === 'agent' ? 'agent' : row.source.target === 'direct' ? 'direct' : undefined;
   if (!target) return undefined;
-  return { target, backend: row.source.backend, reason: row.source.reason };
+  return { ...row.source, target };
 }
 
 function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatMessageItem[] {
@@ -357,6 +429,7 @@ function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatM
       read: row.read === true,
       ...(origin ? { origin } : {})
     } as ChatMessageItem;
+    if (row.type === 'question') return { ...base, type: 'question', question: row, text: questionTitle(row) };
     if (row.type === 'image' && attachment) {
       return { ...base, type: 'image', src: fileUrl(binding, attachment.id) };
     }
@@ -382,6 +455,7 @@ async function loadRemote() {
     const rows = allRows.filter(isChatRow);
     if (rows.length) {
       messages.value = [{ id: 'remote-time', type: 'time', time: rows[0].at }, ...toChatMessages(rows, binding)];
+      reconcileInteractions(messages.value, allRows);
       const last = rows[rows.length - 1];
       updateBinding(binding.agentId, { lastMessage: last.text, lastAt: last.at, unread: 0 }, binding.baseUrl);
     } else {
@@ -446,7 +520,7 @@ async function pollRemote() {
     const incoming = page.messages || [];
     const known = new Set(messages.value.map((item) => item.id));
     const rows = incoming.filter(
-      (item) => item.direction === 'out' && !known.has(item.id)
+      (item) => item.direction === 'out' && isChatRow(item) && !known.has(item.id)
     );
     if (rows.length) {
       for (const message of toChatMessages(rows, binding)) messages.value.push(message);
@@ -455,6 +529,10 @@ async function pollRemote() {
       void refreshStatus();
       if (stickToBottom) scrollToBottom();
     }
+    reconcileInteractions(messages.value, incoming);
+    const record = promptState.current?.record;
+    const matching = record && messages.value.find(item => item.question?.requestId === record.requestId)?.question;
+    if (record && matching && matching.status !== 'pending') Object.assign(record, matching);
   } catch (error) {
     if (!remoteVisible) return;
     peer.value.status = 'offline';
@@ -544,12 +622,13 @@ async function sendText() {
       const result = await sendMessage(binding, text, clientId);
       local.id = result.id;
       activityTimer = setTimeout(() => void refreshStatus(), 400);
-      remoteAfter = Math.max(remoteAfter, result.seq || 0);
       updateBinding(binding.agentId, { lastMessage: text, lastAt: Date.now() }, binding.baseUrl);
       peer.value.status = bindingConnection(binding);
-    } catch {
+    } catch (error) {
       peer.value.status = 'offline';
-      uni.showToast({ title: '发送失败，请检查局域网连接', icon: 'none' });
+      const uncertain = error instanceof AgentLinkError && error.code === 'OUTCOME_UNKNOWN';
+      if (!uncertain && !draft.value) draft.value = text;
+      uni.showToast({ title: uncertain ? '发送结果未知，请先核对会话' : '发送失败，请检查连接', icon: 'none' });
     }
     return;
   }
@@ -819,7 +898,6 @@ async function sendRemoteAttachment(path: string, type: 'image' | 'audio' | 'fil
     const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type });
     local.id = result.id;
     activityTimer = setTimeout(() => void refreshStatus(), 400);
-    remoteAfter = Math.max(remoteAfter, result.seq || 0);
     updateBinding(binding.agentId, { lastMessage: type === 'image' ? '[图片]' : type === 'audio' ? '[语音]' : `[文件] ${name}`, lastAt: Date.now() }, binding.baseUrl);
   } catch {
     uni.showToast({ title: '附件发送失败，请检查连接', icon: 'none' });
@@ -837,7 +915,6 @@ async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
     const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio', duration });
     local.id = result.id;
     activityTimer = setTimeout(() => void refreshStatus(), 400);
-    remoteAfter = Math.max(remoteAfter, result.seq || 0);
     updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
   } catch {
     uni.showToast({ title: '语音发送失败，请检查连接', icon: 'none' });
@@ -1052,6 +1129,10 @@ function back() {
 .action:active {
   background: #eef1f6;
 }
+.todo-strip { display: flex; align-items: center; gap: 10px; background: #edf3ff; padding: 11px 16px; font-size: 13px; }
+.todo-count { font-weight: 600; color: #3156bf; }
+.todo-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #364969; }
+.highlighted { background: #dce8ff; }
 .messages {
   flex: 1;
   height: 0;

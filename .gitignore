@@ -64,3 +64,6 @@ unpackage/
 servers/voice/.env
 
 servers/voice/.models
+
+# 总控本地调度状态（不入库）
+/.local/dev-control/

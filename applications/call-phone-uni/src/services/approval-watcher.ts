@@ -39,6 +39,7 @@ async function tick() {
       } catch {
         continue;
       }
+      if (promptState.current) return;
       const rows = page.messages || [];
       const approvalResolved = new Set(
         rows.filter((item) => item.type === 'approval-result' && item.approvalId).map((item) => item.approvalId as string)
@@ -84,7 +85,7 @@ function showApproval(binding: AgentLinkBinding, message: RemoteMessage) {
   openPrompt({
     id: approvalId,
     kind: 'approval',
-    title: '需要批准',
+    title: `${binding.name} · ${message.title || '需要批准'}`,
     detail: reason.length > 300 ? `${reason.slice(0, 300)}…` : reason,
     submit: async ({ decision }) => {
       try {
@@ -97,20 +98,25 @@ function showApproval(binding: AgentLinkBinding, message: RemoteMessage) {
   });
 }
 
-function showQuestion(binding: AgentLinkBinding, message: RemoteMessage) {
+export function showQuestion(binding: AgentLinkBinding, message: RemoteMessage, quote?: (text: string) => void) {
   const requestId = message.requestId as string;
   const questions = (message.questions || []) as PromptQuestion[];
   handled.add(requestId);
   openPrompt({
     id: requestId,
     kind: questions.some((item) => item.options && item.options.length) ? 'choice' : 'input',
-    title: message.title || '需要你确认',
-    questions,
+    title: `${binding.name} · ${message.title || '需要你确认'}`,
+    questions, record: message, quote,
     submit: async ({ answers }) => {
       try {
         await answerQuestion(binding, requestId, answers || []);
+        if (message.status === 'pending') {
+          message.status = 'submitted';
+          message.answers = answers;
+        }
       } catch (error) {
-        handled.delete(requestId);
+        if ((error as { code?: string }).code === 'QUESTION_NOT_FOUND') message.status = 'closed';
+        else handled.delete(requestId);
         throw error;
       }
     }

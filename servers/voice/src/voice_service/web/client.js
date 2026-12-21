@@ -5,12 +5,14 @@
   const bridge = window.PortableVoice || {};
   const state = value => { try { bridge.state?.(value); } catch (_) {} };
   const activity = value => { try { bridge.activity?.(value); } catch (_) {} };
-  let pc, stream, audio, timer;
+  let pc, stream, audio, timer, disconnectTimer;
+  let connected = false;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
+    clearTimeout(disconnectTimer);
     stream?.getTracks().forEach(track => track.stop());
     pc?.close();
     if (audio) { audio.pause(); audio.srcObject = null; audio.remove(); }
@@ -42,7 +44,16 @@
   async function start() {
     timer = setTimeout(fail, 30000);
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      } catch (_) {
+        if (!closed) {
+          label.textContent = '无法使用麦克风';
+          state(bridge.hasLanRoute ? 'microphone-error' : 'error');
+          close();
+        }
+        return;
+      }
       if (closed) { stream.getTracks().forEach(track => track.stop()); return; }
       pc = new RTCPeerConnection({ iceServers: [] });
       stream.getTracks().forEach(track => pc.addTrack(track, stream));
@@ -56,10 +67,18 @@
       };
       pc.onconnectionstatechange = () => {
         if (closed) return;
-        if (pc.connectionState === 'connected') {
+        const connectionState = pc.connectionState;
+        if (connectionState === 'connected') {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = undefined;
           clearTimeout(timer);
-          label.textContent = '已连接'; activity('listening'); state('connected');
-        } else if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) fail();
+          if (!connected) {
+            connected = true;
+            label.textContent = '已连接'; activity('listening'); state('connected');
+          }
+        } else if (connectionState === 'disconnected' && connected) {
+          disconnectTimer ??= setTimeout(fail, 12000);
+        } else if (connectionState === 'failed' || connectionState === 'closed') fail();
       };
       const channel = pc.createDataChannel('chat');
       channel.onmessage = message;
@@ -72,13 +91,19 @@
         });
       });
       if (closed) return;
-      const response = await fetch('/offer', {
-        method: 'POST', headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }),
-        signal: AbortSignal.timeout(20000)
-      });
-      if (!response.ok) throw new Error('offer failed');
-      const answer = await response.json();
+      const offer = JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp });
+      let answer;
+      if (bridge.hasLanRoute?.()) {
+        answer = JSON.parse(bridge.lanOffer(offer));
+      } else {
+        const response = await fetch('/offer', {
+          method: 'POST', headers: { Authorization: `Bearer ${ticket}`, 'Content-Type': 'application/json' },
+          body: offer,
+          signal: AbortSignal.timeout(20000)
+        });
+        if (!response.ok) throw new Error('offer failed');
+        answer = await response.json();
+      }
       if (!closed) await pc.setRemoteDescription(answer);
     } catch (_) { if (!closed) fail(); }
   }

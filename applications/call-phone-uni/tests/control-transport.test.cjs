@@ -36,3 +36,23 @@ test('Runtime confirm/deny rules are enforced without allowing a remote approval
   runtime.setAppRule('com.test','deny');assert.equal((await runtime.execute({operation:'launchApp',arguments:{packageName:'com.test'}})).error.code,'APP_DENIED');assert.equal(calls,0);
  }finally{await runtime.close();}
 });
+
+test('mobile control runs and times out without a browser AbortController', async () => {
+ const {Runtime}=await import('../src/modules/mobile-control/runtime/index.mjs');
+ const {dispatchRuntimeCall}=await import('../src/modules/mobile-control/runtime/calls.mjs');
+ const original=globalThis.AbortController;
+ let runtime, transport;
+ try {
+  delete globalThis.AbortController;
+  runtime=new Runtime({execute:async()=>({status:'completed',verified:false,data:{foregroundPackage:'com.test',nodes:[]}})},{minIntervalMs:0});
+  transport=await setup({dispatch:(_runtime,call,options)=>dispatchRuntimeCall(runtime,call,options)});
+  await transport.session.receive(transport.command());
+  assert.equal(transport.sent.at(-1).result.status,'completed');
+  const result=await runtime.waitFor({type:'package',packageName:'com.other'},{timeoutMs:30});
+  assert.equal(result.error.code,'WAIT_TIMEOUT');
+ } finally {
+  globalThis.AbortController=original;
+  await transport?.session.close();
+  await runtime?.close();
+ }
+});

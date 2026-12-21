@@ -4,10 +4,12 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../src/voice_service/web/client.js'), 'utf8');
 
-test('call connects only after media connection, forwards transcripts and mutes capture', async () => {
+for (const route of ['web', 'LAN bridge']) test(route + ' connects only after media connection, forwards transcripts and mutes capture', async () => {
   const states = [], transcripts = [], activities = [];
   const track = { enabled: true, stop() { this.stopped = true; } };
-  let peer, pagehide;
+  let peer, pagehide, offer;
+  let webOffers = 0;
+  const timers = new Map();
   class Peer {
     constructor() { peer = this; this.iceGatheringState = 'complete'; }
     addTrack() {}
@@ -21,18 +23,42 @@ test('call connects only after media connection, forwards transcripts and mutes 
     PortableVoice: { state: value => states.push(value), transcript: (role, text) => transcripts.push({ role, text }), activity: value => activities.push(value) },
     addEventListener: (_event, handler) => { pagehide = handler; }
   };
+  if (route === 'LAN bridge') {
+    window.PortableVoice.hasLanRoute = () => true;
+    window.PortableVoice.lanOffer = payload => {
+      offer = JSON.parse(payload);
+      return JSON.stringify({ type: 'answer', sdp: 'answer' });
+    };
+  }
   vm.runInNewContext(source, {
     window, location: { search: '?ticket=one-use', pathname: '/' }, history: { replaceState() {} }, URLSearchParams,
     document: { getElementById: () => ({}), body: { appendChild() {} } },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } },
     Audio: class { setAttribute() {} pause() {} remove() {} }, RTCPeerConnection: Peer,
-    fetch: async () => ({ ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) }),
-    AbortSignal, setTimeout, clearTimeout
+    fetch: async () => { webOffers++; return { ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) }; },
+    AbortSignal,
+    setTimeout(handler, delay) {
+      const timer = Symbol();
+      timers.set(timer, { handler, delay });
+      return timer;
+    },
+    clearTimeout(timer) { timers.delete(timer); },
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(peer.answerReceived, true);
+  assert.equal(webOffers, route === 'web' ? 1 : 0);
+  if (route === 'LAN bridge') assert.deepEqual(offer, { type: 'offer', sdp: 'test' });
   assert.deepEqual(states, []);
   peer.connectionState = 'connected'; peer.onconnectionstatechange();
+  assert.deepEqual(states, ['connected']);
+  peer.connectionState = 'disconnected'; peer.onconnectionstatechange();
+  assert.equal([...timers.values()][0].delay, 12000);
+  assert.deepEqual(states, ['connected']);
+  assert.equal(track.stopped, undefined);
+  peer.connectionState = 'connected'; peer.onconnectionstatechange();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(states, ['connected']);
+  peer.channel.onmessage({ data: JSON.stringify({ type: 'voice', state: 'warning' }) });
   assert.deepEqual(states, ['connected']);
   peer.channel.onmessage({ data: JSON.stringify({ type: 'transcript', role: 'assistant', text: '实际回复' }) });
   assert.deepEqual(transcripts, [{ role: 'assistant', text: '实际回复' }]);
@@ -40,7 +66,11 @@ test('call connects only after media connection, forwards transcripts and mutes 
   assert.equal(track.enabled, false);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: false }));
   assert.equal(track.enabled, true);
-  pagehide();
+  if (route === 'web') pagehide();
+  else {
+    peer.connectionState = 'disconnected'; peer.onconnectionstatechange();
+    [...timers.values()][0].handler();
+  }
   assert.equal(track.stopped, true);
-  assert.deepEqual(states, ['connected', 'closed']);
+  assert.deepEqual(states, route === 'web' ? ['connected', 'closed'] : ['connected', 'error', 'closed']);
 });

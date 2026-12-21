@@ -61,10 +61,11 @@ import { computed, onUnmounted, ref } from 'vue';
 import { onHide, onLoad } from '@dcloudio/uni-app';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
-import { closeVoice, controlVoice, openInlineVoice } from '@/modules/voice/native-agent';
+import { closeVoice, controlVoice, openInlineVoice, openInlineVoiceLan, supportsInlineVoiceLan } from '@/modules/voice/native-agent';
 import { saveCallRecord } from '@/modules/call-history';
-import { AgentLinkError, findBinding, requestVoiceSession } from '@/services/agent-link';
+import { AgentLinkError, findBinding, requestVoiceSession, type AgentLinkBinding } from '@/services/agent-link';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
+import { logger } from '@/services/logger';
 
 const peerName = ref('研究 Agent');
 const incoming = ref(false);
@@ -76,6 +77,7 @@ const errorText = ref('');
 const transcript = ref('');
 const activity = ref('');
 let ended = false;
+let attempt = 0;
 let callBinding: { baseUrl: string; agentId: string } | undefined;
 let startedAt = 0;
 let connectedAt: number | undefined;
@@ -113,16 +115,57 @@ onLoad(async (options = {}) => {
   try {
     await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
     if (ended) return;
-    const session = await requestVoiceSession(binding);
-    if (ended) return;
-    connectionTimer = setTimeout(() => failCall('连接超时，请检查电脑与网络'), 30000);
+    let preferLan = false;
+    // #ifndef H5
+    preferLan = supportsInlineVoiceLan();
+    // #endif
+    await dial(binding, preferLan);
+  } catch {
+    if (!ended) failCall('无法使用手机麦克风，请检查权限');
+  }
+});
+
+function privateIPv4(baseUrl: string): string {
+  const host = /^https?:\/\/(\d{1,3}(?:\.\d{1,3}){3})(?=[:/]|$)/i.exec(baseUrl)?.[1];
+  if (!host) return '';
+  const parts = host.split('.').map(Number);
+  if (parts.some(part => part > 255) || parts.join('.') !== host) return '';
+  const [first, second] = parts;
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)
+    ? host : '';
+}
+
+async function dial(binding: AgentLinkBinding, preferLan: boolean) {
+  const current = ++attempt;
+  try {
+    const session = await requestVoiceSession(binding, preferLan);
+    if (ended || current !== attempt) return;
+    const port = session.lanPort ?? 0;
+    const lanHost = preferLan ? privateIPv4(session.lanBaseUrl || binding.lanBaseUrl || binding.baseUrl) : '';
+    const lanPort = lanHost && Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+    const transport = lanPort ? 'lan' : 'public';
+    logger.info('voice-call', 'connection_attempt', { callId, transport });
+    const failed = () => {
+      if (ended || current !== attempt) return;
+      logger.warn('voice-call', 'connection_failed', { callId, transport });
+      if (lanPort && !connectedAt) {
+        clearTimeout(connectionTimer);
+        attempt++;
+        closeVoice();
+        void dial(binding, false);
+      } else {
+        failCall('语音连接失败，请检查电脑语音服务和网络');
+      }
+    };
+    connectionTimer = setTimeout(failed, lanPort ? 18000 : 30000);
 
     // #ifdef H5
     await startH5Call(session.url);
     // #endif
 
     // #ifndef H5
-    openInlineVoice(session.url, (event) => {
+    const onEvent = (event: string) => {
+      if (ended || current !== attempt) return;
       if (event.startsWith('{')) {
         try {
           const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; state?: string };
@@ -131,26 +174,28 @@ onLoad(async (options = {}) => {
           if (payload.type === 'transcript' && payload.text) transcript.value = payload.text;
           return;
         } catch {
-          // fall through to connection events
+          // Fall through to connection events.
         }
       }
-      if (event === 'connected') {
-        markConnected();
-        return;
-      }
-      if (event === 'closed') {
-        hangup(false);
-        return;
-      }
-      if (event === 'error') {
-        failCall('语音连接失败，请检查电脑语音服务和麦克风权限');
-      }
-    });
+      if (event === 'connected') markConnected();
+      if (event === 'closed') hangup(false);
+      if (event === 'error') failed();
+      if (event === 'microphone-error') failCall('无法使用手机麦克风，请检查权限');
+    };
+    try {
+      if (lanPort) openInlineVoiceLan(session.url, lanHost, lanPort, onEvent);
+      else openInlineVoice(session.url, onEvent);
+    } catch {
+      failed();
+    }
     // #endif
   } catch (error) {
-    if (!ended) failCall(error instanceof AgentLinkError && error.status === 503 ? '电脑语音服务未就绪' : '语音连接失败，请检查电脑和网络');
+    if (!ended && current === attempt) {
+      logger.warn('voice-call', 'session_request_failed', { callId, status: error instanceof AgentLinkError ? error.status : undefined });
+      failCall(error instanceof AgentLinkError && error.status === 503 ? '电脑语音服务未就绪' : '语音连接失败，请检查电脑和网络');
+    }
   }
-});
+}
 
 onHide(() => hangup(false));
 onUnmounted(() => hangup(false));

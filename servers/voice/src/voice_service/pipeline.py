@@ -1,24 +1,24 @@
-"""Pipecat audio loop: VAD, ASR, hub dialogue, TTS. No LLM, tasks or history."""
-import asyncio
+"""Pipecat audio loop: VAD, ASR, hub dialogue, TTS. Only temporary call context."""
+import json
 import logging
 import os
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.processors.audio.vad_processor import VADProcessor
+from .turn_vad import TurnVAD
+from .playback import CallPlayback
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair, LLMUserAggregatorParams
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
-    UserStartedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
     ErrorFrame,
-    TranscriptionFrame,
+    LLMContextFrame,
     AggregatedTextFrame,
     LLMFullResponseStartFrame,
     LLMFullResponseEndFrame,
     TextFrame,
-    TTSSpeakFrame,
-    StartFrame,
-    TTSAudioRawFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, PipelineParams
@@ -27,48 +27,9 @@ from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
-
 import httpx
 
 from .providers import create_stt, StreamingPCMService, required
-
-
-
-class VoiceTranscripts(FrameProcessor):
-    def __init__(self, connection, identity):
-        super().__init__()
-        self.connection = connection
-        self.identity = identity
-
-    async def process_frame(self, frame, direction):
-        await super().process_frame(frame, direction)
-        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, TranscriptionFrame) and frame.text.strip():
-            logging.getLogger(__name__).info("voice_transcript role=user chars=%d", len(frame.text))
-            self.connection.send_app_message({"type": "transcript", "role": "user", "text": frame.text[:6000]})
-        await self.push_frame(frame, direction)
-
-
-class Greeting(FrameProcessor):
-    def __init__(self, text: str):
-        super().__init__()
-        self.text = text
-        self.sent = False
-
-    async def process_frame(self, frame, direction):
-        await super().process_frame(frame, direction)
-        if isinstance(frame, StartFrame):
-            # StartFrame must reach the output transport before TTS audio. If
-            # TTSSpeakFrame goes first, its audio is emitted before the WebRTC
-            # media sender exists and is silently dropped.
-            await self.push_frame(frame, direction)
-            if not self.sent and self.text:
-                self.sent = True
-                async def greet():
-                    await asyncio.sleep(2)
-                    await self.push_frame(TTSSpeakFrame(self.text), direction)
-                asyncio.create_task(greet())
-            return
-        await self.push_frame(frame, direction)
 
 
 class VoiceStates(FrameProcessor):
@@ -83,7 +44,7 @@ class VoiceStates(FrameProcessor):
         elif direction == FrameDirection.DOWNSTREAM:
             if type(frame) is AggregatedTextFrame and frame.will_be_spoken and frame.text.strip():
                 self.connection.send_app_message({"type": "transcript", "role": "assistant", "text": frame.text[:6000]})
-            elif isinstance(frame, UserStartedSpeakingFrame):
+            elif isinstance(frame, VADUserStartedSpeakingFrame):
                 self.connection.send_app_message({"type": "voice", "state": "listening", "event": "user_started"})
             elif isinstance(frame, BotStartedSpeakingFrame):
                 self.connection.send_app_message({"type": "voice", "state": "speaking", "event": "bot_started"})
@@ -95,35 +56,83 @@ class VoiceStates(FrameProcessor):
 class HubDialogue(FrameProcessor):
     """The only dialogue boundary in voice: forward ASR text to agent-hub, speak its reply."""
 
-    def __init__(self, connection, hub_url: str, hub_token: str, agent: str | None = None):
+    def __init__(self, connection, hub_url: str, hub_token: str, agent: str | None = None, call_id: str | None = None, playback=None):
         super().__init__()
         self.connection = connection
+        self.call_id = call_id
+        self.playback = playback
         self.hub_url = hub_url.rstrip("/")
         self.hub_token = hub_token
         self.agent = agent
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
-        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, TranscriptionFrame) and frame.text.strip():
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, LLMContextFrame):
+            messages = frame.context.get_messages()
+            if not messages or messages[-1].get("role") != "user":
+                return
+            text = messages[-1]["content"].strip()
+            if not text:
+                return
+            history = [{"role": item["role"], "content": item["content"][:1500]}
+                       for item in messages[-12:-1] if item.get("role") in ("user", "assistant")
+                       and isinstance(item.get("content"), str)]
+            frame.context.set_messages(history + [{"role": "user", "content": text}])
+            self.connection.send_app_message({"type": "transcript", "role": "user", "text": text[:6000]})
             self.connection.send_app_message({"type": "voice", "state": "thinking"})
+            if self.playback:
+                self.playback.waiting = True
+            started = False
             try:
-                async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
-                    response = await client.post(
-                        f"{self.hub_url}/api/voice/turn",
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=90), trust_env=False) as client:
+                    async with client.stream(
+                        "POST", f"{self.hub_url}/api/voice/turn",
                         headers={"Authorization": f"Bearer {self.hub_token}"},
-                        json={"text": frame.text, "agent": self.agent},
-                    )
-                response.raise_for_status()
-                answer = str(response.json().get("text", "")).strip()
+                        json={"text": text, "history": history, "agent": self.agent, "stream": True, "callId": self.call_id},
+                    ) as response:
+                        response.raise_for_status()
+                        complete = False
+                        if response.headers.get("content-type", "").startswith("application/x-ndjson"):
+                            async for line in response.aiter_lines():
+                                if not line.strip():
+                                    continue
+                                event = json.loads(line)
+                                if event.get("type") == "error":
+                                    raise RuntimeError("hub stream failed")
+                                text = str(event.get("text", ""))
+                                if event.get("type") == "done":
+                                    complete = True
+                                    if started:
+                                        continue
+                                elif event.get("type") != "delta":
+                                    continue
+                                if text.strip():
+                                    if not started:
+                                        await self.push_frame(LLMFullResponseStartFrame(), direction)
+                                        started = True
+                                    await self.push_frame(TextFrame(text=text), direction)
+                            if not complete:
+                                raise RuntimeError("hub stream incomplete")
+                        else:
+                            # Older hubs can still return the complete JSON reply.
+                            answer = str(json.loads(await response.aread()).get("text", "")).strip()
+                            if answer:
+                                await self.push_frame(LLMFullResponseStartFrame(), direction)
+                                started = True
+                                await self.push_frame(TextFrame(text=answer), direction)
             except Exception as error:
-                self.connection.send_app_message({"type": "voice", "state": "error", "message": "暂时连不上桌面 Agent"})
-                return
-            logging.getLogger(__name__).info("voice_hub_reply chars=%d", len(answer))
-            if not answer:
-                return
-            await self.push_frame(LLMFullResponseStartFrame(), direction)
-            await self.push_frame(TextFrame(text=answer), direction)
-            await self.push_frame(LLMFullResponseEndFrame(), direction)
+                logging.getLogger("uvicorn.error").warning(
+                    "voice_turn_failed exception=%s status=%s",
+                    type(error).__name__, getattr(getattr(error, "response", None), "status_code", None),
+                )
+                self.connection.send_app_message({
+                    "type": "voice", "state": "warning", "message": "这次语音回复中断，可以继续说话",
+                })
+            finally:
+                if self.playback:
+                    self.playback.waiting = False
+                if started:
+                    await self.push_frame(LLMFullResponseEndFrame(), direction)
             return
         await self.push_frame(frame, direction)
 
@@ -154,24 +163,33 @@ def build_transport_only(connection):
 def build_pipeline(connection, identity):
     transport = SmallWebRTCTransport(connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True, audio_in_sample_rate=16000, audio_out_sample_rate=24000))
     stt, tts = create_stt(), StreamingPCMService(voice=identity.get("character") or None)
+    turns = LLMContextAggregatorPair(LLMContext(messages=[]), user_params=LLMUserAggregatorParams(
+        vad_analyzer=TurnVAD(),
+        user_turn_strategies=UserTurnStrategies(stop=[
+            SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.5)
+        ]),
+    ))
+    playback = CallPlayback("你好，我在。" if os.environ.get("VOICE_GREETING", "1") != "0" else "")
     hub_url = required("VOICE_HUB_URL")
     hub_token = required("VOICE_HUB_TOKEN")
     worker = PipelineWorker(
         Pipeline([
             transport.input(),
-            VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.15, stop_secs=0.3))),
             stt,
-            VoiceTranscripts(connection, identity),
-            HubDialogue(connection, hub_url, hub_token, identity.get("agent")),
-            Greeting("你好，我在。" if os.environ.get("VOICE_GREETING", "1") != "0" else ""),
+            turns.user(),
+            HubDialogue(connection, hub_url, hub_token, identity.get("agent"), identity.get("nonce"), playback),
+            playback,
             tts,
             transport.output(),
             VoiceStates(connection),
+            turns.assistant(),
         ]),
         enable_rtvi=False,
         idle_timeout_secs=None,
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
     )
+
+    worker.call_playback = playback
 
     @worker.event_handler("on_pipeline_error")
     async def pipeline_error(_worker, frame):

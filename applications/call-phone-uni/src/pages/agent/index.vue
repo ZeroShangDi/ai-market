@@ -77,7 +77,6 @@ import {
   loadBindings,
   pairErrorText,
   parsePairPayload,
-  probeBinding,
   updateBinding,
   upsertBinding,
   type AgentLinkBinding
@@ -117,20 +116,23 @@ onUnload(() => {
 async function refreshStatuses() {
   if (statusBusy || !pageVisible || !bindings.value.length) return;
   statusBusy = true;
-  const targets = bindings.value;
+  const targets = [...new Map(bindings.value.map(binding => [binding.baseUrl, binding])).values()];
   try {
-    const results = await Promise.all(
-      targets.map(async (binding) => ({ key: bindingKey(binding), binding, state: await probeBinding(binding) }))
-    );
+    const results = await Promise.all(targets.map(async binding => {
+      try { return { binding, status: await fetchLinkStatus(binding) }; }
+      catch { return { binding }; }
+    }));
     if (!pageVisible) return;
-    const next = { ...statuses.value };
-    for (const { key, binding, state } of results) next[key] = state === 'online' ? bindingConnection(binding) : 'offline';
-    statuses.value = next;
-    await syncAgents(targets.filter(binding => !results.some(result => result.key === bindingKey(binding) && result.state === 'invalid')));
-    bindings.value = loadBindings();
-    for (const binding of bindings.value) {
-      if (results.some(result => result.binding.baseUrl === binding.baseUrl && result.state === 'online')) statuses.value[bindingKey(binding)] = bindingConnection(binding);
+    for (const { binding, status } of results) {
+      if (status && Array.isArray(status.agents)) syncAgents(binding, status);
     }
+    bindings.value = loadBindings();
+    const next: Record<string, AgentStatus> = {};
+    for (const binding of bindings.value) {
+      const online = results.some(result => result.binding.baseUrl === binding.baseUrl && result.status);
+      next[bindingKey(binding)] = online && binding.hostEnabled !== false ? bindingConnection(binding) : 'offline';
+    }
+    statuses.value = next;
   } catch {
     /* 本轮探测失败时保留上一次状态，等待下一轮。 */
   } finally {
@@ -139,51 +141,36 @@ async function refreshStatuses() {
 }
 
 /** 同一台桌面只查询一次；新增 Agent 自动补成好友，改名换头像同步过来。 */
-async function syncAgents(targets: AgentLinkBinding[]) {
-  const seen = new Set<string>();
-  let changed = false;
-  for (const source of targets) {
-    if (seen.has(source.baseUrl)) continue;
-    seen.add(source.baseUrl);
-    try {
-      const status = await fetchLinkStatus(source);
-      if (!Array.isArray(status.agents)) continue;
-      const enabled = new Set(status.agents.filter(agent => !agent.state || agent.state === 'ready').map(agent => agent.id));
-      for (const saved of loadBindings().filter(item => item.baseUrl === source.baseUrl)) {
-        const visible = enabled.has(saved.agentId);
-        if ((saved.hostEnabled !== false) !== visible || saved.desktopName !== (status.desktop?.name || saved.desktopName)) {
-          upsertBinding({ ...saved, hostEnabled: visible, desktopName: status.desktop?.name || saved.desktopName });
-          changed = true;
-        }
-      }
-      for (const agent of status.agents.filter(agent => enabled.has(agent.id))) {
-        const existing = loadBindings().find(
-          (item) => item.agentId === agent.id && item.baseUrl === source.baseUrl
-        );
-        if (!existing) {
-          upsertBinding({
-            ...source,
-            agentId: agent.id,
-            hostEnabled: true,
-            desktopName: status.desktop?.name || source.desktopName,
-            name: agent.name || agent.id,
-            icon: agent.icon || '',
-            token: source.token,
-            pairedAt: source.pairedAt,
-            lastMessage: '已连接，点击开始聊天',
-            lastAt: Date.now()
-          });
-          changed = true;
-        } else if (existing.name !== agent.name || existing.icon !== (agent.icon || '')) {
-          updateBinding(existing.agentId, { name: agent.name || existing.name, icon: agent.icon || '' }, existing.baseUrl);
-          changed = true;
-        }
-      }
-    } catch {
-      // 单台桌面同步失败不影响其他连接
+function syncAgents(binding: AgentLinkBinding, status: Awaited<ReturnType<typeof fetchLinkStatus>>) {
+  const savedBindings = loadBindings().filter(item => item.baseUrl === binding.baseUrl && item.token === binding.token);
+  const source = savedBindings[0];
+  if (!source || !status.agents) return;
+  const agents = status.agents.filter(agent => !agent.state || agent.state === 'ready');
+  const connected = new Set(agents.map(agent => agent.id));
+  for (const saved of savedBindings) {
+    const visible = connected.has(saved.agentId);
+    const desktopName = status.desktop?.name || saved.desktopName;
+    if ((saved.hostEnabled !== false) !== visible || saved.desktopName !== desktopName) {
+      updateBinding(saved.agentId, { hostEnabled: visible, desktopName }, saved.baseUrl);
     }
   }
-  if (changed) bindings.value = loadBindings();
+  for (const agent of agents) {
+    const existing = savedBindings.find(item => item.agentId === agent.id);
+    if (!existing) {
+      upsertBinding({
+        ...source,
+        agentId: agent.id,
+        hostEnabled: true,
+        desktopName: status.desktop?.name || source.desktopName,
+        name: agent.name || agent.id,
+        icon: agent.icon || '',
+        lastMessage: '已连接，点击开始聊天',
+        lastAt: Date.now()
+      });
+    } else if (existing.name !== agent.name || existing.icon !== (agent.icon || '')) {
+      updateBinding(existing.agentId, { name: agent.name || existing.name, icon: agent.icon || '' }, existing.baseUrl);
+    }
+  }
 }
 
 const desktopCount = computed(() => new Set(bindings.value.filter(item => item.hostEnabled !== false).map(item => item.baseUrl)).size);

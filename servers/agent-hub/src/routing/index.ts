@@ -1,9 +1,14 @@
+import { LlmClient } from '../llm.js';
+import { LlmDialogue } from '../dialogue.js';
 import { loadConversationPlugin } from '../conversation-plugin.js';
 
 /** Program routes are structural; text intent is the only replaceable semantic part. */
+export type ConversationMode = 'auto' | 'llm' | 'agent';
+
 export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 
 export interface Turn {
+  history?: import('../dialogue.js').CallHistory;
   kind: TurnKind;
   text: string;
   fromVoice: boolean;
@@ -23,6 +28,7 @@ export interface TextIntentRouter {
 }
 
 export interface RouteDecision extends TextIntent {
+  notification?: string;
   reply: 'text' | 'voice';
 }
 
@@ -33,9 +39,22 @@ export class RuleTextIntentRouter implements TextIntentRouter {
 }
 
 export class TurnRouter {
-  constructor(private readonly textIntent: TextIntentRouter) {}
+  constructor(private readonly textIntent: TextIntentRouter, private readonly model?: IntentLlm) {}
 
-  async route(turn: Turn): Promise<RouteDecision> {
+  async forMessage(turn: Turn, mode: ConversationMode, hasLlm: boolean) {
+    const decision = await this.route(turn, mode, hasLlm);
+    if (decision.target === 'agent' && this.model) {
+      const text = await loadConversationPlugin().notification(this.model, turn);
+      if (text) return { ...decision, notification: text };
+    }
+    return decision;
+  }
+
+  async route(turn: Turn, mode: ConversationMode = 'auto', hasLlm = true): Promise<RouteDecision> {
+    return loadConversationPlugin().routeMode(mode, turn, hasLlm, () => this.automatic(turn));
+  }
+
+  private async automatic(turn: Turn): Promise<RouteDecision> {
     // Program routing: no semantic model involved, and not replaceable by Laya.
     if (turn.attachments.length || turn.kind === 'image' || turn.kind === 'video' || turn.kind === 'file') {
       return { target: 'agent', reply: turn.fromVoice ? 'voice' : 'text', needsSearch: false, needsTask: false, reason: 'attachment' };
@@ -62,7 +81,7 @@ export class LlmTextIntentRouter implements TextIntentRouter {
 
   async route(text: string): Promise<TextIntent> {
     const structural = loadConversationPlugin().ruleRoute(text);
-    if (structural.target !== 'direct') return structural;
+    if (structural.target !== 'direct' || structural.reason === 'no-tools') return structural;
     try {
       const raw = await this.llm.complete([
         {
@@ -80,5 +99,36 @@ export class LlmTextIntentRouter implements TextIntentRouter {
 }
 
 export function createRouter(llm?: IntentLlm): TurnRouter {
-  return new TurnRouter(llm ? new LlmTextIntentRouter(llm) : new RuleTextIntentRouter());
+  return new TurnRouter(llm ? new LlmTextIntentRouter(llm) : new RuleTextIntentRouter(), llm);
+}
+
+type Model = { url: string; key: string; model: string } | null;
+
+function modelOptions(model: Model) {
+  if (!model || !loadConversationPlugin().hasLlmConfiguration(model)) return null;
+  return { url: model.url.trim(), apiKey: model.key.trim(), model: model.model.trim() };
+}
+
+export function configuredRouter(model: Model) {
+  const config = modelOptions(model);
+  return createRouter(config ? new LlmClient({ ...config, timeoutMs: 8000 }) : undefined);
+}
+
+export function configuredDialogue(model: Model) {
+  const config = modelOptions(model);
+  return config ? new LlmDialogue(new LlmClient(config)) : null;
+}
+
+type MessageInput = Omit<Parameters<ReturnType<typeof loadConversationPlugin>['run']>[0], 'route' | 'turn'> & {
+  turn: Turn & { attachments: import('../dialogue.js').DialogueAttachment[] };
+};
+
+// Both transports enter here after Agent Link has serialized their conversation.
+export async function runMessage(router: TurnRouter | null, input: MessageInput) {
+  const { turn, mode = 'auto', direct } = input;
+  const route = router ? await (router.forMessage || router.route).call(router, turn, mode, direct.name !== 'unconfigured') : null;
+  input.signal?.throwIfAborted();
+  const started = Date.now();
+  const result = await loadConversationPlugin().run({ ...input, route });
+  return { result, route, started };
 }

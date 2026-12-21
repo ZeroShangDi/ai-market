@@ -7,17 +7,17 @@ exports.run = async ({ control, waitForReply, waitForSession, marker, step, sess
   let status;
   await step('environment', '环境检查', async () => {
     status = await control.getStatus();
+    const deadline = Date.now() + 15000;
+    while (status.checking && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      status = await control.getStatus();
+    }
     if (!status.installed) throw Error('未安装对应工具');
     if (!status.connected) throw Error(status.reason || '控制器未连接');
     if (!status.workspace?.exists || !status.workspace?.writable) throw Error('默认工作目录不存在或不可访问');
     return '安装、控制器接入和工作目录正常';
   });
   await step('startup', '启动检查', async () => {
-    const deadline = Date.now() + 15000;
-    while (status.checking && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      status = await control.getStatus();
-    }
     if (!status.available) throw Error(status.reason || 'Agent 当前不可用，请完成登录或处理原应用提示');
     return status.running ? '执行端正在运行' : '执行端支持按需启动，将在创建会话时验证';
   });

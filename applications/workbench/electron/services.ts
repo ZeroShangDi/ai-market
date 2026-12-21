@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, X509Certificate } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -75,8 +75,9 @@ function readEnvFile(file: string): Record<string, string> {
 
 export function startAgentLink(
   repoRoot: string,
-  voice?: { url?: string; token?: string },
+  voice?: { url?: string; token?: string; localPort?: number },
   options: {
+    stopToken?: string;
     dataDir?: string;
     port?: number;
     publicUrl?: string;
@@ -108,11 +109,13 @@ export function startAgentLink(
   const voiceUrl = voice?.url || process.env.VOICE_PUBLIC_URL || '';
   const voiceToken = voice?.token || process.env.VOICE_HOST_TOKEN || '';
   if (voiceUrl && voiceToken) voiceArgs.push('--voice-url', voiceUrl, '--voice-host-token', voiceToken);
+  if (voice?.localPort) voiceArgs.push('--voice-local-port', String(voice.localPort));
   const dataArgs = options.dataDir ? ['--data-dir', options.dataDir] : [];
   const agentArgs = options.agents ? ['--agents-stdin'] : [];
   const publicArgs = options.publicUrl ? ['--public-url', options.publicUrl] : [];
   const nameArgs = options.desktopName ? ['--desktop-name', options.desktopName] : [];
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
   if (options.agents) { delete env.AGENT_LINK_AGENTS; delete env.HUB_AGENTS; }
   child = spawn(process.execPath, [entry, '--port', String(linkPort), '--host-token', token, ...dataArgs, ...agentArgs, ...publicArgs, ...nameArgs, ...voiceArgs], {
     env,
@@ -127,6 +130,14 @@ export function startAgentLink(
     if (network) {
       handle.state.endpoint = network[1];
       options.onBindingChanged?.(handle.state);
+      return;
+    }
+    const agents = line.match(/^workbench-agents:(\[.*\])$/);
+    if (agents) {
+      try {
+        handle.state.agents = JSON.parse(agents[1]);
+        options.onBindingChanged?.(handle.state);
+      } catch { /* Ignore malformed service output. */ }
       return;
     }
     const binding = line.match(/workbench-binding:(\{.*\})/);
@@ -210,6 +221,7 @@ export function startAgentLink(
 export interface VoiceHandle {
   state: ServiceState;
   token: string;
+  localPort?: number;
   stop(): Promise<void>;
 }
 
@@ -231,7 +243,7 @@ export function voiceProviderEnvironment(repoRoot: string, settings: VoiceSettin
   return result;
 }
 
-export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string; settings?: VoiceSettings } = {}): VoiceHandle {
+export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToken?: string; settings?: VoiceSettings; publicUrl?: string } = {}): VoiceHandle {
   const python = process.env.VOICE_PYTHON || path.join(repoRoot, 'servers', 'voice', '.venv', 'bin', 'python');
   const token = randomBytes(24).toString('base64url');
   let child: ChildProcess | undefined;
@@ -244,6 +256,15 @@ export function startVoice(repoRoot: string, options: { hubUrl?: string; hubToke
   const key = process.env.VOICE_TLS_KEY || path.join(repoRoot, 'servers', 'voice', '.local', 'key.pem');
   const providerEnv = voiceProviderEnvironment(repoRoot, options.settings, { ...readEnvFile(process.env.VOICE_ENV_FILE || path.join(repoRoot, 'servers', 'voice', '.env')), ...process.env });
   const port = process.env.VOICE_PORT || String(options.settings?.port || 48093);
+  if (options.publicUrl && exists(cert) && exists(key)) {
+    try {
+      const url = new URL(options.publicUrl);
+      const certificate = new X509Certificate(fs.readFileSync(cert));
+      if (url.protocol === 'https:' && url.pathname === '/' && certificate.checkHost(url.hostname)) {
+        handle.localPort = Number(port);
+      }
+    } catch { /* Continue with the configured voice URL if the local certificate cannot be used. */ }
+  }
   child = spawn(python, ['-m', 'voice_service.server'], {
     cwd: path.join(repoRoot, 'servers', 'voice'),
     env: {
@@ -284,12 +305,14 @@ export function startHub(
   model?: ModelSettings,
   voice?: { url?: string; token?: string },
   options: {
+    stopToken?: string;
     port?: number;
     token?: string;
     dataDir?: string;
     agents?: unknown[];
     onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
+    conversationMode?: 'auto' | 'llm' | 'agent';
     controller?: { endpoint: string; token: string };
     cmb?: { baseUrl?: string; cookie?: string; csrf?: string; project?: string };
   } = {}
@@ -309,6 +332,7 @@ export function startHub(
   }
 
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
   if (link?.state.status === 'running' && link.state.endpoint) {
     env.AGENT_LINK_URL = link.localEndpoint;
     env.AGENT_LINK_HOST_TOKEN = link.token;
@@ -317,6 +341,7 @@ export function startHub(
     env.VOICE_SERVICE_URL = voice.url;
     env.VOICE_HOST_TOKEN = voice.token;
   }
+  env.HUB_CONVERSATION_MODE = options.conversationMode || 'auto';
   if (model?.url && model?.key && model?.model) {
     env.HUB_LLM_URL = model.url;
     env.HUB_LLM_API_KEY = model.key;

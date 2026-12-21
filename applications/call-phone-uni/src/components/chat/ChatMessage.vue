@@ -18,7 +18,12 @@
     />
 
     <view class="content" @longpress="$emit('longpress', message)">
-      <view v-if="message.type === 'text'" class="bubble" :class="{ self: message.side === 'me' }">
+      <view v-if="message.question" class="question-card" :class="{ pending: message.question.status === 'pending' }"
+        role="button" @tap.stop="$emit('question', message)">
+        <text class="question-title">{{ questionTitle(message.question) }}</text>
+        <view class="question-caption"><text>{{ questionSummary(message.question) }}</text><text>›</text></view>
+      </view>
+      <view v-else-if="message.type === 'text'" class="bubble" :class="{ self: message.side === 'me' }">
         <text class="text">{{ message.text }}</text>
       </view>
 
@@ -81,6 +86,7 @@
 </template>
 
 <script setup lang="ts">
+import { questionSummary, questionTitle } from '@/modules/chat-interactions';
 import ChatAvatar from './ChatAvatar.vue';
 import ChatIcon from './ChatIcon.vue';
 import { originText, type ChatMessage } from '@/types/chat';
@@ -97,6 +103,7 @@ withDefaults(
 );
 
 defineEmits<{
+  (event: 'question', message: ChatMessage): void;
   (event: 'longpress', message: ChatMessage): void;
   (event: 'preview', message: ChatMessage): void;
   (event: 'play-voice', message: ChatMessage): void;
@@ -110,6 +117,16 @@ function voiceWidth(duration: number): string {
 </script>
 
 <style scoped lang="scss">
+.question-card {
+  background: #fff; border-left: 3px solid #9daabd; border-radius: 4px 12px 12px 4px;
+  padding: 11px 14px; min-width: 176px; max-width: 66vw;
+}
+.question-card.pending { border-color: #4165d7; }
+.question-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 15px; line-height: 22px; font-weight: 550; word-break: break-word; }
+.question-caption { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 6px; font-size: 12px; color: #596980; }
+.question-caption text:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.question-caption text:last-child { font-size: 18px; }
+.pending .question-caption { color: #3156bf; }
 .row {
   display: flex;
   align-items: flex-start;

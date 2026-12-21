@@ -1,4 +1,7 @@
+import { phoneChat } from './phone-chat.js';
+import { problem, validAnswers } from './channel.js';
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +12,7 @@ import { qrSvg } from './qr.js';
 import { renderPairPage } from './page.js';
 import { PhoneControl } from './control.js';
 import { FileStore } from './files.js';
-import type { AgentDescriptor, Attachment, PairingDecision, PhoneLink, PhoneLinkOptions, PromptAnswer, PromptQuestion, ReplySource, StoredMessage } from './types.js';
+import type { AgentDescriptor, ApprovalRequest, Attachment, PairingDecision, PhoneLink, PhoneLinkOptions, PromptAnswer, QuestionRequest, ReplySource, StoredMessage } from './types.js';
 
 function normalizeAgents(input: AgentDescriptor[] | undefined, fallbackName = 'dsh', fallbackIcon = 'dsh'): AgentDescriptor[] {
   const rows: AgentDescriptor[] = [];
@@ -170,6 +173,46 @@ function safeEqual(a: unknown, b: unknown): boolean {
   return timingSafeEqual(left, right);
 }
 
+async function requestVoiceTicket(url: URL, token: string, agent: string, localPort: number) {
+  const payload = JSON.stringify({ tenant: '0', user: '0', device: '0', agent });
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const signal = AbortSignal.timeout(12000);
+  if (!localPort) {
+    const response = await fetch(url, { method: 'POST', headers, body: payload, signal });
+    const body = await response.json() as { ticket?: string };
+    if (!response.ok || !body.ticket) throw new Error(`voice ${response.status}`);
+    return body.ticket;
+  }
+
+  const transport = url.protocol === 'https:' ? https : http;
+  return new Promise<string>((resolve, reject) => {
+    const request = transport.request(url, {
+      method: 'POST',
+      hostname: '127.0.0.1',
+      port: localPort,
+      servername: url.hostname,
+      headers: { ...headers, 'Content-Length': Buffer.byteLength(payload) },
+      signal
+    }, async response => {
+      try {
+        let raw = '';
+        response.setEncoding('utf8');
+        for await (const chunk of response) {
+          raw += chunk;
+          if (raw.length > 8192) throw new Error('voice response too large');
+        }
+        const body = JSON.parse(raw) as { ticket?: string };
+        if (response.statusCode !== 200 || !body.ticket) throw new Error(`voice ${response.statusCode}`);
+        resolve(body.ticket);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    request.on('error', reject);
+    request.end(payload);
+  });
+}
+
 /**
  * 局域网配对与消息服务（宿主无关，DSH 插件只负责注入/回传）。
  */
@@ -187,6 +230,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     log = () => {},
     hostToken: providedHostToken,
     voiceUrl = '',
+    voiceLocalPort = 0,
     voiceHostToken = ''
   } = options;
   const hostToken = providedHostToken || randomBytes(24).toString('base64url');
@@ -198,7 +242,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     : store.agents();
 
   // Keep the complete host directory internally; advertise only usable entries to phones.
-  const availableAgents = () => agents.filter(item => !item.state || item.state === 'ready');
+  let directoryExpired = false;
+  let directoryTimer: NodeJS.Timeout | undefined;
+  const availableAgents = () => directoryExpired ? [] : agents.filter(item => !item.state || item.state === 'ready');
+  const directory = () => directoryExpired ? agents.map(item => ({ ...item, state: 'stopped' as const })) : agents;
+  const notifyDirectory = () => log('info', `workbench-agents:${JSON.stringify(directory().map(({ id, state }) => ({ id, state })))}`);
   const altBase = publicUrl && /^https?:\/\//i.test(publicUrl) ? publicUrl.replace(/\/+$/, '') : '';
 
   function defaultAgent(): string {
@@ -211,16 +259,19 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   function agentQuery(url: URL): string | undefined {
-    const raw = url.searchParams.get('agent');
-    return raw ? resolveAgent(raw) : undefined;
+    return url.searchParams.get('agent')?.trim().slice(0, 40) || undefined;
   }
   const files = new FileStore(path.join(dataDir, 'files')).load();
   const sessions = new PairingSessions();
   const pageKey = randomBytes(16).toString('hex');
-  const waiters = new Set<{ after: number; res: http.ServerResponse; timer: NodeJS.Timeout }>();
+  const waiters = new Set<{ after: number; res: http.ServerResponse; timer: NodeJS.Timeout; pairing: string; agent?: string }>();
   const hostWaiters = new Set<{ after: number; res: http.ServerResponse; timer: NodeJS.Timeout }>();
-  const approvals = new Map<string, { finish: (decision: PairingDecision) => void; timer: NodeJS.Timeout }>();
-  const questions = new Map<string, { finish: (answers: PromptAnswer[] | null) => void; timer: NodeJS.Timeout }>();
+  let desktopLastSeen = 0;
+  const desktopOnline = () => desktopLastSeen > 0 && Date.now() - desktopLastSeen < 45000;
+  const approvals = new Map<string, { finish: (decision: PairingDecision) => void; timer?: NodeJS.Timeout; agent: string; pairing: string }>();
+  const questions = new Map<string, { finish: (answers: PromptAnswer[] | null) => void; timer?: NodeJS.Timeout; agent: string; pairing: string; list: QuestionRequest['questions']; managed: boolean; confirmDelivery: boolean }>();
+  const deliveryTimers = new Map<string, NodeJS.Timeout>();
+  const promptConnections = new Map<http.ServerResponse, string>();
   const claimHits = new Map<string, { count: number; reset: number }>();
   let server: http.Server | null = null;
   let actualPort = port;
@@ -242,7 +293,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (!target) return undefined;
     const backend = typeof value.backend === 'string' ? value.backend.slice(0, 40) : '';
     const reason = typeof value.reason === 'string' ? value.reason.slice(0, 80) : '';
-    return { target, ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
+    const taskId = typeof value.taskId === 'string' ? value.taskId.slice(0, 128) : '';
+    const taskStatus = value.taskStatus;
+    const task = taskId && (taskStatus === 'processing' || taskStatus === 'completed' || taskStatus === 'failed' || taskStatus === 'interrupted')
+      ? { taskId, taskStatus } as Pick<ReplySource, 'taskId' | 'taskStatus'> : {};
+    return { target, ...task, ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
   }
 
   function resolveAttachments(input: unknown): Attachment[] {
@@ -250,6 +305,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const result: Attachment[] = [];
     for (const item of input) {
       const id = typeof item === 'string' ? item : (item && typeof item === 'object' && 'id' in item ? String((item as { id: unknown }).id) : '');
+      if (!Object.hasOwn(files.data.files, id)) throw problem('ATTACHMENT_NOT_FOUND');
       const file = files.get(id);
       if (!file) throw Object.assign(new Error('ATTACHMENT_NOT_FOUND'), { code: 'ATTACHMENT_NOT_FOUND' });
       result.push(file);
@@ -269,8 +325,24 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     else phoneTransport = 'offline';
   }
   function notifyBinding() {
+    chatSocket.reset();
     const pairing = store.pairing();
+    for (const [response, owner] of promptConnections) {
+      if (owner !== pairing?.tokenHash) response.destroy();
+    }
     log('info', `workbench-binding:${JSON.stringify({ paired: Boolean(pairing), device: pairing ? { name: pairing.name, pairedAt: pairing.pairedAt } : null })}`);
+  }
+
+  function promptSignal(response: http.ServerResponse, managed: boolean): AbortSignal | undefined {
+    if (!managed) return undefined;
+    const cancellation = new AbortController();
+    const pairing = store.pairing();
+    if (pairing) promptConnections.set(response, pairing.tokenHash);
+    response.once('close', () => {
+      promptConnections.delete(response);
+      cancellation.abort();
+    });
+    return cancellation.signal;
   }
   function auth(req: http.IncomingMessage) {
     const header = String(req.headers.authorization || '');
@@ -283,6 +355,40 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   const control = new PhoneControl(req => Boolean(auth(req)), path.join(dataDir, 'control-receipts.json'), linkAddresses);
+
+  const chatSocket = phoneChat({
+    dir: dataDir,
+    authenticate: req => auth(req)?.tokenHash,
+    owner: () => store.pairing()?.tokenHash,
+    known: agent => agents.some(item => item.id === agent),
+    online: agent => availableAgents().some(item => item.id === agent),
+    status: async () => ({ ...(await pairStatus()), ...linkAddresses(), agents: availableAgents(), cursor: cursor() }),
+    page: (owner, agent, after) => ({ messages: phoneMessages(after, agent, owner), cursor: cursor() }),
+    files: resolveAttachments,
+    prepare(input) {
+      const text = typeof input.text === 'string' ? input.text.trim() : '';
+      const attachments = resolveAttachments(input.attachments).map(file => file.id);
+      if ((!text && !attachments.length) || text.length > MAX_TEXT) throw problem('INVALID_MESSAGE');
+      return { text, requestId: input.requestId, attachments,
+        kind: ['audio','image','file'].includes(input.kind) ? input.kind : 'text',
+        ...(Number.isFinite(input.duration) && input.duration > 0 && input.duration <= 86400 ? { duration: Math.ceil(input.duration) } : {}) };
+    },
+    dispatch(agent, job) {
+      const message = store.append({ agent, direction: 'in', text: job.text, type: job.kind,
+        attachments: resolveAttachments(job.attachments), duration: job.duration, clientId: job.requestId,
+        id: job.id, channelTurn: true });
+      flushHostWaiters();
+      Promise.resolve(onMessage({ ...message, device: store.pairing()?.name || '' })).catch(() => {});
+    },
+    respond(owner, agent, input) {
+      if (input.type === 'approval') {
+        if (approvals.get(input.id)?.agent !== agent || !['allow','deny'].includes(input.decision)) return false;
+        return decideApproval(input.id, input.decision, owner);
+      }
+      return questions.get(input.id)?.agent === agent && answerQuestion(input.id, input.answers, owner);
+    }
+  }, process.env.LINK_STOP_TOKEN || '');
+  let chatTimer: NodeJS.Timeout;
 
   function linkAddresses() {
     const localOnly = (host === '0.0.0.0' || host === '::') && baseUrl.startsWith('http://127.0.0.1:');
@@ -332,13 +438,27 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   function flushWaiters(): void {
+    chatSocket.flush();
+    const pairing = store.pairing()?.tokenHash;
     for (const waiter of [...waiters]) {
-      const rows = store.after(waiter.after).filter((m) => m.direction === 'out');
-      if (!rows.length) continue;
+      const isCurrent = waiter.pairing === pairing;
+      const rows = isCurrent ? phoneMessages(waiter.after, waiter.agent, waiter.pairing).filter(m => m.direction === 'out') : [];
+      if (isCurrent && !rows.length) continue;
       waiters.delete(waiter);
       clearTimeout(waiter.timer);
-      json(waiter.res, 200, { messages: rows, cursor: cursor() });
+      if (isCurrent) json(waiter.res, 200, { messages: rows, cursor: cursor() });
+      else json(waiter.res, 401, { ok: false, error: 'UNAUTHORIZED', instance });
     }
+  }
+
+  function phoneMessages(after: number, agent: string | undefined, pairing: string) {
+    const owner = store.pairing();
+    if (!owner || owner.tokenHash !== pairing) return [];
+    return store.after(after, agent).filter(message => {
+      if (message.type === 'approval') return approvals.get(message.approvalId || '')?.pairing === pairing;
+      if (message.type === 'question' || message.type === 'question-result') return message.pairingId === owner.id;
+      return true;
+    }).map(({ pairingId, ...message }) => message);
   }
 
   async function pairStatus() {
@@ -359,7 +479,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       ...(altBase ? { altBaseUrl: altBase } : {}),
       instance,
       desktop: { name: desktopName },
-      agents,
+      agents: directory(),
       agent: { name: agents[0]?.name || agentName, icon: agents[0]?.icon || agentIcon }
     };
   }
@@ -404,6 +524,17 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   async function route(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+    // Desktop uses the host identity over a fixed set of generic client operations.
+    const desktop = url.pathname.startsWith('/api/desktop/');
+    if (desktop) {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const operation = url.pathname.slice('/api/desktop'.length);
+      const allowed = req.method === 'GET' ? ['/messages', '/link/status'] : req.method === 'POST' ? ['/messages', '/voice/session', '/approvals/decision', '/questions/answer'] : [];
+      if (!allowed.includes(operation)) return json(res, 404, { ok: false, error: 'NOT_FOUND' });
+      desktopLastSeen = Date.now();
+      url.pathname = '/api' + operation;
+    }
+    const clientAuth = () => desktop ? { name: 'desktop', pairedAt: 0, tokenHash: '' } : auth(req);
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
@@ -576,7 +707,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/link/status') {
-      const pairing = auth(req);
+      const pairing = clientAuth();
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED', instance });
       return json(res, 200, {
         ok: true,
@@ -589,10 +720,14 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/messages') {
-      const pairing = auth(req);
+      const pairing = clientAuth();
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const after = Number(url.searchParams.get('after') || 0);
-      return json(res, 200, { messages: store.after(after, agentQuery(url)), cursor: cursor() });
+      const messages = desktop ? store.after(after, agentQuery(url)).map(message => {
+        const orphaned = message.status === 'pending' && ((message.type === 'approval' && !approvals.has(message.approvalId || '')) || (message.type === 'question' && !questions.has(message.requestId || '')));
+        return orphaned ? { ...message, status: 'expired' } : message;
+      }) : phoneMessages(after, agentQuery(url), pairing.tokenHash);
+      return json(res, 200, { messages, cursor: cursor() });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/messages/wait') {
@@ -601,9 +736,9 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const after = Number(url.searchParams.get('after') || 0);
       const timeout = Math.min(WAIT_MAX_MS, Math.max(1000, Number(url.searchParams.get('timeout') || 20000)));
       const agent = agentQuery(url);
-      const rows = store.after(after, agent).filter((m) => m.direction === 'out');
+      const rows = phoneMessages(after, agent, pairing.tokenHash).filter((m) => m.direction === 'out');
       if (rows.length) return json(res, 200, { messages: rows, cursor: cursor() });
-      const waiter = { after, res, timer: null };
+      const waiter = { after, res, timer: null, pairing: pairing.tokenHash, agent };
       waiter.timer = setTimeout(() => {
         waiters.delete(waiter);
         json(res, 200, { messages: [], cursor: cursor() });
@@ -616,7 +751,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/messages') {
-      const pairing = auth(req);
+      const pairing = clientAuth();
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       const text = typeof body.text === 'string' ? body.text.trim() : '';
@@ -628,31 +763,30 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const agent = body.agent ? String(body.agent).trim().slice(0, 40) : defaultAgent();
       if (!availableAgents().some(item => item.id === agent)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
+      const duplicate = body.clientId && store.data.messages.some(m => m.direction === 'in' && m.agent === agent && m.clientId === body.clientId);
       const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent, ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       log('info', `收到手机消息 #${message.seq}`);
       flushHostWaiters();
       json(res, 200, { ok: true, id: message.id, seq: message.seq });
-      Promise.resolve(onMessage({ ...message, device: pairing.name })).catch((error) => log('error', `消息处理失败：${error.message}`));
+      if (!duplicate) Promise.resolve(onMessage({ ...message, device: pairing.name })).catch((error) => log('error', `消息处理失败：${error.message}`));
       return undefined;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/voice/session') {
-      const pairing = auth(req);
+      const pairing = clientAuth();
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!voiceUrl || !voiceHostToken) return json(res, 503, { ok: false, error: 'VOICE_NOT_CONFIGURED' });
       const input = await readBody(req);
       const selected = typeof input.agent === 'string' ? input.agent : defaultAgent();
-      if (!agents.some(item => item.id === selected && item.state !== 'stopped' && item.state !== 'error')) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
+      if (!availableAgents().some(item => item.id === selected)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
       try {
-        const response = await fetch(`${voiceUrl.replace(/\/$/, '')}/session`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${voiceHostToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tenant: '0', user: '0', device: '0', agent: selected }),
-          signal: AbortSignal.timeout(12000)
+        const base = voiceUrl.replace(/\/$/, '');
+        const ticket = await requestVoiceTicket(new URL(`${base}/session`), voiceHostToken, selected, voiceLocalPort);
+        const localVoice = input.transport === 'lan' && voiceLocalPort && base.startsWith('https://');
+        return json(res, 200, {
+          ok: true, ticket, url: `${base}/?ticket=${encodeURIComponent(ticket)}`,
+          ...(localVoice ? { lanPort: voiceLocalPort, lanBaseUrl: linkAddresses().baseUrl } : {})
         });
-        const body = await response.json() as { ticket?: string };
-        if (!response.ok || !body.ticket) throw new Error(`voice ${response.status}`);
-        return json(res, 200, { ok: true, ticket: body.ticket, url: `${voiceUrl.replace(/\/$/, '')}/?ticket=${encodeURIComponent(body.ticket)}` });
       } catch (error: any) {
         log('warn', `语音会话失败：${error.message}`);
         return json(res, 502, { ok: false, error: 'VOICE_UNAVAILABLE' });
@@ -660,18 +794,26 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/approvals/decision') {
-      const pairing = auth(req);
+      const pairing = clientAuth();
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
-      const ok = decideApproval(body.id, body.decision === 'allow' ? 'allow' : 'deny');
+      if (desktop && approvals.get(String(body.id))?.agent !== body.agent) return json(res, 404, { ok: false, error: 'APPROVAL_NOT_FOUND' });
+      if (body.decision !== 'allow' && body.decision !== 'deny') return json(res, 400, { ok: false, error: 'INVALID_DECISION' });
+      const ok = decideApproval(body.id, body.decision, desktop ? undefined : pairing.tokenHash);
       return json(res, ok ? 200 : 404, { ok, error: ok ? undefined : 'APPROVAL_NOT_FOUND' });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/questions/answer') {
-      const pairing = auth(req);
+      const pairing = clientAuth();
       if (!pairing) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
-      const ok = answerQuestion(body.id, body.answers);
+      if (desktop && questions.get(String(body.id))?.agent !== body.agent) return json(res, 404, { ok: false, error: 'QUESTION_NOT_FOUND' });
+      let ok: boolean;
+      try { ok = answerQuestion(body.id, body.answers, desktop ? undefined : pairing.tokenHash); }
+      catch (error) {
+        if ((error as Error).message !== 'INVALID_ANSWERS') throw error;
+        return json(res, 400, { ok: false, error: 'INVALID_ANSWERS' });
+      }
       return json(res, ok ? 200 : 404, { ok, error: ok ? undefined : 'QUESTION_NOT_FOUND' });
     }
 
@@ -731,11 +873,18 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/host/turn-done') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false });
+      const body = await readBody(req);
+      chatSocket.done(body.agent, body.id);
+      return json(res, 200, { ok: true });
+    }
     if (req.method === 'POST' && url.pathname === '/api/host/read') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       if (!Array.isArray(body.ids) || body.ids.length > 100 || body.ids.some((id: unknown) => typeof id !== 'string')) return json(res, 400, { ok: false, error: 'INVALID_IDS' });
       store.markRead(body.ids);
+      chatSocket.accepted(body.ids);
       return json(res, 200, { ok: true });
     }
 
@@ -752,8 +901,19 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'POST' && url.pathname === '/api/host/agents') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req, 12 * 1024 * 1024);
-      agents = store.setAgents(Array.isArray(body.agents) && body.agents.length === 0 ? [] : normalizeAgents(Array.isArray(body.agents) ? body.agents : [], agentName, agentIcon));
-      log('info', `Agent 列表更新：${agents.map((item) => item.id).join(', ')}`);
+      const updated = Array.isArray(body.agents) && body.agents.length === 0 ? [] : normalizeAgents(Array.isArray(body.agents) ? body.agents : [], agentName, agentIcon);
+      const changed = JSON.stringify(agents) !== JSON.stringify(updated);
+      if (changed) {
+        agents = store.setAgents(updated);
+      }
+      const recovered = directoryExpired;
+      directoryExpired = false;
+      clearTimeout(directoryTimer);
+      if (body.managed === true) directoryTimer = setTimeout(() => {
+        directoryExpired = true;
+        notifyDirectory();
+      }, 35000).unref();
+      if (changed || recovered) notifyDirectory();
       return json(res, 200, { ok: true, agents });
     }
 
@@ -765,10 +925,10 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       try { attachments = resolveAttachments(body.attachments); }
       catch { return json(res, 400, { ok: false, error: 'ATTACHMENT_NOT_FOUND' }); }
       if (!text && !attachments.length) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
-      if (!store.pairing()) return json(res, 409, { ok: false, error: 'NO_PAIRED_PHONE' });
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const source = replySource(body.source);
-      const agent = resolveAgent(body.agent);
+      const agent = String(body.agent || '').trim().slice(0, 40) || defaultAgent();
+      if (source?.reason === 'acknowledgement') chatSocket.notify(agent, text);
       const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       flushWaiters();
       return json(res, 200, { ok: true, id: message.id, seq: message.seq });
@@ -777,25 +937,45 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (req.method === 'POST' && url.pathname === '/api/host/approval') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
+      const signal = promptSignal(res, body.managed === true);
       const decision = await requestApproval({
         title: body.title,
         reason: body.reason,
         timeoutMs: body.timeoutMs,
-        agent: resolveAgent(body.agent)
+        agent: resolveAgent(body.agent), signal
       });
+      if (signal?.aborted) return undefined;
       return json(res, 200, { ok: true, decision });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/host/question-delivery') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const body = await readBody(req);
+      if (typeof body.delivered !== 'boolean' || typeof body.requestId !== 'string') return json(res, 400, { ok: false });
+      const ok = updateQuestion(body.requestId, body.delivered ? 'answered' : 'unconfirmed');
+      return json(res, ok ? 200 : 409, { ok });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/host/question') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
-      const result = await requestQuestion({
-        title: body.title,
-        questions: body.questions,
-        timeoutMs: body.timeoutMs,
-        agent: resolveAgent(body.agent)
-      });
-      return json(res, 200, { ok: true, result });
+      const signal = promptSignal(res, body.managed === true);
+      // Keep a managed prompt open while its native request exists, even when the
+      // phone is asleep. Whitespace before the JSON keeps the host fetch alive.
+      const heartbeat = signal && setInterval(() => {
+        if (res.destroyed || res.writableEnded) return;
+        if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.write(' ');
+      }, 30000);
+      try {
+        const result = await requestQuestion({
+          title: body.title, questions: body.questions, confirmDelivery: !!signal && body.confirmDelivery === true,
+          timeoutMs: body.timeoutMs, agent: resolveAgent(body.agent), signal
+        });
+        if (signal?.aborted) return;
+        if (res.headersSent) { res.end(JSON.stringify({ ok: true, result })); return; }
+        return json(res, 200, { ok: true, result });
+      } finally { clearInterval(heartbeat); }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/unbind') {
@@ -811,9 +991,10 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   /** 向手机发一个审批弹窗，等待 allow / deny；超时按 deny 处理。 */
-  function requestApproval({ title = '需要批准的操作', reason = '', timeoutMs = 120000, agent }: { title?: string; reason?: string; timeoutMs?: number; agent?: string } = {}): Promise<PairingDecision> {
+  function requestApproval({ title = '需要批准的操作', reason = '', timeoutMs = 120000, agent, signal }: ApprovalRequest = {}): Promise<PairingDecision> {
     const target = resolveAgent(agent);
-    if (!store.pairing()) {
+    const pairing = store.pairing();
+    if (!pairing && !desktopOnline()) {
       return Promise.reject(Object.assign(new Error('NO_PAIRED_PHONE'), { code: 'NO_PAIRED_PHONE' }));
     }
     const id = randomUUID();
@@ -824,9 +1005,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         if (!entry) return;
         approvals.delete(id);
         clearTimeout(entry.timer);
+        signal?.removeEventListener('abort', cancel);
         resolve(decision);
       };
-      const timer = setTimeout(() => {
+      const cancel = () => finish('deny');
+      const timer = signal ? undefined : setTimeout(() => {
         if (!approvals.has(id)) return;
         store.append({
           direction: 'out',
@@ -839,7 +1022,9 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         flushWaiters();
         finish('deny');
       }, Math.max(10000, Number(timeoutMs) || 120000));
-      approvals.set(id, { finish, timer });
+      approvals.set(id, { finish, timer, agent: target, pairing: pairing?.tokenHash || '' });
+      if (signal?.aborted) { cancel(); return; }
+      signal?.addEventListener('abort', cancel, { once: true });
       store.append({
         direction: 'out',
         type: 'approval',
@@ -854,9 +1039,40 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     });
   }
 
-  function requestQuestion({ questions: list = [], timeoutMs = 120000, title = '需要你确认', agent }: { questions?: PromptQuestion[]; timeoutMs?: number; title?: string; agent?: string } = {}) {
+  function updateQuestion(id: string, status: 'submitted' | 'answered' | 'closed' | 'expired' | 'unconfirmed', answers?: PromptAnswer[]) {
+    const original = store.data.messages.find(row => row.type === 'question' && row.requestId === id);
+    const receipt = !answers && (status === 'answered' || status === 'unconfirmed');
+    const expected = receipt ? 'submitted' : 'pending';
+    // Desktop-owned questions have no phone pairing; phone reads remain scoped by phoneMessages.
+    if (!original || original.status !== expected) return false;
+    clearTimeout(deliveryTimers.get(id));
+    deliveryTimers.delete(id);
+    if (status === 'submitted') {
+      deliveryTimers.set(id, setTimeout(() => {
+        deliveryTimers.delete(id);
+        updateQuestion(id, 'unconfirmed');
+      }, 160000));
+    }
+    original.status = status;
+    if (answers) original.answers = answers;
+    const labels = { submitted: '等待桌面确认', answered: '已回答', closed: '问题已关闭', expired: '问题已超时', unconfirmed: '答复未确认' };
+    store.append({ direction: 'out', type: 'question-result', requestId: id, status, answers: original.answers,
+      text: labels[status], agent: original.agent, pairingId: original.pairingId });
+    flushWaiters();
+    return true;
+  }
+
+  // Replay only the closure event, never an answer, after an unclean exit.
+  for (const row of [...store.data.messages]) {
+    if (row.type !== 'question' || !row.requestId || !row.pairingId) continue;
+    if (row.status === 'pending') updateQuestion(row.requestId, 'closed');
+    if (row.status === 'submitted') updateQuestion(row.requestId, 'unconfirmed');
+  }
+
+  function requestQuestion({ questions: list = [], confirmDelivery = false, timeoutMs = 120000, title = '需要你确认', agent, signal }: QuestionRequest = { questions: [] }) {
     const target = resolveAgent(agent);
-    if (!store.pairing()) {
+    const pairing = store.pairing();
+    if (!pairing && !desktopOnline()) {
       return Promise.reject(Object.assign(new Error('NO_PAIRED_PHONE'), { code: 'NO_PAIRED_PHONE' }));
     }
     if (!Array.isArray(list) || list.length === 0) {
@@ -869,18 +1085,22 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         if (!entry) return;
         questions.delete(id);
         clearTimeout(entry.timer);
-        resolve(answers ? { answers } : null);
+        signal?.removeEventListener('abort', cancel);
+        resolve(answers ? { answers, ...(confirmDelivery ? { requestId: id } : {}) } : null);
       };
-      const timer = setTimeout(() => {
+      const cancel = () => { updateQuestion(id, 'closed'); finish(null); };
+      const timer = signal ? undefined : setTimeout(() => {
         if (!questions.has(id)) return;
-        store.append({ direction: 'out', type: 'question-result', requestId: id, status: 'expired', text: '问题已超时', agent: target });
-        flushWaiters();
+        updateQuestion(id, 'expired');
         finish(null);
       }, Math.max(10000, Number(timeoutMs) || 120000));
-      questions.set(id, { finish, timer });
+      questions.set(id, { finish, timer, agent: target, pairing: pairing?.tokenHash || '', list, managed: Boolean(signal), confirmDelivery });
+      if (signal?.aborted) { cancel(); return; }
+      signal?.addEventListener('abort', cancel, { once: true });
       store.append({
         direction: 'out',
         type: 'question',
+        ...(pairing ? { pairingId: pairing.id } : {}),
         requestId: id,
         status: 'pending',
         title: String(title).slice(0, 80),
@@ -892,31 +1112,25 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     });
   }
 
-  function answerQuestion(id: string, answers: PromptAnswer[]): boolean {
+  function answerQuestion(id: string, answers: PromptAnswer[], pairing?: string): boolean {
     const entry = questions.get(String(id));
-    if (!entry) return false;
-    store.append({
-      direction: 'out',
-      type: 'question-result',
-      requestId: String(id),
-      status: 'answered',
-      text: '已回答'
-    });
-    flushWaiters();
+    if (!entry || (pairing && pairing !== entry.pairing)) return false;
+    if (entry.managed && !validAnswers(entry.list, answers)) throw new Error('INVALID_ANSWERS');
+    if (!updateQuestion(String(id), entry.confirmDelivery ? 'submitted' : 'answered', answers)) return false;
     entry.finish(answers);
     return true;
   }
 
-  function decideApproval(id: string, decision: PairingDecision): boolean {
+  function decideApproval(id: string, decision: PairingDecision, pairing?: string): boolean {
     const entry = approvals.get(String(id));
-    if (!entry) return false;
+    if (!entry || (pairing && pairing !== entry.pairing)) return false;
     const allowed = decision === 'allow';
     store.append({
       direction: 'out',
       type: 'approval-result',
       approvalId: String(id),
       status: allowed ? 'allowed' : 'denied',
-      text: allowed ? '已允许' : '已拒绝'
+      text: allowed ? '已允许' : '已拒绝', agent: entry.agent
     });
     flushWaiters();
     entry.finish(allowed ? 'allow' : 'deny');
@@ -934,6 +1148,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       });
       server.on('upgrade', (req, socket, head) => {
         const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+        if (pathname === '/api/chat/socket') {
+          if (!store.pairing()) return socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          chatSocket.wss.handleUpgrade(req, socket, head, ws => chatSocket.wss.emit('connection', ws, req));
+          return;
+        }
         if (pathname !== '/api/control/socket') { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
         refreshLinkAddress();
         control.upgrade(req, socket, head);
@@ -949,6 +1168,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         });
       });
       refreshLinkAddress();
+      chatTimer = setInterval(() => chatSocket.tick(agents.map(a => a.id)), 1500);
+      chatTimer.unref();
       addressTimer = setInterval(refreshLinkAddress, 3000);
       addressTimer.unref();
       return {
@@ -969,7 +1190,10 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
 
     async stop() {
       clearInterval(addressTimer);
+      clearTimeout(directoryTimer);
       addressTimer = undefined;
+      clearInterval(chatTimer);
+      chatSocket.close();
       control.close();
       for (const waiter of waiters) clearTimeout(waiter.timer);
       waiters.clear();
@@ -977,7 +1201,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       hostWaiters.clear();
       for (const entry of approvals.values()) clearTimeout(entry.timer);
       approvals.clear();
-      for (const entry of questions.values()) clearTimeout(entry.timer);
+      for (const id of deliveryTimers.keys()) updateQuestion(id, 'unconfirmed');
+      for (const [id, entry] of questions) {
+        updateQuestion(id, 'closed');
+        entry.finish(null);
+      }
       questions.clear();
       if (server) await new Promise<void>((resolve) => {
         server!.close(() => resolve());
@@ -995,7 +1223,6 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
 
     /** Agent → 手机：入队并唤醒长轮询。 */
     send(text, attachments = [], agent) {
-      if (!store.pairing()) throw Object.assign(new Error('NO_PAIRED_PHONE'), { code: 'NO_PAIRED_PHONE' });
       const resolved = resolveAttachments(attachments);
       const type = resolved[0] ? fileType(resolved[0].mime) : 'text';
       const agentId = resolveAgent(agent);

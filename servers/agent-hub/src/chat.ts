@@ -1,74 +1,154 @@
+import { randomUUID } from 'node:crypto';
 import type { AgentLinkClient, IncomingMessage, ReplySource } from './agent-link.js';
-import type { DialogueAttachment } from './dialogue.js';
+import type { DialogueAttachment, CallHistory } from './dialogue.js';
 import type { AgentRegistry } from './agents.js';
 import type { VoiceTranscriber } from './voice.js';
-import type { TurnRouter, TurnKind } from './routing/index.js';
+import type { ConversationMode, TurnRouter, TurnKind } from './routing/index.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import { cleanForSpeech } from './skills.js';
+import { AgentControlError } from './agent-control.js';
 
-const DEFAULT_MEDIA_TEXT: Record<string, string> = {
-  image: '用户发来一张图片，请查看附件。',
-  audio: '用户发来一段语音，请查看附件。',
-  file: '用户发来一个文件，请查看附件。'
-};
+import { collectOutputs } from './outputs.js';
+import { runMessage } from './routing/index.js';
+import { prepareMedia } from './media.js';
+
+interface ActivityLease {
+  count: number;
+  timer?: ReturnType<typeof setInterval>;
+  updates: Promise<void>;
+}
 
 /** Chat envelope adapter. Media is downloaded and forwarded to the dialogue backend. */
 export class ChatService {
   private link: AgentLinkClient | null = null;
-  private readonly activity = new Map<string, { count: number; timer?: ReturnType<typeof setInterval>; updates: Promise<void> }>();
+  private readonly lifetime = new AbortController();
+  private readonly turns = new Map<string, { agent: string; signal: AbortSignal }>();
+  async stopTurn(agent: string, id: string) {
+    const turn = this.turns.get(id);
+    if (!turn || turn.agent !== agent || !this.agents.has(agent)) return false;
+    return await this.agents.get(agent).agent?.stopTurn?.(turn.signal) || false;
+  }
+  private readonly activity = new Map<string, ActivityLease>();
 
   constructor(
     private readonly agents: AgentRegistry,
     private readonly transcriber: VoiceTranscriber | null = null,
-    private readonly router: TurnRouter | null = null
+    private readonly router: TurnRouter | null = null,
+    private readonly mode: ConversationMode = 'auto'
   ) {}
 
   attach(link: AgentLinkClient): void {
     this.link = link;
   }
 
+  stop(): void { this.lifetime.abort(); }
+
   async routeText(text: string) {
     const turn = { kind: 'text' as TurnKind, text, fromVoice: false, attachments: [] };
-    return this.router ? this.router.route(turn) : null;
+    const entry = this.agents.get();
+    return this.router ? this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
   }
 
-  async voiceTurn(text: string, agentId?: string): Promise<string> {
-    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [] };
-    const route = this.router ? await this.router.route(turn) : null;
+  async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history: CallHistory = []): Promise<string> {
+    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], history: callId ? history : [] };
     const entry = this.agents.get(agentId);
-    const result = await loadConversationPlugin().run({ turn: { text, fromVoice: true, attachments: [] }, route, direct: entry.dialogue, agent: entry.agent });
+    const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
+    signal?.throwIfAborted();
+    if (route?.target === 'agent' && this.link && entry.agent && typeof callId === 'string' && callId) {
+      const plugin = loadConversationPlugin();
+      const speak = async (value: string, noticeId = randomUUID()) => {
+        try { await this.transcriber?.speak?.(callId, cleanForSpeech(value), noticeId); }
+        catch { /* The paired conversation remains available after hangup. */ }
+      };
+      const link = this.link;
+      let acknowledged = false;
+      let acknowledge!: (value: string) => void;
+      const receipt = new Promise<string>(resolve => { acknowledge = resolve; });
+      const work = plugin.run({
+        liveCall: true,
+        turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
+        signal: this.lifetime.signal,
+        notify: async value => {
+          acknowledged = true;
+          acknowledge(cleanForSpeech(value));
+        },
+        onPrompt: (prompt, cancel) => {
+          const id = randomUUID();
+          void speak(plugin.promptSpeech(prompt), id);
+          return link.requestPrompt(entry.id, prompt, cancel).finally(() => {
+            void this.transcriber?.withdraw?.(callId, id).catch(() => {});
+          });
+        }
+      });
+      const deliver = async (value: string) => {
+        await Promise.all([acknowledged && speak(value), this.reply(value, {
+          target: 'agent', backend: entry.agent!.name, reason: route.reason
+        }, entry.id)]);
+      };
+      void work.then(result => deliver(result.text), error => {
+        const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
+        const value = '这次任务没能正常返回结果。' + detail;
+        acknowledge(value);
+        return deliver(value);
+      }).catch(() => console.warn('task_delivery_failed'));
+      return receipt;
+    }
+    let pending = '', spoken = 0;
+    const emit = async (value: string) => {
+      const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
+      if (clean) { spoken += clean.length; await onText?.(clean); }
+    };
+    const receive = onText ? async (chunk: string) => {
+      pending += chunk;
+      // Keep incomplete Markdown constructs together before applying the speech guard.
+      if ((pending.match(/```/g)?.length || 0) % 2 || /\[[^\]]*$|\]\([^)]*$/.test(pending)) return;
+      const stop = Math.max(pending.lastIndexOf('。'), pending.lastIndexOf('！'), pending.lastIndexOf('？'), pending.lastIndexOf('\n'));
+      if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
+    } : undefined;
+    const result = await loadConversationPlugin().run({
+      turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
+      onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
+      onText: receive, signal
+    });
+    if (pending) await emit(pending);
     return cleanForSpeech(result.text);
   }
 
   async handle(message: IncomingMessage): Promise<void> {
     if (message.direction !== 'in') return;
+    this.turns.set(message.id, { agent: message.agent || '', signal: AbortSignal.any([this.lifetime.signal]) });
     const key = message.agent || '';
-    let lease = this.activity.get(key);
-    if (!lease) { lease = { count: 0, updates: Promise.resolve() }; this.activity.set(key, lease); }
-    const current = lease;
-    const publish = (state: 'thinking' | 'idle') => {
-      current.updates = current.updates.catch(() => {}).then(async () => {
+    let current: ActivityLease | undefined;
+    const publish = (lease: ActivityLease, state: 'thinking' | 'idle') => {
+      lease.updates = lease.updates.then(async () => {
         try { await this.link?.setActivity?.(message.agent, state); } catch { /* Diagnostics cannot block the conversation. */ }
       });
-      return current.updates;
+      return lease.updates;
     };
-    current.count++;
-    if (current.count === 1) {
-      current.timer = setInterval(() => { void publish('thinking'); }, 30000);
-      await publish('thinking');
+    try {
+      await this.handleTurn(message, async () => {
+        if (current) return;
+        current = this.activity.get(key) || { count: 0, updates: Promise.resolve() };
+        this.activity.set(key, current);
+        current.count++;
+        if (current.count === 1) {
+          const lease = current;
+          lease.timer = setInterval(() => { void publish(lease, 'thinking'); }, 30000);
+          await publish(lease, 'thinking');
+        }
+      });
     }
-    try { await this.handleTurn(message); }
     finally {
-      current.count--;
-      if (current.count === 0) {
+      this.turns.delete(message.id);
+      if (current && --current.count === 0) {
         clearInterval(current.timer);
-        await publish('idle');
+        await publish(current, 'idle');
         if (current.count === 0 && this.activity.get(key) === current) this.activity.delete(key);
       }
     }
   }
 
-  private async handleTurn(message: IncomingMessage): Promise<void> {
+  private async handleTurn(message: IncomingMessage, startActivity: () => Promise<void>): Promise<void> {
     if (message.direction !== 'in') return;
     if (message.agent && !this.agents.has(message.agent)) {
       await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
@@ -88,46 +168,60 @@ export class ChatService {
         return;
       }
     }
-    if (type === 'audio' && attachments.length && !this.transcriber) {
-      await this.reply('语音识别服务未配置，请在电脑端配置语音服务或改用文字。', undefined, message.agent);
+    let media;
+    try { media = await prepareMedia(type, text, attachments, this.transcriber); }
+    catch (error) {
+      await this.reply((error as Error).message, undefined, message.agent);
       return;
     }
-    let finalText = text;
-    if (type === 'audio' && attachments.length && this.transcriber) {
-      try {
-        finalText = await this.transcriber.transcribe(attachments[0].buffer, attachments[0].mime);
-        attachments = [];
-      } catch (error) {
-        await this.reply(`语音转写失败：${(error as Error).message.slice(0, 100)}`, undefined, message.agent);
-        return;
-      }
-    }
-    if (!finalText && !attachments.length) return;
+    attachments = media.attachments;
+    if (!media.text && !attachments.length) return;
     const turn = {
       kind: (type === 'audio' ? 'voice' : type) as TurnKind,
-      text: finalText || DEFAULT_MEDIA_TEXT[type] || '',
+      text: media.text,
       fromVoice: type === 'audio',
       attachments: attachments.length ? message.attachments || [] : []
     };
-    const route = this.router ? await this.router.route(turn) : null;
     const entry = this.agents.get(message.agent);
+    let handedOff = false;
     let markedRead = false;
     const onAccepted = async () => {
-      if (markedRead || !this.link) return;
-      try { await this.link.markRead([message.id]); markedRead = true; }
-      catch { /* Receipt delivery failure never changes backend execution or replays input. */ }
+      if (!markedRead && this.link) {
+        try { await this.link.markRead([message.id]); markedRead = true; }
+        catch { /* Receipt delivery failure never changes backend execution or replays input. */ }
+      }
+      await startActivity();
     };
     try {
-      const result = await loadConversationPlugin().run({
-        turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route,
-        direct: entry.dialogue, agent: entry.agent, onAccepted,
-        notify: (text) => this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement' }, entry.id)
+      const { result, route, started } = await runMessage(this.router, {
+        turn: { ...turn, attachments }, mode: this.mode,
+        direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
+        onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
+        notify: (text) => {
+          handedOff = true;
+          return this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement',
+            taskId: message.id, taskStatus: 'processing' }, entry.id);
+        }
       });
       const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
+      if (handedOff) Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
       else await this.reply(result.text, source, entry.id);
+      if (result.target === 'agent' && route?.target !== 'read') {
+        for (const output of collectOutputs(entry.workspace, result.text, started)) {
+          try {
+            const attachment = await this.link!.upload(output.buffer, output.name, output.mime);
+            await this.link!.send('', [attachment.id], source, entry.id);
+          } catch {
+            await this.reply('有附件未能送达，请在原会话查看。', source, entry.id);
+          }
+        }
+      }
     } catch (error) {
-      await this.reply(`我这边暂时没接上：${(error as Error).message.slice(0, 120)}`, undefined, entry.id);
+      this.lifetime.signal.throwIfAborted();
+      const detail = (error as Error).message.slice(0, 120);
+      await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`,
+        handedOff ? { target: 'agent', taskId: message.id, taskStatus: 'failed' } : undefined, entry.id);
     }
   }
 

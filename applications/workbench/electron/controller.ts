@@ -6,6 +6,7 @@ import { setControllerClients } from './agents';
 
 export interface ControllerClient {
   id: string; installed: boolean; configured: boolean; connected: boolean; running: boolean; checking?: boolean; available: boolean; enabled: boolean; reason: string;
+  canInitializeDesktop?: boolean; confirmTaskState?: boolean;
 }
 
 export function controllerPython(source: string, configured = process.env.CMB_PYTHON): string {

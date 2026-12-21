@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { AgentControlError, type AgentPrompt, type AgentPromptResponse } from './agent-control.js';
 
 export interface IncomingAttachment {
   id: string;
@@ -15,6 +16,7 @@ export interface IncomingMessage {
   text: string;
   type?: 'text' | 'image' | 'audio' | 'file' | string;
   attachments?: IncomingAttachment[];
+  channelTurn?: boolean;
   clientId?: string | null;
   at: number;
   source?: ReplySource;
@@ -23,6 +25,8 @@ export interface IncomingMessage {
 }
 
 export interface ReplySource {
+  taskId?: string;
+  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';
   backend?: string;
   reason?: string;
@@ -98,13 +102,25 @@ export class AgentLinkClient {
     this.accepted.set(message.id, { id: message.id, seq: message.seq, ...(message.agent ? { agent: message.agent } : {}) });
     try { this.saveCursor(); }
     catch (error) { this.cursor = previous; this.accepted.delete(message.id); throw error; }
+    let interrupted = false;
     let task: Promise<void>;
     task = Promise.resolve().then(() => this.onMessage(message)).catch(error => {
+      interrupted = this.stopped;
       this.log('error', `message handler failed: ${(error as Error).message}`);
-    }).finally(() => {
+    }).finally(async () => {
+      if (message.channelTurn && !interrupted) {
+        try {
+          await fetch(this.baseUrl + '/api/host/turn-done', {
+            method: 'POST', headers: { Authorization: 'Bearer ' + this.hostToken, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agent: message.agent, id: message.id }), signal: AbortSignal.timeout(3000)
+          });
+        } catch { /* An uncertain operation must never be submitted again. */ }
+      }
       this.tasks.delete(task);
-      this.accepted.delete(message.id);
-      try { this.saveCursor(); } catch { this.log('warn', 'message completion checkpoint failed; interrupted work will not be replayed'); }
+      if (!interrupted) {
+        this.accepted.delete(message.id);
+        try { this.saveCursor(); } catch { this.log('warn', 'message completion checkpoint failed; interrupted work will not be replayed'); }
+      }
     });
     this.tasks.add(task);
   }
@@ -128,7 +144,7 @@ export class AgentLinkClient {
     // Restarted accepted work is uncertain. Report it, but never execute it a second time.
     for (const item of [...this.accepted.values()]) {
       if (this.stopped) break;
-      try { await this.send('上次处理被中断，结果需要核对；不会自动重新执行，请查看原会话。', [], undefined, item.agent); }
+      try { await this.send('上次处理被中断，结果需要核对；不会自动重新执行，请查看原会话。', [], { target: 'agent', taskId: item.id, taskStatus: 'interrupted' }, item.agent); }
       catch { this.log('warn', 'interrupted work notification failed'); }
       this.accepted.delete(item.id);
     }
@@ -167,14 +183,14 @@ export class AgentLinkClient {
   }
 
   /** 同步这台桌面可接入的 Agent 列表；手机下一次轮询即可看到。 */
-  async setAgents(agents: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>): Promise<void> {
+  async setAgents(agents: Array<{ id: string; name: string; icon: string; kind?: string; state?: string }>, managed = false): Promise<void> {
     const response = await fetch(`${this.baseUrl}/api/host/agents`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.hostToken}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ agents })
+      body: JSON.stringify({ agents, managed }), signal: AbortSignal.timeout(5000)
     });
     if (!response.ok) throw new Error(`setAgents failed ${response.status}`);
   }
@@ -185,6 +201,35 @@ export class AgentLinkClient {
       body: JSON.stringify({ ids }), signal: AbortSignal.timeout(3000)
     });
     if (!response.ok) throw new Error(`read receipt ${response.status}`);
+  }
+
+  async requestPrompt(agent: string, prompt: AgentPrompt, signal: AbortSignal): Promise<AgentPromptResponse> {
+    const { id: _nativeId, kind, ...display } = prompt;
+    const response = await fetch(`${this.baseUrl}/api/host/${kind}`, {
+      method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...display, agent, managed: true, confirmDelivery: kind === 'question' }), signal
+    });
+    if (!response.ok) throw new AgentControlError('手机暂时无法接收确认，请在原会话处理', 'NEEDS_USER_INPUT');
+    const result = await response.json() as {
+      decision?: string;
+      result?: { requestId?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> };
+    };
+    if (kind === 'approval' && (result.decision === 'allow' || result.decision === 'deny')) {
+      return { decision: result.decision === 'allow' ? 'accept' : 'decline' };
+    }
+    if (kind === 'question' && Array.isArray(result.result?.answers)) {
+      const requestId = result.result.requestId;
+      const confirm = async (delivered: boolean) => {
+        if (!requestId) return;
+        await fetch(`${this.baseUrl}/api/host/question-delivery`, {
+          method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId, delivered }), signal: AbortSignal.timeout(5000)
+        }).catch(() => this.log('warn', 'question delivery receipt failed'));
+      };
+      return { confirm, answers: Object.fromEntries(result.result.answers.map(row =>
+        [row.id, [...row.selected, ...(row.custom?.trim() ? [row.custom.trim()] : [])]])) };
+    }
+    throw new AgentControlError('未收到用户的有效答复', 'NEEDS_USER_INPUT');
   }
 
   async setActivity(agent: string | undefined, state: 'thinking' | 'idle'): Promise<void> {

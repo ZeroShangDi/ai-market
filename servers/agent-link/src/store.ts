@@ -45,7 +45,10 @@ export class PhoneStore {
 
   prune(): void {
     const cutoff = Date.now() - RETENTION_MS;
-    this.data.messages = (this.data.messages || []).filter((m) => m.at >= cutoff).slice(-MAX_MESSAGES);
+    const active = (row: StoredMessage) => row.type === 'question' && row.pairingId && row.pairingId === this.data.pairing?.id
+      && (row.status === 'pending' || row.status === 'submitted');
+    const rows = this.data.messages || [];
+    this.data.messages = rows.filter((row, i) => active(row) || (row.at >= cutoff && i >= rows.length - MAX_MESSAGES));
   }
 
   pairing(): StoreData['pairing'] {
@@ -65,7 +68,7 @@ export class PhoneStore {
   append(input: AppendInput): StoredMessage {
     if (input.clientId) {
       const existed = this.data.messages.find(
-        (m) => m.direction === input.direction && m.clientId === input.clientId
+        (m) => m.direction === input.direction && m.agent === input.agent && m.clientId === input.clientId
       );
       if (existed) return existed;
     }
@@ -81,6 +84,15 @@ export class PhoneStore {
     };
     // append 的附加字段不能覆盖 id/seq/at 等核心字段
     message.id = message.id || randomUUID();
+    const source = message.source;
+    if (source?.taskId && source.taskStatus) {
+      const related = this.data.messages.find(row => row.agent === message.agent && row.source?.taskId === source.taskId
+        && (row.source?.taskStatus === 'processing') !== (source.taskStatus === 'processing'));
+      if (related?.source) {
+        if (source.taskStatus === 'processing') source.taskStatus = related.source.taskStatus;
+        else related.source.taskStatus = source.taskStatus;
+      }
+    }
     this.data.messages.push(message);
     this.prune();
     this.save();

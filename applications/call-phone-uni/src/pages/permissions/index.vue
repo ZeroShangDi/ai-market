@@ -39,7 +39,10 @@ async function checkOperator(){
 function openControlTest(){uni.navigateTo({url:'/pages/control-test/index'});}
 async function enableControl(index:number){
  const binding=controlDesktops()[index];if(!binding)return;
- try{await startMobileControl(binding);}catch{uni.showToast({title:'无法开启控制，请检查无障碍服务',icon:'none'});}
+ try{await startMobileControl(binding);}catch(cause){
+  const serviceUnavailable=cause instanceof Error&&cause.message==='ACCESSIBILITY_UNAVAILABLE';
+  uni.showToast({title:serviceUnavailable?'无障碍服务未连接':'手机控制启动失败，请重试',icon:'none'});
+ }
 }
 function toggleControl(){
  if(controlState.enabled){void stopMobileControl();return;}

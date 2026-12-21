@@ -1,3 +1,4 @@
+import type { CallHistory } from './dialogue.js';
 import http from 'node:http';
 import { URL } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -12,7 +13,8 @@ interface HubOptions {
   host?: string;
   port?: number;
   version?: string;
-  voiceTurn?: (text: string, agentId?: string) => Promise<string>;
+  stopTurn?: (agent: string, id: string) => Promise<boolean>;
+  voiceTurn?: (text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history?: CallHistory) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
   agents?: () => unknown[];
@@ -84,6 +86,13 @@ export function createHubServer(options: HubOptions) {
       });
     }
 
+    if (url.pathname === '/api/host/stop-turn' && req.method === 'POST') {
+      const token = process.env.LINK_STOP_TOKEN;
+      if (!token || !safeEqual(req.headers.authorization || '', 'Bearer ' + token)) return json(res, 401, { ok: false });
+      const body = await readBody(req);
+      const ok = await options.stopTurn?.(body.agent, body.id);
+      return json(res, ok ? 200 : 409, { ok: Boolean(ok) });
+    }
     if (url.pathname === '/api/host/agent-tests' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
       if (!options.agentTests) return json(res, 503, { error: '控制器未就绪' });
@@ -135,10 +144,35 @@ export function createHubServer(options: HubOptions) {
       if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!options.voiceTurn) return json(res, 503, { ok: false, error: 'VOICE_TURN_UNAVAILABLE' });
       try {
-        const body = await readBody(req) as { text?: string; agent?: string };
+        const body = await readBody(req) as { text?: string; agent?: string; callId?: string; history?: unknown; stream?: boolean };
         const text = String(body.text || '').trim();
         if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
-        return json(res, 200, { ok: true, text: await options.voiceTurn(text, body.agent) });
+        const history: CallHistory = [];
+        if (typeof body.callId === 'string' && body.callId && Array.isArray(body.history)) {
+          for (const row of body.history.slice(-11)) {
+            if ((row?.role === 'user' || row?.role === 'assistant') && typeof row.content === 'string') {
+              history.push({ role: row.role, content: row.content.slice(0, 1500) });
+            }
+          }
+        }
+        if (body.stream) {
+          const controller = new AbortController();
+          res.on('close', () => controller.abort());
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
+          res.flushHeaders();
+          const write = async (event: unknown) => {
+            controller.signal.throwIfAborted();
+            res.write(JSON.stringify(event) + '\n');
+          };
+          try {
+            const answer = await options.voiceTurn(text, body.agent, chunk => write({ type: 'delta', text: chunk }), controller.signal, body.callId, history);
+            await write({ type: 'done', text: answer });
+          } catch {
+            if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error: 'VOICE_TURN_FAILED' }) + '\n');
+          } finally { res.end(); }
+          return;
+        }
+        return json(res, 200, { ok: true, text: await options.voiceTurn(text, body.agent, undefined, undefined, body.callId, history) });
       } catch (error: any) {
         return json(res, 502, { ok: false, error: error.message || 'VOICE_TURN_FAILED' });
       }
