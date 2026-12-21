@@ -23,8 +23,8 @@ type NativeModule = {
 };
 
 let nativeModule: NativeModule | undefined;
-let listenerRegistered = false;
-let dialedNumber = "";
+let nativeListener: ((result: any) => void) | undefined;
+let activeDial: { number: string } | undefined;
 let incomingCall = false;
 const normalizeNumber = (value: string) => value.replace(/[^+0-9]/g, "");
 const observers = new Set<(event: ObservedCallEvent) => void>();
@@ -45,54 +45,68 @@ function module(): NativeModule | undefined {
 function emit(event: ObservedCallEvent) {
   observers.forEach((fn) => fn(event));
 }
-export function observePhone(fn: (event: ObservedCallEvent) => void) {
-  observers.add(fn);
-  const plugin = module();
-  if (plugin?.registerListener && !listenerRegistered) {
-    plugin.registerListener((result) => {
-      if (result?.code !== 0 || !result?.data) return;
-      const data = result.data;
-      if (data.status === 1) {
-        incomingCall = true;
-        return;
-      }
-      if (data.isIncoming === true) incomingCall = true;
-      if (incomingCall && (!data.phoneNumber || normalizeNumber(String(data.phoneNumber)) !== dialedNumber || data.isIncoming === true)) {
-        if (data.status === 3 || data.status === 4) incomingCall = false;
-        return;
-      }
-      if (
-        !dialedNumber ||
-        (data.phoneNumber &&
-          normalizeNumber(String(data.phoneNumber)) !== dialedNumber)
-      )
-        return;
-      if (data.status === 2) emit({ kind: "dialing" });
-      if (data.status === 3)
-        emit({
-          kind: "ended",
-          endedAt: new Date().toISOString(),
-          durationSeconds: Math.max(
-            0,
-            Math.floor((Number(data.duration) || 0) / 1000),
-          ),
-          localRecordingAvailable: !!data.audioPath,
-          recordingPath:
-            typeof data.audioPath === "string" ? data.audioPath : undefined,
-        });
-      if (data.status === 5)
-        emit({ kind: "unanswered", endedAt: new Date().toISOString() });
+function observeNativeEvent(result: any) {
+  if (result?.code !== 0 || !result?.data) return;
+  const data = result.data;
+  if (data.status === 1) {
+    incomingCall = true;
+    return;
+  }
+  const reportedNumber = data.phoneNumber ? normalizeNumber(String(data.phoneNumber)) : "";
+  if (data.isIncoming === true) incomingCall = true;
+  if (incomingCall && (!reportedNumber || reportedNumber !== activeDial?.number || data.isIncoming === true)) {
+    if (data.status === 3 || data.status === 4) incomingCall = false;
+    return;
+  }
+  if (!activeDial?.number || (reportedNumber && reportedNumber !== activeDial.number)) return;
+
+  if (data.status === 2) {
+    emit({ kind: "dialing" });
+  } else if (data.status === 3 || data.status === 5) {
+    activeDial = undefined;
+    const endedAt = new Date().toISOString();
+    if (data.status === 5) {
+      emit({ kind: "unanswered", endedAt });
+      return;
+    }
+    emit({
+      kind: "ended",
+      endedAt,
+      durationSeconds: Math.max(0, Math.floor((Number(data.duration) || 0) / 1000)),
+      localRecordingAvailable: !!data.audioPath,
+      recordingPath: typeof data.audioPath === "string" ? data.audioPath : undefined,
     });
-    listenerRegistered = true;
+  }
+}
+
+export function observePhone(fn: (event: ObservedCallEvent) => void) {
+  const plugin = module();
+  if (!plugin?.registerListener) {
+    throw error("NATIVE_PLUGIN_UNAVAILABLE", "当前设备未安装 Android 通话监听插件");
+  }
+  observers.add(fn);
+  if (!nativeListener) {
+    const listener = (result: any) => {
+      if (nativeListener === listener) observeNativeEvent(result);
+    };
+    nativeListener = listener;
+    try {
+      plugin.registerListener(listener);
+    } catch {
+      nativeListener = undefined;
+      observers.delete(fn);
+      throw error("PHONE_LISTENER_FAILED", "通话监听尚未就绪，请检查插件和权限");
+    }
   }
   return () => {
     observers.delete(fn);
-    if (!observers.size && listenerRegistered) {
-      plugin?.unRegisterListener?.(() => {});
-      listenerRegistered = false;
+    if (!observers.size && nativeListener) {
+      nativeListener = undefined;
+      plugin.unRegisterListener?.(() => {});
     }
   };
 }
+
 export function dial(phoneNumber: string): Promise<void> {
   const plugin = module();
   if (!plugin?.callPhone)
@@ -102,26 +116,33 @@ export function dial(phoneNumber: string): Promise<void> {
         "当前设备未安装 Android 拨号插件，请使用含插件的自定义基座",
       ),
     );
+
+  const dialOperation = { number: normalizeNumber(phoneNumber) };
+  activeDial = dialOperation;
+  incomingCall = false;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () =>
-        reject(error("DIAL_TIMEOUT", "拨号插件未回应，请检查本机实际通话状态")),
-      15000,
-    );
+    let settled = false;
+    const timer = setTimeout(() => {
+      finish(error("DIAL_TIMEOUT", "拨号插件未回应，请检查本机实际通话状态"));
+    }, 15000);
+    function finish(failure?: Error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!failure) {
+        resolve();
+        return;
+      }
+      if (activeDial === dialOperation) activeDial = undefined;
+      reject(failure);
+    }
+    const dialFailed = () => error("DIAL_FAILED", "拨号未能启动，请确认电话权限和设备状态");
     try {
-      dialedNumber = normalizeNumber(phoneNumber);
-      incomingCall = false;
       plugin.callPhone!({ number: phoneNumber }, (result) => {
-        clearTimeout(timer);
-        return result?.code === 0
-          ? resolve()
-          : reject(
-              error("DIAL_FAILED", "拨号未能启动，请确认电话权限和设备状态"),
-            );
+        finish(result?.code === 0 ? undefined : dialFailed());
       });
     } catch {
-      clearTimeout(timer);
-      reject(error("DIAL_FAILED", "拨号未能启动，请确认电话权限和设备状态"));
+      finish(dialFailed());
     }
   });
 }
