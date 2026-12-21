@@ -29,7 +29,6 @@ let currentHubToken = '';
 
 // Preserve the existing settings and pairing directory across the display-name change.
 const dataDirectory = app.getPath('userData');
-app.setName('统子哥');
 app.setPath('userData', dataDirectory);
 
 const ROOT = path.resolve(__dirname, '..');
@@ -334,6 +333,10 @@ function createTray() {
 }
 
 app.whenReady().then(async () => {
+  // Electron caches the macOS keychain service on first use. Initialize it
+  // under the original package identity before changing the display name.
+  if (process.platform === 'darwin') safeStorage.isEncryptionAvailable();
+  app.setName('统子哥');
   app.setAppUserModelId('com.aimarket.workbench');
   repoRoot = path.resolve(ROOT, '..', '..');
   settingsFile = path.join(app.getPath('userData'), 'settings.json');
