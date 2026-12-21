@@ -27,6 +27,11 @@ let starting: Promise<void> | null = null;
 let startFailure = '';
 let currentHubToken = '';
 
+// Preserve the existing settings and pairing directory across the display-name change.
+const dataDirectory = app.getPath('userData');
+app.setName('统子哥');
+app.setPath('userData', dataDirectory);
+
 const ROOT = path.resolve(__dirname, '..');
 const ASSETS = path.join(ROOT, 'assets');
 
@@ -61,7 +66,7 @@ function createWindow() {
     height: 780,
     minWidth: 960,
     minHeight: 640,
-    title: 'AI Market Workbench',
+    title: '统子哥',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     icon: path.join(ASSETS, 'icon.png'),
     backgroundColor: '#f6f7f9',
@@ -230,7 +235,7 @@ function voiceModels() {
 function info() {
   return {
     app: {
-      name: 'AI Market Workbench',
+      name: '统子哥',
       version: app.getVersion(),
       electron: process.versions.electron,
       node: process.versions.node,
@@ -319,9 +324,9 @@ async function restart(name: 'link' | 'hub' | 'voice') {
 function createTray() {
   const image = nativeImage.createFromPath(path.join(ASSETS, 'tray.png')).resize({ width: 18, height: 18 });
   tray = new Tray(image);
-  tray.setToolTip('AI Market Workbench');
+  tray.setToolTip('统子哥');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '打开工作台', click: createWindow },
+    { label: '打开统子哥', click: createWindow },
     { type: 'separator' },
     { label: '退出', click: () => { app.quit(); } }
   ]));

@@ -14,6 +14,8 @@ export interface PromptRequest {
   title: string;
   detail?: string;
   questions?: PromptQuestion[];
+  record?: import('./agent-link').RemoteMessage;
+  quote?: (text: string) => void;
   submit: (payload: PromptPayload) => Promise<void>;
 }
 

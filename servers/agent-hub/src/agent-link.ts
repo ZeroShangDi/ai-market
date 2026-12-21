@@ -25,6 +25,8 @@ export interface IncomingMessage {
 }
 
 export interface ReplySource {
+  taskId?: string;
+  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';
   backend?: string;
   reason?: string;
@@ -142,7 +144,7 @@ export class AgentLinkClient {
     // Restarted accepted work is uncertain. Report it, but never execute it a second time.
     for (const item of [...this.accepted.values()]) {
       if (this.stopped) break;
-      try { await this.send('上次处理被中断，结果需要核对；不会自动重新执行，请查看原会话。', [], undefined, item.agent); }
+      try { await this.send('上次处理被中断，结果需要核对；不会自动重新执行，请查看原会话。', [], { target: 'agent', taskId: item.id, taskStatus: 'interrupted' }, item.agent); }
       catch { this.log('warn', 'interrupted work notification failed'); }
       this.accepted.delete(item.id);
     }
@@ -205,18 +207,26 @@ export class AgentLinkClient {
     const { id: _nativeId, kind, ...display } = prompt;
     const response = await fetch(`${this.baseUrl}/api/host/${kind}`, {
       method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...display, agent, managed: true }), signal
+      body: JSON.stringify({ ...display, agent, managed: true, confirmDelivery: kind === 'question' }), signal
     });
     if (!response.ok) throw new AgentControlError('手机暂时无法接收确认，请在原会话处理', 'NEEDS_USER_INPUT');
     const result = await response.json() as {
       decision?: string;
-      result?: { answers?: Array<{ id: string; selected: string[]; custom?: string }> };
+      result?: { requestId?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> };
     };
     if (kind === 'approval' && (result.decision === 'allow' || result.decision === 'deny')) {
       return { decision: result.decision === 'allow' ? 'accept' : 'decline' };
     }
     if (kind === 'question' && Array.isArray(result.result?.answers)) {
-      return { answers: Object.fromEntries(result.result.answers.map(row =>
+      const requestId = result.result.requestId;
+      const confirm = async (delivered: boolean) => {
+        if (!requestId) return;
+        await fetch(`${this.baseUrl}/api/host/question-delivery`, {
+          method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId, delivered }), signal: AbortSignal.timeout(5000)
+        }).catch(() => this.log('warn', 'question delivery receipt failed'));
+      };
+      return { confirm, answers: Object.fromEntries(result.result.answers.map(row =>
         [row.id, [...row.selected, ...(row.custom?.trim() ? [row.custom.trim()] : [])]])) };
     }
     throw new AgentControlError('未收到用户的有效答复', 'NEEDS_USER_INPUT');

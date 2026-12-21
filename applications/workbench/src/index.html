@@ -3,47 +3,43 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI Market Workbench</title>
+  <title>统子哥</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <div class="app">
     <aside class="rail">
       <div class="brand">
-        <span class="brand-mark"></span>
-        <div class="brand-text"><b>AI Market</b><span>Workbench</span></div>
+        <img class="brand-mark" src="../assets/icon.png" alt="">
+        <div class="brand-text"><b>统子哥</b><span>Agent Hub</span></div>
       </div>
       <nav class="nav" id="nav">
         <button class="nav-item active" data-page="agents">
-          <span class="nav-icon">◎</span><span>Agent</span>
+          <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v12H3z M8 21h8m-4-4v4 M7 9l2 2-2 2m5 0h4"/></svg><span>连接管理</span>
         </button>
         <button class="nav-item" data-page="triggers">
           <span class="nav-icon">↯</span><span>触发器</span>
         </button>
         <button class="nav-item" data-page="characters">
-          <span class="nav-icon">◍</span><span>人设</span>
+          <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 6 0 0 1 16 0"/></svg><span>角色库</span>
         </button>
         <button class="nav-item" data-page="settings">
-          <span class="nav-icon">⚙</span><span>设置</span>
+          <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4 M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><span>设置</span>
         </button>
       </nav>
-      <div class="rail-foot">
-        <div class="rail-status"><span class="dot" id="rail-dot"></span><span id="rail-state">检测中</span></div>
-        <div class="rail-version" id="rail-version">Workbench</div>
-      </div>
     </aside>
 
     <main class="main">
       <header class="topbar" id="topbar"></header>
       <div class="service-strip" id="service-strip" hidden></div>
       <div class="pages" id="pages"></div>
-      <footer class="diagbar" id="diagbar"></footer>
+      <button class="diagbar" id="diagbar"></button>
     </main>
   </div>
 
   <div class="modal" id="qr-modal" hidden>
     <div class="modal-card qr-card">
-      <button class="icon-btn close" id="qr-close">✕</button>
+      <button class="icon-btn close" id="qr-close" aria-label="关闭">✕</button>
       <h2>连接手机</h2>
       <p class="muted">在手机 App「Agent 消息 → + → 扫码连接」里扫描。电脑和手机在同一 Wi-Fi 时走局域网，否则走外网地址。</p>
       <div class="qr-frame"><div id="qr-svg" class="qr-svg"></div></div>

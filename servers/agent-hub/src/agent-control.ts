@@ -10,7 +10,7 @@ export interface AgentStatus {
 export interface AgentSession { id: string; initialMessageSent: boolean }
 export type AgentPrompt = { id: string; kind: 'approval'; title: string; reason: string }
   | { id: string; kind: 'question'; title: string; questions: Array<{ id: string; question: string }> };
-export type AgentPromptResponse = { decision: 'accept' | 'decline' } | { answers: Record<string, string[]> };
+export type AgentPromptResponse = { decision: 'accept' | 'decline' } | { answers: Record<string, string[]>; confirm?: (delivered: boolean) => Promise<void> };
 export type HandleAgentPrompt = (prompt: AgentPrompt, signal: AbortSignal) => Promise<AgentPromptResponse>;
 export interface SessionView {
   id: string; busy?: boolean; ready?: boolean; readinessReason?: string; messages: Array<{ id?: string; role: string; text: string }>;
@@ -65,7 +65,8 @@ export class AgentControlClient implements AgentControl {
   }
   readSession(sessionId: string, signal?: AbortSignal): Promise<SessionView> { return this.call('session.read', {}, sessionId, signal); }
   async respond(sessionId: string, requestId: string, response: AgentPromptResponse): Promise<void> {
-    await this.call('session.respond', { requestId, operationId: randomUUID(), ...response }, sessionId);
+    const payload = 'answers' in response ? { answers: response.answers } : { decision: response.decision };
+    await this.call('session.respond', { requestId, operationId: randomUUID(), ...payload }, sessionId);
   }
   async stopSession(sessionId: string): Promise<void> { await this.call('session.stop', {}, sessionId); }
   async upload(sessionId: string, attachment: { buffer: Buffer; name: string; mime: string }): Promise<string> {
@@ -108,6 +109,9 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
       }
       if (view.waitingForInput) {
         deadline = Date.now() + timeoutMs;
+        // A restored native request may disappear before its turn has finished.
+        // Do not let a queued follow-up consume the old turn's reply.
+        if (baseline === undefined && view.answer?.complete === false) baseline = '';
         const prompt = view.pendingInput;
         if (!prompt || !onPrompt) throw new AgentControlError(view.inputReason || 'Agent 等待人工回答或权限确认，请在原会话处理', 'NEEDS_USER_INPUT');
         if (pending?.error) throw pending.error;
@@ -115,9 +119,15 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
           const item = { id: prompt.id, cancel: new AbortController(), error: undefined as unknown };
           pending = item;
           void onPrompt(prompt, item.cancel.signal).then(async response => {
-            item.cancel.signal.throwIfAborted();
-            signal?.throwIfAborted();
-            await control.respond(sessionId, prompt.id, response);
+            let delivered = false;
+            try {
+              item.cancel.signal.throwIfAborted();
+              signal?.throwIfAborted();
+              await control.respond(sessionId, prompt.id, response);
+              delivered = true;
+            } finally {
+              if ('answers' in response) await response.confirm?.(delivered);
+            }
           }).catch(error => { if (!item.cancel.signal.aborted) item.error = error; });
         }
       } else if (baseline === undefined) {

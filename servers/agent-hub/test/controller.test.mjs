@@ -190,3 +190,36 @@ test('stop targets only the active turn and waits for the provider response', as
     return { answer: { fingerprint: 'one', complete: false, failed: stopped } };
   });
 });
+
+test('restored CLI question is delivered before new work, without replaying the old task', async () => {
+  const writes = [];
+  await fixture(async config => {
+    fs.writeFileSync(config.sessionFile, JSON.stringify({ id: 'existing', workspace: config.workspace }));
+    const dialogue = new ControllerDialogue({ ...config, provider: 'codex-cli' });
+    const result = await dialogue.reply('new task', [], { onPrompt: async prompt => {
+      assert.equal(prompt.id, 'q1');
+      return { answers: { color: ['blue'] } };
+    } });
+    assert.equal(result, 'new answer');
+    assert.deepEqual(writes, ['q1', 'new task']);
+  }, request => {
+    assert.equal(request.sessionId, 'existing');
+    if (request.action === 'session.respond') writes.push(request.body.requestId);
+    if (request.action === 'session.send') writes.push(request.body.text);
+    return { waitingForInput: !writes.length, messages: [],
+      pendingInput: writes.length ? undefined : { id: 'q1', kind: 'question', questions: [{ id: 'color', question: 'Color?' }] },
+      answer: { complete: true, text: writes.length === 2 ? 'new answer' : 'old', fingerprint: String(writes.length) } };
+  });
+});
+
+test('closed native request reports failed delivery instead of confirming an answer', async () => {
+  const receipts = [];
+  const control = {
+    readSession: async () => ({ waitingForInput: true, pendingInput: { id: 'original', kind: 'question' } }),
+    respond: async () => { throw Error('closed'); }
+  };
+  await assert.rejects(waitForReply(control, 'bound', '', AbortSignal.timeout(3000), async () => ({
+    answers: { q: ['A'] }, confirm: async ok => { receipts.push(ok); }
+  })), /closed/);
+  assert.deepEqual(receipts, [false]);
+});

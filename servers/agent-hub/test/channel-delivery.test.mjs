@@ -34,3 +34,18 @@ test('transient read failure after acceptance resumes observation',async()=>{
   assert.equal(result.answer.text,'ok')
   assert.equal(calls,2)
 })
+
+test('restored question must finish its original turn before the next message',async()=>{
+  let answered=false, reads=0
+  const control={
+    respond:async()=>{answered=true},
+    readSession:async()=>({
+      waitingForInput:!answered,
+      pendingInput:answered?undefined:{id:'old',kind:'question'},
+      answer:{fingerprint:'old-turn',complete:++reads>=3,text:'previous result'}
+    })
+  }
+  const view=await waitForSession(control,'ds',3000,AbortSignal.timeout(5000),async()=>({answers:{q:['yes']}}))
+  assert.equal(view.answer.complete,true)
+  assert.equal(reads,3)
+})

@@ -267,7 +267,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   const waiters = new Set<{ after: number; res: http.ServerResponse; timer: NodeJS.Timeout; pairing: string; agent?: string }>();
   const hostWaiters = new Set<{ after: number; res: http.ServerResponse; timer: NodeJS.Timeout }>();
   const approvals = new Map<string, { finish: (decision: PairingDecision) => void; timer?: NodeJS.Timeout; agent: string; pairing: string }>();
-  const questions = new Map<string, { finish: (answers: PromptAnswer[] | null) => void; timer?: NodeJS.Timeout; agent: string; pairing: string; list: QuestionRequest['questions']; managed: boolean }>();
+  const questions = new Map<string, { finish: (answers: PromptAnswer[] | null) => void; timer?: NodeJS.Timeout; agent: string; pairing: string; list: QuestionRequest['questions']; managed: boolean; confirmDelivery: boolean }>();
+  const deliveryTimers = new Map<string, NodeJS.Timeout>();
   const promptConnections = new Map<http.ServerResponse, string>();
   const claimHits = new Map<string, { count: number; reset: number }>();
   let server: http.Server | null = null;
@@ -290,7 +291,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     if (!target) return undefined;
     const backend = typeof value.backend === 'string' ? value.backend.slice(0, 40) : '';
     const reason = typeof value.reason === 'string' ? value.reason.slice(0, 80) : '';
-    return { target, ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
+    const taskId = typeof value.taskId === 'string' ? value.taskId.slice(0, 128) : '';
+    const taskStatus = value.taskStatus;
+    const task = taskId && (taskStatus === 'processing' || taskStatus === 'completed' || taskStatus === 'failed' || taskStatus === 'interrupted')
+      ? { taskId, taskStatus } as Pick<ReplySource, 'taskId' | 'taskStatus'> : {};
+    return { target, ...task, ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
   }
 
   function resolveAttachments(input: unknown): Attachment[] {
@@ -445,9 +450,13 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   function phoneMessages(after: number, agent: string | undefined, pairing: string) {
-    return store.after(after, agent).filter(message => message.type === 'approval'
-      ? approvals.get(message.approvalId || '')?.pairing === pairing
-      : message.type !== 'question' || questions.get(message.requestId || '')?.pairing === pairing);
+    const owner = store.pairing();
+    if (!owner || owner.tokenHash !== pairing) return [];
+    return store.after(after, agent).filter(message => {
+      if (message.type === 'approval') return approvals.get(message.approvalId || '')?.pairing === pairing;
+      if (message.type === 'question' || message.type === 'question-result') return message.pairingId === owner.id;
+      return true;
+    }).map(({ pairingId, ...message }) => message);
   }
 
   async function pairStatus() {
@@ -921,18 +930,34 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 200, { ok: true, decision });
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/host/question-delivery') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const body = await readBody(req);
+      if (typeof body.delivered !== 'boolean' || typeof body.requestId !== 'string') return json(res, 400, { ok: false });
+      const ok = updateQuestion(body.requestId, body.delivered ? 'answered' : 'unconfirmed');
+      return json(res, ok ? 200 : 409, { ok });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/host/question') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       const signal = promptSignal(res, body.managed === true);
-      const result = await requestQuestion({
-        title: body.title,
-        questions: body.questions,
-        timeoutMs: body.timeoutMs,
-        agent: resolveAgent(body.agent), signal
-      });
-      if (signal?.aborted) return undefined;
-      return json(res, 200, { ok: true, result });
+      // Keep a managed prompt open while its native request exists, even when the
+      // phone is asleep. Whitespace before the JSON keeps the host fetch alive.
+      const heartbeat = signal && setInterval(() => {
+        if (res.destroyed || res.writableEnded) return;
+        if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.write(' ');
+      }, 30000);
+      try {
+        const result = await requestQuestion({
+          title: body.title, questions: body.questions, confirmDelivery: !!signal && body.confirmDelivery === true,
+          timeoutMs: body.timeoutMs, agent: resolveAgent(body.agent), signal
+        });
+        if (signal?.aborted) return;
+        if (res.headersSent) { res.end(JSON.stringify({ ok: true, result })); return; }
+        return json(res, 200, { ok: true, result });
+      } finally { clearInterval(heartbeat); }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/unbind') {
@@ -996,7 +1021,36 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     });
   }
 
-  function requestQuestion({ questions: list = [], timeoutMs = 120000, title = '需要你确认', agent, signal }: QuestionRequest = { questions: [] }) {
+  function updateQuestion(id: string, status: 'submitted' | 'answered' | 'closed' | 'expired' | 'unconfirmed', answers?: PromptAnswer[]) {
+    const original = store.data.messages.find(row => row.type === 'question' && row.requestId === id);
+    const receipt = !answers && (status === 'answered' || status === 'unconfirmed');
+    const expected = receipt ? 'submitted' : 'pending';
+    if (!original?.pairingId || original.status !== expected) return false;
+    clearTimeout(deliveryTimers.get(id));
+    deliveryTimers.delete(id);
+    if (status === 'submitted') {
+      deliveryTimers.set(id, setTimeout(() => {
+        deliveryTimers.delete(id);
+        updateQuestion(id, 'unconfirmed');
+      }, 160000));
+    }
+    original.status = status;
+    if (answers) original.answers = answers;
+    const labels = { submitted: '等待桌面确认', answered: '已回答', closed: '问题已关闭', expired: '问题已超时', unconfirmed: '答复未确认' };
+    store.append({ direction: 'out', type: 'question-result', requestId: id, status, answers: original.answers,
+      text: labels[status], agent: original.agent, pairingId: original.pairingId });
+    flushWaiters();
+    return true;
+  }
+
+  // Replay only the closure event, never an answer, after an unclean exit.
+  for (const row of [...store.data.messages]) {
+    if (row.type !== 'question' || !row.requestId || !row.pairingId) continue;
+    if (row.status === 'pending') updateQuestion(row.requestId, 'closed');
+    if (row.status === 'submitted') updateQuestion(row.requestId, 'unconfirmed');
+  }
+
+  function requestQuestion({ questions: list = [], confirmDelivery = false, timeoutMs = 120000, title = '需要你确认', agent, signal }: QuestionRequest = { questions: [] }) {
     const target = resolveAgent(agent);
     const pairing = store.pairing();
     if (!pairing) {
@@ -1013,21 +1067,21 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         questions.delete(id);
         clearTimeout(entry.timer);
         signal?.removeEventListener('abort', cancel);
-        resolve(answers ? { answers } : null);
+        resolve(answers ? { answers, ...(confirmDelivery ? { requestId: id } : {}) } : null);
       };
-      const cancel = () => finish(null);
+      const cancel = () => { updateQuestion(id, 'closed'); finish(null); };
       const timer = signal ? undefined : setTimeout(() => {
         if (!questions.has(id)) return;
-        store.append({ direction: 'out', type: 'question-result', requestId: id, status: 'expired', text: '问题已超时', agent: target });
-        flushWaiters();
+        updateQuestion(id, 'expired');
         finish(null);
       }, Math.max(10000, Number(timeoutMs) || 120000));
-      questions.set(id, { finish, timer, agent: target, pairing: pairing.tokenHash, list, managed: Boolean(signal) });
+      questions.set(id, { finish, timer, agent: target, pairing: pairing.tokenHash, list, managed: Boolean(signal), confirmDelivery });
       if (signal?.aborted) { cancel(); return; }
       signal?.addEventListener('abort', cancel, { once: true });
       store.append({
         direction: 'out',
         type: 'question',
+        pairingId: pairing.id,
         requestId: id,
         status: 'pending',
         title: String(title).slice(0, 80),
@@ -1043,14 +1097,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const entry = questions.get(String(id));
     if (!entry || (pairing && pairing !== entry.pairing)) return false;
     if (entry.managed && !validAnswers(entry.list, answers)) throw new Error('INVALID_ANSWERS');
-    store.append({
-      direction: 'out',
-      type: 'question-result',
-      requestId: String(id),
-      status: 'answered',
-      text: '已回答', agent: entry.agent
-    });
-    flushWaiters();
+    if (!updateQuestion(String(id), entry.confirmDelivery ? 'submitted' : 'answered', answers)) return false;
     entry.finish(answers);
     return true;
   }
@@ -1135,7 +1182,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       hostWaiters.clear();
       for (const entry of approvals.values()) clearTimeout(entry.timer);
       approvals.clear();
-      for (const entry of questions.values()) clearTimeout(entry.timer);
+      for (const id of deliveryTimers.keys()) updateQuestion(id, 'unconfirmed');
+      for (const [id, entry] of questions) {
+        updateQuestion(id, 'closed');
+        entry.finish(null);
+      }
       questions.clear();
       if (server) await new Promise<void>((resolve) => {
         server!.close(() => resolve());

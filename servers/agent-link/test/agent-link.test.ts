@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -39,6 +39,66 @@ describe('agent-link', () => {
   });
 
   const headers = () => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
+
+
+  const postHost = (path: string, value: unknown) => fetch(started.baseUrl + '/api/host/' + path, {
+    method: 'POST', headers: { ...headers(), Authorization: 'Bearer ' + started.hostToken }, body: JSON.stringify(value)
+  });
+  const history = async () => (await (await fetch(started.baseUrl + '/api/messages?after=0', { headers: headers() })).json()).messages;
+
+  it('同一 Agent 并发回执按任务关联，失败和乱序结果独立结算', async () => {
+    for (const [taskId, taskStatus] of [['a', 'processing'], ['b', 'processing'], ['b', 'failed'], ['c', 'completed'], ['c', 'processing']]) {
+      await postHost('send', { text: taskId, source: { target: 'agent', taskId, taskStatus } });
+    }
+    expect((await history()).map((m: any) => m.source.taskStatus)).toEqual(['processing', 'failed', 'failed', 'completed', 'completed']);
+  });
+
+  it('保留原题与答复，桌面确认才显示已回答，不能重复提交或跨配对读取', async () => {
+    const pending = postHost('question', { managed: true, confirmDelivery: true, questions: [{ id: 'format', question: '格式？' }] });
+    await vi.waitFor(() => expect(link.messagesAfter(0)).toHaveLength(1));
+    const [row] = await history();
+    expect(row.status).toBe('pending');
+    expect(row.pairingId).toBeUndefined();
+    const answers = [{ id: 'format', selected: ['CSV'], custom: 'UTF-8' }];
+    const submit = () => fetch(started.baseUrl + '/api/questions/answer', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ id: row.requestId, answers })
+    });
+    expect((await submit()).status).toBe(200);
+    expect((await pending).status).toBe(200);
+    expect((await history())[0]).toMatchObject({ status: 'submitted', answers });
+    expect((await submit()).status).toBe(404);
+    const receipt = { requestId: row.requestId, delivered: true };
+    expect((await postHost('question-delivery', receipt)).status).toBe(200);
+    expect((await postHost('question-delivery', receipt)).status).toBe(409);
+    await link.stop();
+    link = createPhoneLink({ dataDir, port: 0, host: '127.0.0.1' });
+    started = await link.start();
+    expect((await history())[0]).toMatchObject({ status: 'answered', answers, questions: row.questions });
+    const payload = new URL(started.payload);
+    const newPair = await fetch(started.baseUrl + '/api/pair/claim', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ code: payload.searchParams.get('c'), secret: payload.searchParams.get('s'), deviceName: 'other' })
+    });
+    expect(newPair.status).toBe(200);
+    token = (await newPair.json()).token;
+    expect(await history()).toEqual([]);
+  });
+
+  it('已关闭问题可回看但不能再提交，送达失败时保留未确认状态', async () => {
+    const questions = [{ id: 'q', question: '选择？' }];
+    const controller = new AbortController();
+    const waiting = link.requestQuestion({ questions, signal: controller.signal });
+    const [row] = await history();
+    controller.abort();
+    expect(await waiting).toBeNull();
+    expect((await history())[0].status).toBe('closed');
+    expect(link.answerQuestion(row.requestId, [])).toBe(false);
+    const request = link.requestQuestion({ questions, confirmDelivery: true });
+    const id = link.messagesAfter(0).at(-1)!.requestId!;
+    expect(link.answerQuestion(id, [{ id: 'q', selected: ['A'] }])).toBe(true);
+    await request;
+    await postHost('question-delivery', { requestId: id, delivered: false });
+    expect((await history()).find((m: any) => m.requestId === id).status).toBe('unconfirmed');
+  });
 
   it('管理式审批只等待明确的手机决定，取消等待不产生审批决定', async () => {
     const cancellation = new AbortController();

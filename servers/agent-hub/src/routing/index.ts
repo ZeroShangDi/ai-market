@@ -8,6 +8,7 @@ export type ConversationMode = 'auto' | 'llm' | 'agent';
 export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 
 export interface Turn {
+  history?: import('../dialogue.js').CallHistory;
   kind: TurnKind;
   text: string;
   fromVoice: boolean;
@@ -80,7 +81,7 @@ export class LlmTextIntentRouter implements TextIntentRouter {
 
   async route(text: string): Promise<TextIntent> {
     const structural = loadConversationPlugin().ruleRoute(text);
-    if (structural.target !== 'direct') return structural;
+    if (structural.target !== 'direct' || structural.reason === 'no-tools') return structural;
     try {
       const raw = await this.llm.complete([
         {
