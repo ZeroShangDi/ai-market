@@ -38,14 +38,14 @@ class TurnVAD(SileroVADAnalyzer):
             # Do not close a pending turn during the onset of resumed speech.
             return VADState.SPEAKING
         if self.remaining is None:
-            # The user aggregator adds 500 ms in parallel with ASR. Allow more time
-            # for continuations when the local endpoint model is uncertain.
-            total = 1.2
+            # Keep one ASR segment across thinking pauses. Smart Turn can be
+            # confident mid-sentence, and VAD needs time to detect resumed speech.
+            total = 3.0
             if self.turn:
                 try:
                     _, metrics = await self.turn.analyze_end_of_turn()
                     if metrics and metrics.probability >= 0.85:
-                        total = 0.4
+                        total = 2.8
                 except Exception as error:
                     log.warning("turn_inference_failed type=%s", type(error).__name__)
                 finally:

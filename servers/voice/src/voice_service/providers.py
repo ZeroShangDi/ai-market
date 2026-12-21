@@ -78,6 +78,23 @@ class LocalWhisperSTT(SegmentedSTTService):
             yield ErrorFrame("语音识别失败，请再说一次")
 
 
+def compact_quiet_pcm(samples: np.ndarray) -> np.ndarray:
+    """Shorten only sustained near-silence in 16 kHz mono ASR input, after VAD."""
+    block = 320  # 20 ms
+    end = samples.size // block * block
+    if end < 40 * block:
+        return samples
+    quiet = np.max(np.abs(samples[:end].reshape(-1, block)), axis=1) < 0.002
+    edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+    parts, cursor = [], 0
+    for start, stop in edges.reshape(-1, 2):
+        if stop - start >= 40:
+            # Preserve 160 ms on both sides for soft onsets and consonants.
+            parts.append(samples[cursor:(start + 8) * block])
+            cursor = (stop - 8) * block
+    return np.concatenate([*parts, samples[cursor:]]) if parts else samples
+
+
 class LocalQwenASR(SegmentedSTTService):
     """Local MLX Qwen3-ASR; model files live under servers/voice/.models."""
 
@@ -98,7 +115,7 @@ class LocalQwenASR(SegmentedSTTService):
                 self.model = await asyncio.to_thread(load_model, self.model_path)
             samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
             result = await asyncio.to_thread(
-                self.model.generate, samples, language="Chinese", max_tokens=512, verbose=False
+                self.model.generate, compact_quiet_pcm(samples), language="Chinese", max_tokens=512, verbose=False
             )
             text = str(getattr(result, "text", "")).strip()
             if text:
@@ -239,8 +256,8 @@ class StreamingPCMService(TTSService):
             except Exception as error:
                 logging.getLogger(__name__).warning("local_tts_failed error_type=%s", type(error).__name__)
                 yield ErrorFrame("语音合成失败，可以继续对话")
-            finally:
-                yield TTSStoppedFrame(context_id=context_id)
+            # Closing or cancelling a generator must not enqueue a stale stop frame.
+            yield TTSStoppedFrame(context_id=context_id)
             return
         try:
             # Bound the whole utterance, including an upstream that keeps sending bad audio.
@@ -278,8 +295,8 @@ class StreamingPCMService(TTSService):
             status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
             logging.getLogger(__name__).warning('tts_failed error_type=%s status=%s', type(error).__name__, status)
             yield ErrorFrame("语音合成失败，可以继续对话")
-        finally:
-            yield TTSStoppedFrame(context_id=context_id)
+        # Closing or cancelling a generator must not enqueue a stale stop frame.
+        yield TTSStoppedFrame(context_id=context_id)
 
 _local_tts_model = None
 
