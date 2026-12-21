@@ -27,7 +27,7 @@ class Processor:
 class HubStreamTests(unittest.IsolatedAsyncioTestCase):
     async def run_stream(self, events, legacy=None):
         namespace = {'FrameProcessor': Processor, 'FrameDirection': SimpleNamespace(DOWNSTREAM=1), 'json': json, 'logging': logging}
-        for name in ['TranscriptionFrame', 'TextFrame', 'LLMFullResponseStartFrame', 'LLMFullResponseEndFrame']:
+        for name in ['LLMContextFrame', 'TextFrame', 'LLMFullResponseStartFrame', 'LLMFullResponseEndFrame']:
             namespace[name] = type(name, (Frame,), {})
         connection = SimpleNamespace(events=[], send_app_message=lambda event: connection.events.append(event))
         test = self
@@ -67,7 +67,9 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'HubDialogue')
         exec(compile(ast.Module(body=[cls], type_ignores=[]), 'pipeline.py', 'exec', flags=__future__.annotations.compiler_flag), namespace)
         processor = namespace['HubDialogue'](connection, 'http://hub', 'test', 'selected')
-        await processor.process_frame(namespace['TranscriptionFrame']('你好'), 1)
+        frame = namespace['LLMContextFrame']()
+        frame.context = SimpleNamespace(get_messages=lambda: [{'role':'user','content':'你好'}], set_messages=lambda rows: None)
+        await processor.process_frame(frame, 1)
         return processor.frames, connection.events
 
     async def test_stream_does_not_repeat_final_answer(self):

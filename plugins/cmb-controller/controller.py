@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import threading
+import tempfile
 import subprocess
 import time
 import uuid
@@ -31,6 +32,8 @@ from bridge.app.desktop import Desktop
 from bridge.app.lifecycle import read_record
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.codex.catalog import Catalog
+from bridge.clients.codex.desktop_runtime import hosted_endpoint
+from bridge.clients.codex.ipc import IPCError
 from bridge.clients.codex.app_server import CodexAppServer, AppServerError
 from bridge.clients.codex.cli_session import CliSessions, _local_cli
 
@@ -44,10 +47,96 @@ class CodexCliReadiness:
         self.last = None
         self.checked = 0
         self.worker = None
+        self.owned = None
+        self.directory = None
+        self.stopping = threading.Event()
+
+    def close(self):
+        self.stopping.set()
+        if self.worker:
+            self.worker.join(timeout=1)
+        self._stop_owned()
+
+    def _stop_owned(self):
+        process, self.owned = self.owned, None
+        if process is not None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        directory, self.directory = self.directory, None
+        if directory:
+            directory.cleanup()
+
+    @staticmethod
+    def _account_default(probe, account):
+        if account.get('type') != 'chatgpt':
+            return None
+        try:
+            config = probe.request('config/read', {'includeLayers': False}, timeout=5, replay_safe=True)['config']
+            model = config.get('model')
+            if not model or config.get('model_provider') not in (None, 'openai'):
+                return None
+            catalog = probe.request('model/list', {'limit': 100, 'includeHidden': True}, timeout=8, replay_safe=True)
+            rows = catalog['data']
+            if catalog.get('nextCursor') or any(model in (m.get('model'), m.get('id')) for m in rows):
+                return None
+            return next((m['model'] for m in rows if m.get('isDefault') and m.get('model')), None)
+        except (AppServerError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None  # An incomplete probe must never override a configured model.
+
+    def _try_local(self, cli, executable, key, model=None):
+        # The existing daemon may predate login. Do not stop it, copy credentials,
+        # or change a live client's transport. Verify the new process first.
+        if (sys.platform != 'darwin' or cli.alias or self.owned or self.stopping.is_set()
+                or cli.client.process or cli.joined):
+            return False
+        self.directory = tempfile.TemporaryDirectory(prefix='market-cli-', dir='/tmp')
+        endpoint = str(Path(self.directory.name) / 'cli.sock')
+        bound = False
+        try:
+            if self.stopping.is_set():
+                return False
+            self.owned = subprocess.Popen(
+                [executable, '-c', 'features.default_mode_request_user_input=true',
+                 *(['-c', 'model=' + json.dumps(model)] if model else []),
+                 'app-server', '--listen', 'unix://' + endpoint],
+                env={**os.environ, 'CODEX_HOME': str(cli.home)}, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 5
+            while not Path(endpoint).exists():
+                if self.stopping.is_set() or self.owned.poll() is not None or time.monotonic() >= deadline or self.stopping.wait(.1):
+                    return False
+            with closing(CodexAppServer(endpoint, cli=executable, client_name='ai-market-readiness')) as probe:
+                info = probe.connect()
+                cli._runtime_home(info)
+                response = probe.request('account/read', {'refreshToken': False}, timeout=5, replay_safe=True)
+                if not response.get('account'):
+                    return False
+                fallback = None if model else self._account_default(probe, response['account'])
+            if fallback:
+                # Only replace our own unbound process, before any thread is joined.
+                self._stop_owned()
+                bound = self._try_local(cli, executable, key, fallback)
+                return bound
+            with cli.client.connect_lock:
+                if self.stopping.is_set() or self.key != key or cli.client.process or cli.joined:
+                    return False
+                cli.client.socket_path = endpoint
+                cli.client.command = [executable, 'app-server', 'proxy', '--sock', endpoint]
+                bound = True
+            return True
+        finally:
+            if not bound:
+                self._stop_owned()
 
     def status(self, cli):
         if not isinstance(cli, CliSessions):
             return True, False, ''
+        if self.owned and self.owned.poll() is not None and not (self.worker and self.worker.is_alive()):
+            return False, False, '工作台的 Codex CLI 服务已退出，请重新打开工作台'
         try:
             socket = Path(cli.client.socket_path).stat()
         except FileNotFoundError:
@@ -71,6 +160,8 @@ class CodexCliReadiness:
                 probe.connect()
                 response = probe.request('account/read', {'refreshToken': False}, timeout=15, replay_safe=True)
             reason = '' if response.get('account') or response.get('requiresOpenaiAuth') is False else '共享服务未登录，请检查 Codex CLI'
+            if reason and self._try_local(cli, executable, key):
+                reason = ''
         except (OSError, AppServerError, ValueError) as error:
             message = str(error).lower()
             reason = ('Codex CLI 共享服务授权失败，请恢复共享服务'
@@ -79,16 +170,42 @@ class CodexCliReadiness:
             self.last, self.checked = reason, time.monotonic()
 
 
+def session_requests(detail, provider):
+    pending = detail.get('requests') or detail.get('session', {}).get('requests') or []
+    turns = detail.get('turns') or []
+    if provider != 'codex' or not turns:
+        return pending
+    # CMB also reconstructs optional async cards from completed history. A card
+    # from a previous turn must not block or answer on behalf of the current one.
+    latest = turns[-1].get('turnId') or turns[-1].get('id')
+    if not latest:
+        return pending
+    return [row for row in pending if row.get('method') != 'bridge/requestUserInputAsync'
+            or not str(row.get('id')).startswith('async:')
+            or str(row['id']).startswith(f'async:{latest}:')]
+
+
+def session_prompt(native, provider, surface, detail, sid):
+    if not native:
+        return None
+    if provider == 'claude' and surface == 'desktop':
+        session = detail.get('session') or {}
+        if (session.get('id') != sid or session.get('backend') not in ('code', 'cowork')
+                or native.get('tool') != 'AskUserQuestion' or native.get('needsInput') is not True):
+            return None
+    return mobile_prompt(native, provider)
+
+
 def mobile_prompt(request, provider):
     identifier = request.get('id')
     if not isinstance(identifier, (str, int)):
         return None
     result = {'id': str(identifier)}
-    params = (request.get('input') if provider == 'claude' else request.get('params')) or {}
+    params = (request.get('input') if provider in ('claude', 'deepseek') else request.get('params')) or {}
     if not isinstance(params, dict):
         return None
     method = request.get('method')
-    is_question = (provider == 'claude' and request.get('needsInput') is True or provider == 'codex'
+    is_question = (provider in ('claude', 'deepseek') and request.get('needsInput') is True or provider == 'codex'
                    and request.get('supported') and method in ('item/tool/requestUserInput', 'tool/requestUserInput', 'bridge/requestUserInputAsync'))
     if is_question:
         questions = []
@@ -136,6 +253,14 @@ def create_server(desktop, token):
 
     def snapshot(bridge, sessions):
         nonlocal claude_cli_ready
+        # A running native host does not imply this controller has joined it.
+        # Only attach to an existing verified host, never initialize or launch.
+        if sessions.enabled('codex') and bridge.desktop_connection_ready() is False:
+            try:
+                if hosted_endpoint(bridge.codex_home):
+                    bridge.ipc.connect(deadline=time.monotonic() + 2)
+            except (IPCError, OSError, ValueError, KeyError, TypeError):
+                pass  # Keep CMB's unavailable state and explicit recovery path.
         raw = sessions.clients(refresh=True)
         by_id = {row['id']: row for row in raw.get('clients', [])}
         claude_cli = sessions.adapters['claude'].cli.status()
@@ -176,7 +301,7 @@ def create_server(desktop, token):
                 checking = False
                 if provider == 'codex':
                     row = codex_local
-                    checking = row.get('connectionState') == 'connecting'
+                    checking = row.get('connectionState') == 'connecting' or row.get('reason') == '正在检查账号配置'
                 installed = bool(row.get('installed'))
                 configured = bool(row.get('configured'))
                 if provider == 'claude':
@@ -281,13 +406,13 @@ def create_server(desktop, token):
                             if bridge.store.get(sid).get('origin') != surface:
                                 raise ValueError('此请求不属于所选 Codex 入口')
                             detail = bridge.view(sid, background=True)
-                        elif provider == 'claude' and surface == 'cli' and sessions.adapters['claude'].cli.contains(sid):
+                        elif provider == 'deepseek' or (provider == 'claude' and sessions.adapters['claude'].cli.contains(sid) == (surface == 'cli')):
                             detail = sessions.call(provider, 'detail', sid)
                         else:
                             raise ValueError('请在原应用处理此请求')
-                        pending = detail.get('requests') or detail.get('session', {}).get('requests') or []
+                        pending = session_requests(detail, provider)
                         native = next((row for row in pending if str(row.get('id')) == body.get('requestId')), None)
-                        prompt = mobile_prompt(native, provider) if native else None
+                        prompt = session_prompt(native, provider, surface, detail, sid)
                         if not prompt:
                             raise ValueError('原会话中的请求已处理、过期或不支持在手机操作')
                         if prompt['kind'] == 'approval':
@@ -363,8 +488,9 @@ def create_server(desktop, token):
                         if action == 'create' and provider == 'claude':
                             if not body.get('firstMessage'):
                                 raise ValueError('Claude 新建会话需要首条消息')
-                        if action not in ('create', 'list') and surface == 'cli' and not sessions.adapters['claude'].cli.contains(request.get('sid')):
-                            raise ValueError('此会话不属于本机 Claude Code CLI')
+                        if (provider == 'claude' and action not in ('create', 'list')
+                                and sessions.adapters['claude'].cli.contains(request.get('sid')) != (surface == 'cli')):
+                            raise ValueError('此会话不属于所选 Claude 入口')
                         if action == 'send' and body.get('attachments'):
                             images, files = uploads.resolve(provider, request['sid'], body.pop('attachments'))
                             body['resolvedImages'] = images
@@ -401,9 +527,8 @@ def create_server(desktop, token):
                                      assistant_rows[-1] if assistant_rows else {})
                     messages = [{'id': row.get('id'), 'role': row.get('role', row.get('author', '')), 'text': row.get('text', '')} for row in native_messages]
                     fingerprint = str(turn_id) if turn_id else json.dumps([assistant.get('id'), assistant['text']], ensure_ascii=False) if assistant else ''
-                    pending = result.get('requests') or result.get('session', {}).get('requests') or []
-                    prompt = mobile_prompt(pending[0], provider) if pending and (
-                        provider == 'codex' or provider == 'claude' and surface == 'cli') else None
+                    pending = session_requests(result, provider)
+                    prompt = session_prompt(pending[0], provider, surface, result, request.get('sid')) if pending else None
                     input_reason = None
                     if provider == 'claude' and surface == 'cli':
                         if any(row.get('needsInput') is True for row in pending):
@@ -428,7 +553,12 @@ def create_server(desktop, token):
             self.end_headers()
             self.wfile.write(data)
 
-    return ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    class Server(ThreadingHTTPServer):
+        def server_close(self):
+            super().server_close()
+            codex_cli.close()
+
+    return Server(('127.0.0.1', 0), Handler)
 
 
 if __name__ == '__main__':
@@ -440,4 +570,5 @@ if __name__ == '__main__':
     try:
         server.serve_forever()
     finally:
+        server.server_close()
         desktop.close_local()

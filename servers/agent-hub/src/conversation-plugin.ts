@@ -6,13 +6,15 @@ import type { HandleAgentPrompt } from './agent-control.js';
 interface ConversationPlugin {
   hasLlmConfiguration(model: { url?: string; model?: string; key?: string; hasKey?: boolean }): boolean;
   normalizeMode(mode: unknown, hasLlm: boolean): ConversationMode;
+  promptSpeech(prompt: import('./agent-control.js').AgentPrompt): string;
   directPrompt: string;
+  voicePrompt: string;
   intentPrompt: string;
   ruleRoute(text: string): TextIntent;
   validateIntent(value: unknown): TextIntent;
   routeMode(mode: ConversationMode, turn: Turn, hasLlm: boolean, automatic: () => Promise<RouteDecision>): Promise<RouteDecision>;
   run(input: {
-    turn: { text: string; fromVoice: boolean; attachments: DialogueAttachment[] };
+    turn: { history?: import('./dialogue.js').CallHistory; text: string; fromVoice: boolean; attachments: DialogueAttachment[] };
     route: RouteDecision | null;
     mode?: ConversationMode;
     direct: DialogueBackend;
