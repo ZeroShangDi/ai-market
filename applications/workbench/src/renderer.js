@@ -15,7 +15,7 @@ const state = {
   voiceEnabled: true
 };
 
-const PAGES = { triggers: '触发器', agents: '连接管理', characters: '角色库', settings: '设置' };
+const PAGES = { chat: '聊天', triggers: '触发器', agents: '连接管理', characters: '角色库', settings: '设置' };
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -38,6 +38,8 @@ function toast(message) {
   toast.timer = setTimeout(() => { node.hidden = true; }, 2400);
 }
 
+window.chatToast = toast;
+
 function avatarHtml(agent, extra = '') {
   const icon = state.info?.agentIcons?.[agent.icon] || agent.icon || '';
   const initial = esc((agent.name || '?').slice(0, 1).toUpperCase());
@@ -47,13 +49,23 @@ function avatarHtml(agent, extra = '') {
   return `<span class="avatar ${esc(agent.id)} ${extra}">${initial}</span>`;
 }
 
-function renderAll() {
+function agentState(agent) {
+  return window.AgentPresentation.describe(agent, state.info);
+}
+
+function renderAll({ preserveSettings = false } = {}) {
   if (!state.info) return;
+  window.DesktopChatView.configure(state.info);
   renderRail();
   renderTopbar();
   renderServiceStrip();
-  renderPage();
+  if (!preserveSettings || state.page !== 'settings') renderPage();
   renderDiag();
+  const statusRows = $('[data-agent-status-id]');
+  if (statusRows) {
+    const agent = state.info.agents.find(item => item.id === statusRows.dataset.agentStatusId);
+    if (agent) statusRows.innerHTML = agentStatusRows(agent);
+  }
 }
 
 function renderRail() {
@@ -99,6 +111,9 @@ function renderServiceStrip() {
 
 function renderPage() {
   const pages = $('#pages');
+  pages.classList.toggle('chat-mode', state.page === 'chat');
+  if (state.page === 'chat') { window.DesktopChatView.mount(pages, state.info); pages.classList.remove('settings-mode'); return; }
+  window.DesktopChatView.unmount();
   if (state.page === 'agents') pages.innerHTML = agentsPage();
   else if (state.page === 'characters') pages.innerHTML = charactersPage();
   else if (state.page === 'triggers') renderTriggers(pages);
@@ -163,8 +178,8 @@ function updatePhone() {
 }
 
 function agentBadges(agent) {
-  const label = agent.connected ? '已连接' : agent.checking ? '检查中' : '未连接';
-  return `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${label}</span>`;
+  const view = agentState(agent);
+  return `<span class="state-pill ${view.tone}">${esc(view.label)}</span><span class="agent-runtime">${agent.installationKnown ? agent.installed ? '已安装' : '未安装' : '检测安装中'} · ${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</span>`;
 }
 
 function agentCard(agent) {
@@ -334,6 +349,7 @@ function settingsPage() {
         <div class="pref-row"><label for="s-model-url">API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
         <div class="pref-row"><label for="s-model-name">模型名称</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
         <div class="pref-row"><label for="s-model-key">API Key</label><input id="s-model-key" type="password" autocomplete="off" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
+        ${s.model.hasKey ? '<div class="pref-row"><button class="btn small ghost" data-act="clear-model">清除模型配置</button></div>' : ''}
       </div>
     </section>
     <section data-title="语音">
@@ -469,6 +485,16 @@ function closeQr() {
   clearInterval(state.qrTimer);
 }
 
+function agentStatusRows(agent) {
+  const view = agentState(agent);
+  return `<h3>状态</h3>
+    <div class="kv"><span>安装</span><b>${agent.installationKnown ? agent.installed ? '已安装' : '未安装' : '检查中'}</b></div>
+    <div class="kv"><span>运行</span><b>${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</b></div>
+    <div class="kv"><span>连接</span><div><b>${esc(view.label)}</b><span class="status-reason">${esc(view.detail)}</span></div></div>
+    <div class="kv"><span>发送</span><b>${view.canSend ? '可发送' : '不可发送'}</b></div>
+`;
+}
+
 /* ---------------- drawer ---------------- */
 
 function openDrawer(html) {
@@ -517,10 +543,7 @@ async function openAgentDrawer(id) {
       </select>
     </div>
 
-    <div class="drawer-section agent-status-rows">
-      <h3>状态</h3>
-      <div class="kv"><span>连接</span><div>${agentBadges(fresh)}${fresh.connected ? '' : `<span class="status-reason">${esc(fresh.installationKnown && !fresh.installed ? fresh.installHint : connector.detail || fresh.connectHint)}</span>`}</div></div>
-    </div>
+    <div class="drawer-section agent-status-rows" data-agent-status-id="${esc(fresh.id)}">${agentStatusRows(fresh)}</div>
 
     <div class="form-foot" style="margin-top:24px">
       <button class="btn ghost" data-act="drawer-close">取消</button>
@@ -729,6 +752,15 @@ const actions = {
     } finally { el.disabled = false; }
   },
   'drawer-close': closeDrawer,
+  'clear-model': async el => {
+    if (el.disabled) return;
+    el.disabled = true;
+    try {
+      state.info = await api.saveSettings({ clearModel: true });
+      renderAll();
+      toast('模型配置已清除');
+    } finally { el.disabled = false; }
+  },
   'save-settings': async () => {
     syncConversationModeOptions();
     const value = {
@@ -1033,16 +1065,19 @@ api.onInfoChanged((info) => {
   if (state.page === 'settings' && $('.preferences')) {
     renderRail();
     renderServiceStrip();
-  } else renderAll();
+  } else renderAll({ preserveSettings: true });
 });
 
 api.onLinkChanged((link) => {
   if (!state.info) return;
   const addressChanged = state.info.link.endpoint !== link.endpoint;
   state.info.link = link;
+  if (state.page === 'chat') renderAll({ preserveSettings: true });
+  else {
   renderRail();
   renderServiceStrip();
   updatePhone();
+  }
   if (link.paired) closeQr();
   else if (addressChanged && !$('#qr-modal').hidden) void openQr();
 });

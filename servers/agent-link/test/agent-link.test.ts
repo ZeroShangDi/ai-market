@@ -40,6 +40,77 @@ describe('agent-link', () => {
 
   const headers = () => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
 
+  it('新配对不能替原手机答题，过期审批拒绝迟到的允许操作', async () => {
+    const cancel = new AbortController();
+    const pending = link.requestQuestion({ agent: 'dsh', signal: cancel.signal, questions: [{ id: 'q', question: '测试' }] });
+    try {
+      const [row] = await history();
+      const payload = new URL(link.refresh().payload);
+      const response = await fetch(started.baseUrl + '/api/pair/claim', {
+        method: 'POST', headers: headers(), body: JSON.stringify({ code: payload.searchParams.get('c'), secret: payload.searchParams.get('s'), deviceName: 'next' })
+      });
+      expect(response.status).toBe(200);
+      token = (await response.json()).token;
+      const answer = await fetch(started.baseUrl + '/api/questions/answer', {
+        method: 'POST', headers: headers(), body: JSON.stringify({ id: row.requestId, answers: [{ id: 'q', selected: ['A'] }] })
+      });
+      expect(answer.status).toBe(404);
+    } finally {
+      cancel.abort();
+      await pending.catch(() => null);
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const decision = link.requestApproval({ agent: 'dsh', timeoutMs: 10000 });
+      vi.advanceTimersByTime(10001);
+      await expect(decision).resolves.toBe('deny');
+    } finally { vi.useRealTimers(); }
+    const approval = link.messagesAfter(0).find(m => m.type === 'approval')!;
+    const late = await fetch(started.baseUrl + '/api/approvals/decision', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ id: approval.approvalId, decision: 'allow' })
+    });
+    expect(late.status).toBe(404);
+  });
+
+  it('桌面独立待办保留Agent绑定和管理式答案校验，不要求手机配对', async () => {
+    await fetch(`${started.baseUrl}/api/unbind`, { method: 'POST', headers: headers() });
+    const hostHeaders = { Authorization: `Bearer ${started.hostToken}`, 'Content-Type': 'application/json' };
+    const request = (route: string, body?: unknown) => fetch(`${started.baseUrl}/api/desktop/${route}`, {
+      method: body === undefined ? 'GET' : 'POST', headers: hostHeaders,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+    await request('messages');
+    const cancellation = new AbortController();
+    const question = link.requestQuestion({ agent: 'dsh', signal: cancellation.signal, questions: [{ id: 'q', question: '测试问题', options: [{ label: 'A' }] }] });
+    const approval = link.requestApproval({ agent: 'dsh', signal: cancellation.signal });
+    try {
+      const page = await (await request('messages')).json();
+      const q = page.messages.find((m: any) => m.type === 'question');
+      const a = page.messages.find((m: any) => m.type === 'approval');
+      expect((await request('questions/answer', { id: q.requestId, agent: 'wrong', answers: [{ id: 'q', selected: ['A'] }] })).status).toBe(404);
+      expect((await request('questions/answer', { id: q.requestId, agent: 'dsh', answers: [] })).status).toBe(400);
+      expect((await request('approvals/decision', { id: a.approvalId, agent: 'wrong', decision: 'allow' })).status).toBe(404);
+      expect((await request('approvals/decision', { id: a.approvalId, agent: 'dsh', decision: 'invalid' })).status).toBe(400);
+      expect((await request('questions/answer', { id: q.requestId, agent: 'dsh', answers: [{ id: 'q', selected: ['A'] }] })).status).toBe(200);
+      expect((await request('approvals/decision', { id: a.approvalId, agent: 'dsh', decision: 'deny' })).status).toBe(200);
+      await expect(question).resolves.toEqual({ answers: [{ id: 'q', selected: ['A'] }] });
+      await expect(approval).resolves.toBe('deny');
+      const delivery = link.requestQuestion({ agent: 'dsh', signal: cancellation.signal, confirmDelivery: true,
+        questions: [{ id: 'receipt', question: '无配对送达确认' }] });
+      const latest = (await (await request('messages')).json()).messages.filter((m: any) => m.type === 'question').at(-1);
+      expect((await request('questions/answer', { id: latest.requestId, agent: 'dsh', answers: [{ id: 'receipt', selected: ['A'] }] })).status).toBe(200);
+      expect(await delivery).toMatchObject({ requestId: latest.requestId });
+      const receipt = await fetch(`${started.baseUrl}/api/host/question-delivery`, { method: 'POST', headers: hostHeaders,
+        body: JSON.stringify({ requestId: latest.requestId, delivered: true }) });
+      expect(receipt.status).toBe(200);
+      const confirmed = (await (await request('messages')).json()).messages.find((m: any) => m.requestId === latest.requestId && m.type === 'question');
+      expect(confirmed.status).toBe('answered');
+      expect((await request('questions/answer', { id: q.requestId, agent: 'dsh', answers: [{ id: 'q', selected: ['A'] }] })).status).toBe(404);
+    } finally {
+      cancellation.abort();
+      await Promise.allSettled([question, approval]);
+    }
+  });
 
   const postHost = (path: string, value: unknown) => fetch(started.baseUrl + '/api/host/' + path, {
     method: 'POST', headers: { ...headers(), Authorization: 'Bearer ' + started.hostToken }, body: JSON.stringify(value)

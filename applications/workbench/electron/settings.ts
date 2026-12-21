@@ -133,16 +133,23 @@ export function validateSettings(next: WorkbenchSettings): void {
   }
 }
 
-export function saveSettings(file: string, value: Partial<WorkbenchSettings>, previous: WorkbenchSettings): WorkbenchSettings {
+export function saveSettings(file: string, value: Partial<WorkbenchSettings> & { clearModel?: boolean }, previous: WorkbenchSettings): WorkbenchSettings {
   const next = merge(previous, value);
   // 空 Key 表示保留已保存的 Key
-  if (!value.model?.key?.trim()) next.model.key = previous.model.key;
+  if (value.clearModel === true) next.model = { url: '', model: '', key: '' };
+  else if (!value.model?.key?.trim()) next.model.key = previous.model.key;
   if (!value.cmb?.cookie) next.cmb.cookie = previous.cmb.cookie;
   if (!value.cmb?.csrf) next.cmb.csrf = previous.cmb.csrf;
   next.conversationMode = normalizeMode(next.conversationMode, hasLlmConfiguration(next.model));
   validateSettings(next);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 });
+  const fd = fs.openSync(file, 'w', 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, JSON.stringify(next, null, 2));
+  } finally {
+    fs.closeSync(fd);
+  }
   return next;
 }
 

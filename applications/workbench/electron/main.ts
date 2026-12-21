@@ -13,6 +13,7 @@ import { installedAgents, ensureWorkspaces, hubAgentConfig, listAgents } from '.
 import { characterActions, listCharacters, readCharacter, saveCharacter, seedCharacters } from './characters';
 import { connectorPrompt } from './plugins';
 import { startController } from './controller';
+import { DesktopChat } from './chat';
 let controller: Awaited<ReturnType<typeof startController>> | null = null;
 
 let window: BrowserWindow | null = null;
@@ -167,6 +168,8 @@ async function discoverAgents(): Promise<void> {
   const current = controller;
   if (!current) throw new Error(startFailure || '控制器正在启动');
   await current.call('scan');
+  // Recovery previews must inspect interrupted initialization without restarting clients.
+  if (process.env.WORKBENCH_SKIP_AUTO_CONNECT === '1') return;
   for (const agent of installedAgents(settings)) {
     if (agent.connected || !agent.autoConnect) continue;
     try { await current.call('enable', agent.entry, { enabled: true }); }
@@ -200,8 +203,11 @@ function agentViews() {
     return {
       ...agent,
       installed: client?.installed ?? agent.installed,
+      configured: Boolean(client?.configured),
       connected, checking: Boolean(client?.checking || !client),
+      running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
       connectHint: connected ? '' : detail,
+      runtime: runtime ? { state: runtime.state } : null,
       connector: { connected, detail }
     };
   });
@@ -429,6 +435,25 @@ app.whenReady().then(async () => {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('无效测试标识');
     return testRequest(`/api/host/agent-tests/${id}`);
   });
+  const chat = new DesktopChat(() => link);
+  const chatHandler = (name: string, handler: (input: any) => unknown) => ipcMain.handle(`workbench:chat:${name}`, (event, input) => {
+    if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('无效聊天窗口');
+    return handler(input);
+  });
+  chatHandler('history', () => chat.history());
+  chatHandler('status', () => chat.status());
+  chatHandler('send', input => chat.send(input));
+  chatHandler('prompt', input => chat.prompt(input));
+  chatHandler('upload', input => chat.upload(input));
+  chatHandler('file', id => chat.file(id));
+  chatHandler('voice', agent => chat.voice(agent));
+  chatHandler('save-file', async ({ id, name }) => {
+    const file = await chat.file(id);
+    const choice = await dialog.showSaveDialog(window!, { defaultPath: path.basename(String(name || '附件')) });
+    if (choice.canceled || !choice.filePath) return false;
+    await fs.promises.writeFile(choice.filePath, file.bytes);
+    return true;
+  });
   ipcMain.handle('workbench:info', () => info());
   ipcMain.handle('workbench:agents:refresh', async () => {
     await discoverAgents();
@@ -473,7 +498,7 @@ app.whenReady().then(async () => {
     const result = await dialog.showOpenDialog({ defaultPath: current, properties: ['openDirectory', 'createDirectory'] });
     return result.canceled ? null : result.filePaths[0];
   });
-  ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings>) => {
+  ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings> & { clearModel?: boolean }) => {
     settings = saveSettings(settingsFile, value, settings);
     try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
     ensureWorkspaces(settings);
