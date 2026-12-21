@@ -112,3 +112,27 @@ it('large receipt data is evicted while accepted request IDs still prevent repla
   expect(executions).toBe(1);
  } finally { await f.close(); }
 });
+
+it('rejects request IDs the phone cannot accept without journaling or dispatching', async () => {
+ const f = await fixture(true);
+ try {
+  expect((await f.post('cancel', null)).body).toEqual({ ok: false, error: 'INVALID_REQUEST' });
+  for (const requestId of ['contains spaces', 'x'.repeat(129), 123]) {
+   const execution = await f.post('execute', { ...f.command('shape'), requestId });
+   expect(execution.body.result).toEqual({
+    status: 'failed', verified: false, error: { code: 'INVALID_REQUEST' }
+   });
+   const cancellation = await f.post('cancel', { requestId });
+   expect(cancellation.status).toBe(200);
+   expect(cancellation.body).toEqual({ ok: false, error: 'INVALID_REQUEST' });
+  }
+  expect(f.dispatches()).toBe(0);
+  expect(fs.existsSync(path.join(f.dataDir, 'control-receipts.json'))).toBe(false);
+
+  const validId = 'request:part-1._';
+  expect((await f.post('cancel', { requestId: validId })).body).toEqual({ ok: false, error: 'REQUEST_NOT_FOUND' });
+  expect((await f.post('execute', f.command(validId))).body.result.status).toBe('completed');
+  expect((await f.post('cancel', { requestId: validId })).body).toMatchObject({ ok: true, settled: true });
+  expect(f.dispatches()).toBe(1);
+ } finally { await f.close(); }
+});

@@ -868,7 +868,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (req.method === 'POST' && url.pathname === '/api/host/control/execute') return json(res, 200, { ok: true, result: await control.execute(await readBody(req)) });
       if (req.method === 'POST' && url.pathname === '/api/host/control/cancel') {
         const body = await readBody(req);
-        return json(res, 200, control.cancel(String(body.requestId || '')));
+        return json(res, 200, control.cancel(body?.requestId));
       }
       return json(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
