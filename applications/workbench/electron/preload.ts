@@ -9,6 +9,11 @@ const api = {
   chatFile: (id: string) => ipcRenderer.invoke('workbench:chat:file', id),
   chatSaveFile: (input: unknown) => ipcRenderer.invoke('workbench:chat:save-file', input),
   chatVoice: (agent: string) => ipcRenderer.invoke('workbench:chat:voice', agent),
+  manageTrigger: (action:string,input:unknown) => ipcRenderer.invoke('triggers:manage',action,input),
+  triggers: () => ipcRenderer.invoke('triggers:list'),
+  createTrigger: (input: unknown) => ipcRenderer.invoke('triggers:create', input),
+  copyTriggerSecret: (id: string) => ipcRenderer.invoke('triggers:copy', id),
+  removeTrigger: (id: string) => ipcRenderer.invoke('triggers:remove', id),
   onInfoChanged: (listener: (state: unknown) => void) => {
     const handler = (_event: unknown, state: unknown) => listener(state);
     ipcRenderer.on('workbench:info-changed', handler);

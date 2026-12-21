@@ -15,7 +15,7 @@ const state = {
   voiceEnabled: true
 };
 
-const PAGES = { chat: '聊天', agents: '连接管理', characters: '角色库', settings: '设置' };
+const PAGES = { chat: '聊天', triggers: '触发器', agents: '连接管理', characters: '角色库', settings: '设置' };
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -116,6 +116,7 @@ function renderPage() {
   window.DesktopChatView.unmount();
   if (state.page === 'agents') pages.innerHTML = agentsPage();
   else if (state.page === 'characters') pages.innerHTML = charactersPage();
+  else if (state.page === 'triggers') renderTriggers(pages);
   else {
     pages.innerHTML = settingsPage();
     const sections = $$('.settings-grid section');
@@ -826,6 +827,166 @@ const actions = {
     toast('检测完成');
   }
 };
+
+function renderTriggers(pages) {
+  const agents = state.info.agents.filter(a => a.installed);
+  const signature = JSON.stringify(agents.map(a => [a.id, a.name, a.workspace]));
+  if ($('#trigger-list')?.dataset.agents === signature) return;
+  const draft = $('#trigger-name')?.value || '';
+  pages.innerHTML = `
+    <section class="trigger-layout">
+      <div class="card-block">
+        <div class="field"><label for="trigger-name">名称</label>
+          <input id="trigger-name" maxlength="60" placeholder="例如，企微助手"></div>
+        <div class="field"><label for="trigger-agent">Agent</label>
+          <select id="trigger-agent">${agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option>暂无已安装的 Agent</option>'}</select></div>
+        <div class="field"><label for="trigger-dir">工作目录</label>
+          <div class="row"><input id="trigger-dir" readonly value="${esc(agents[0]?.workspace)}">
+          <button class="btn ghost" data-act="trigger-dir">选择目录</button></div></div>
+        <div class="field"><label for="trigger-kind">接入方式</label>
+          <select id="trigger-kind"><option value="ws">通用 WebSocket</option></select></div>
+        <div id="channel-fields"></div>
+        <button id="channel-test" hidden class="btn ghost" data-act="trigger-test">测试连接</button>
+        <button class="btn primary" data-act="trigger-create" ${agents.length ? '' : 'disabled'}>创建触发器</button>
+      </div>
+      <div id="trigger-list"></div>
+    </section>`;
+  $('#trigger-list').dataset.agents = signature;
+  $('#trigger-name').value = draft;
+  $('#trigger-agent').onchange = event => {
+    $('#trigger-dir').value = agents.find(a => a.id === event.target.value)?.workspace || '';
+  };
+  refreshTriggers().catch(error => toast(error.message));
+}
+
+function triggerStatus(item) {
+  const task = item.waiting ? '等待答复' : item.running ? '执行中' : '空闲';
+  return [item.online ? 'Agent 在线' : 'Agent 离线', item.enabled===false?'已停用':item.channel ? '渠道 '+item.channel+' · WS '+(item.connected?'已连接':'未连接') : item.connected + ' 个连接', task, '排队 ' + item.pending].join(' · ');
+}
+
+setInterval(async () => {
+  const list = $('#trigger-list');
+  if (!list || document.hidden) return;
+  try {
+    const { items } = await api.triggers();
+    for (const item of items) {
+      const node = list.querySelector('[data-trigger-status="' + item.id + '"]');
+      if (node) node.textContent = triggerStatus(item);
+    }
+  } catch { /* Refresh on next tick. */ }
+}, 2500);
+
+function integrationFields(plugin, edit=false) {
+  return (plugin?.fields||[]).map(f=>`<label class="field">${esc(f.label)}
+    <input data-config="${esc(f.key)}" type="${f.private?'password':'text'}" autocomplete="off"
+      maxlength="2048" placeholder="${edit?'留空保留原值':'请输入 '+esc(f.label)}"></label>`).join('');
+}
+
+function channelValues(root) {
+  return Object.fromEntries($$('[data-config]',root).map(el=>[el.dataset.config,el.value.trim()]));
+}
+
+function initChannelForm(catalog) {
+  const select=$('#trigger-kind');
+  if (!select || select.dataset.ready) return;
+  select.dataset.ready='1';
+  for(const p of catalog)select.add(new Option(p.label,p.id));
+  select.onchange=()=>{
+    $('#channel-fields').innerHTML=integrationFields(catalog.find(p=>p.id===select.value));
+    $('#channel-test').hidden=select.value==='ws';
+  };
+}
+
+function channelControls(item,plugin) {
+  const btn=(action,label)=>`<button class="btn small" data-act="trigger-manage" data-op="${action}" data-id="${esc(item.id)}">${label}</button>`;
+  return `<div class="trigger-row">
+    ${item.kind!=='ws'?'':`<code>${esc(item.id)}</code><button class="btn small" data-act="trigger-copy">复制 ID</button>
+    <button class="btn small" data-act="trigger-secret" data-id="${esc(item.id)}">复制密钥</button>`}
+    ${item.enabled===false?btn('enable','启用'):btn('disable','停用')}
+    ${plugin?(item.enabled===false?btn('settings','修改配置'):btn('restart','重新连接')):''}
+    ${btn('logs','日志')}
+    <button class="btn small" data-act="trigger-remove" data-id="${esc(item.id)}">删除</button>
+  </div>
+  <div class="channel-editor" hidden>${integrationFields(plugin,true)}${btn('edit','验证并保存')}</div>
+  <pre class="channel-log" hidden></pre>`;
+}
+
+async function refreshTriggers() {
+  const list = $('#trigger-list');
+  const { url, items, catalog=[] } = await api.triggers();
+  if (!list?.isConnected) return;
+  initChannelForm(catalog);
+  list.innerHTML = `
+    <div class="trigger-row"><code>${esc(url || 'WS 未监听，请检查 34210 端口并重启工作台')}</code>
+      ${url ? '<button class="btn small" data-act="trigger-copy">复制地址</button>' : ''}</div>
+    ${items.map(item => {
+      const plugin=catalog.find(p=>p.id===item.kind);
+      return `<article class="card-block">
+        <h3>${esc(item.name)} · ${esc(state.info.agents.find(a => a.id === item.agentId)?.name || item.agentId)}</h3>
+        <div class="desc">${esc(plugin?.label||'通用 WebSocket')} · ${esc(item.workspace)}</div>
+        <div class="desc" data-trigger-status="${esc(item.id)}">${esc(triggerStatus(item))}</div>
+        ${channelControls(item,plugin)}
+      </article>`;
+    }).join('') || '<div class="muted">暂无触发器</div>'}`;
+}
+
+Object.assign(actions,{
+  'trigger-test':async button=>{
+    button.disabled=true;
+    try {
+      await api.manageTrigger('check',{kind:$('#trigger-kind').value,values:channelValues($('#channel-fields'))});
+      toast('连接验证通过');
+    } finally {button.disabled=false;}
+  },
+  'trigger-manage':async button=>{
+    const {id,op}=button.dataset;
+    const article=button.closest('article');
+    const editor=$('.channel-editor',article);
+    if(op==='settings'){editor.hidden=!editor.hidden;return;}
+    button.disabled=true;
+    try{
+      const result=await api.manageTrigger(op,{id,values:channelValues(editor)});
+      if(op==='logs'){
+        const log=$('.channel-log',article);
+        log.hidden=!log.hidden;
+        log.textContent=result.map(x=>[new Date(x.at).toLocaleString(),x.event,x.ref,x.code].filter(Boolean).join('  ')).join('\n')||'暂无日志';
+        return;
+      }
+      await refreshTriggers();
+      if(op==='edit')toast('配置已保存，可启用渠道');
+    } finally {button.disabled=false;}
+  }
+});
+Object.assign(actions, {
+  'trigger-dir': async () => {
+    const input = $('#trigger-dir');
+    const selected = await api.selectDirectory(input.value);
+    if (selected) input.value = selected;
+  },
+  'trigger-create': async button => {
+    button.disabled = true;
+    const name = $('#trigger-name');
+    try {
+      await api.createTrigger({ kind: $('#trigger-kind').value, values:channelValues($('#channel-fields')), name: name.value, agentId: $('#trigger-agent').value, workspace: $('#trigger-dir').value });
+      name.value = '';
+      $('#channel-fields').querySelectorAll('input').forEach(el=>el.value='');
+      await refreshTriggers();
+    } finally { button.disabled = false; }
+  },
+  'trigger-copy': async button => {
+    await navigator.clipboard.writeText(button.parentNode.querySelector('code').textContent);
+    toast('已复制');
+  },
+  'trigger-secret': async button => {
+    await api.copyTriggerSecret(button.dataset.id);
+    toast('密钥已复制，请妥善保管');
+  },
+  'trigger-remove': async button => {
+    if (!confirm('删除触发器并断开连接？已提交给 Agent 的任务可能继续执行。')) return;
+    await api.removeTrigger(button.dataset.id);
+    await refreshTriggers();
+  }
+});
 
 /* fix open-models */
 actions['open-models'] = async () => {

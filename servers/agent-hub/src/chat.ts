@@ -8,11 +8,9 @@ import { loadConversationPlugin } from './conversation-plugin.js';
 import { cleanForSpeech } from './skills.js';
 import { AgentControlError } from './agent-control.js';
 
-const DEFAULT_MEDIA_TEXT: Record<string, string> = {
-  image: '用户发来一张图片，请查看附件。',
-  audio: '用户发来一段语音，请查看附件。',
-  file: '用户发来一个文件，请查看附件。'
-};
+import { collectOutputs } from './outputs.js';
+import { runMessage } from './routing/index.js';
+import { prepareMedia } from './media.js';
 
 interface ActivityLease {
   count: number;
@@ -24,6 +22,12 @@ interface ActivityLease {
 export class ChatService {
   private link: AgentLinkClient | null = null;
   private readonly lifetime = new AbortController();
+  private readonly turns = new Map<string, { agent: string; signal: AbortSignal }>();
+  async stopTurn(agent: string, id: string) {
+    const turn = this.turns.get(id);
+    if (!turn || turn.agent !== agent || !this.agents.has(agent)) return false;
+    return await this.agents.get(agent).agent?.stopTurn?.(turn.signal) || false;
+  }
   private readonly activity = new Map<string, ActivityLease>();
 
   constructor(
@@ -61,6 +65,7 @@ export class ChatService {
       let acknowledge!: (value: string) => void;
       const receipt = new Promise<string>(resolve => { acknowledge = resolve; });
       const work = plugin.run({
+        liveCall: true,
         turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
         signal: this.lifetime.signal,
         notify: async value => {
@@ -111,6 +116,7 @@ export class ChatService {
 
   async handle(message: IncomingMessage): Promise<void> {
     if (message.direction !== 'in') return;
+    this.turns.set(message.id, { agent: message.agent || '', signal: AbortSignal.any([this.lifetime.signal]) });
     const key = message.agent || '';
     let current: ActivityLease | undefined;
     const publish = (lease: ActivityLease, state: 'thinking' | 'idle') => {
@@ -133,6 +139,7 @@ export class ChatService {
       });
     }
     finally {
+      this.turns.delete(message.id);
       if (current && --current.count === 0) {
         clearInterval(current.timer);
         await publish(current, 'idle');
@@ -161,24 +168,17 @@ export class ChatService {
         return;
       }
     }
-    if (type === 'audio' && attachments.length && !this.transcriber) {
-      await this.reply('语音识别服务未配置，请在电脑端配置语音服务或改用文字。', undefined, message.agent);
+    let media;
+    try { media = await prepareMedia(type, text, attachments, this.transcriber); }
+    catch (error) {
+      await this.reply((error as Error).message, undefined, message.agent);
       return;
     }
-    let finalText = text;
-    if (type === 'audio' && attachments.length && this.transcriber) {
-      try {
-        finalText = await this.transcriber.transcribe(attachments[0].buffer, attachments[0].mime);
-        attachments = [];
-      } catch (error) {
-        await this.reply(`语音转写失败：${(error as Error).message.slice(0, 100)}`, undefined, message.agent);
-        return;
-      }
-    }
-    if (!finalText && !attachments.length) return;
+    attachments = media.attachments;
+    if (!media.text && !attachments.length) return;
     const turn = {
       kind: (type === 'audio' ? 'voice' : type) as TurnKind,
-      text: finalText || DEFAULT_MEDIA_TEXT[type] || '',
+      text: media.text,
       fromVoice: type === 'audio',
       attachments: attachments.length ? message.attachments || [] : []
     };
@@ -193,10 +193,9 @@ export class ChatService {
       await startActivity();
     };
     try {
-      const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
-      const result = await loadConversationPlugin().run({
-        turn: { text: turn.text, fromVoice: turn.fromVoice, attachments }, route, mode: this.mode,
-        direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.lifetime.signal,
+      const { result, route, started } = await runMessage(this.router, {
+        turn: { ...turn, attachments }, mode: this.mode,
+        direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
         onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
         notify: (text) => {
           handedOff = true;
@@ -208,6 +207,16 @@ export class ChatService {
       if (handedOff) Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
       else await this.reply(result.text, source, entry.id);
+      if (result.target === 'agent' && route?.target !== 'read') {
+        for (const output of collectOutputs(entry.workspace, result.text, started)) {
+          try {
+            const attachment = await this.link!.upload(output.buffer, output.name, output.mime);
+            await this.link!.send('', [attachment.id], source, entry.id);
+          } catch {
+            await this.reply('有附件未能送达，请在原会话查看。', source, entry.id);
+          }
+        }
+      }
     } catch (error) {
       this.lifetime.signal.throwIfAborted();
       const detail = (error as Error).message.slice(0, 120);

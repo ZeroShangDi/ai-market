@@ -20,14 +20,14 @@ test('saved optional LLM takes effect through actual local protocol; clear remov
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { await Promise.allSettled([hub?.stop(), link?.stop()]); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); fs.rmSync(root, { recursive: true, force: true }); });
   const settingsFile = path.join(root, 'settings.json');
-  const saved = saveSettings(settingsFile, { model: { url: `http://127.0.0.1:${server.address().port}/v1`, model: 'fixture', key: 'fixture-only-key' } }, defaultSettings());
+  const saved = saveSettings(settingsFile, { conversationMode: 'auto', model: { url: `http://127.0.0.1:${server.address().port}/v1`, model: 'fixture', key: 'fixture-only-key' } }, defaultSettings());
   assert.equal(JSON.stringify(publicSettings(saved)).includes('fixture-only-key'), false);
   link = startAgentLink(repo, undefined, { port: 0, dataDir: path.join(root, 'link'), agents: [{ id: 'fixture', name: 'Fixture', icon: '' }] }); await link.ready;
   assert.equal(link.state.status, 'running');
-  async function start(model) {
+  async function start({ model, conversationMode }) {
     const previous = Object.fromEntries(['HUB_LLM_URL', 'HUB_LLM_MODEL', 'HUB_LLM_API_KEY'].map(k => [k, process.env[k]]));
     for (const key of Object.keys(previous)) delete process.env[key];
-    try { hub = startHub(repo, link, model, undefined, { port: 0, dataDir: path.join(root, 'hub'), agents: [{ id: 'fixture', name: 'Fixture', kind: 'llm' }] }); }
+    try { hub = startHub(repo, link, model, undefined, { conversationMode, port: 0, dataDir: path.join(root, 'hub'), agents: [{ id: 'fixture', name: 'Fixture', kind: 'llm' }] }); }
     finally { for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     for (let i = 0; i < 100 && hub.state.status === 'starting'; i++) await delay(30);
     assert.equal(hub.state.status, 'running', hub.state.detail);
@@ -43,10 +43,12 @@ test('saved optional LLM takes effect through actual local protocol; clear remov
     }
     assert.fail('local protocol response missing');
   }
-  await start(saved.model); await send('configured', 'LOCAL-PROTOCOL-OK');
+  assert.equal(saved.conversationMode, 'auto');
+  await start(saved); await send('configured', 'LOCAL-PROTOCOL-OK');
   assert.ok(requests.some(r => r.auth === 'Bearer fixture-only-key' && r.model === 'fixture'));
   await hub.stop();
   const cleared = saveSettings(settingsFile, { clearModel: true }, saved), count = requests.length;
-  await start(cleared.model); await send('cleared', '快速模型');
+  assert.equal(cleared.conversationMode, 'agent');
+  await start(cleared); await send('cleared', '桌面 Agent 尚未就绪');
   assert.equal(requests.length, count);
 });

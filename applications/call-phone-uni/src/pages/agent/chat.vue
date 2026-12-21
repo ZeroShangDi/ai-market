@@ -10,7 +10,7 @@
         <view class="peer">
           <ChatAvatar :name="peer.name" :color="peer.color" :src="peer.avatar" :fallback-src="peer.fallbackAvatar" :size="34" :radius="10" />
           <view class="peer-copy">
-            <view class="peer-title"><text class="peer-name">{{ peer.name }}</text><text v-if="thinking" class="thinking" aria-live="polite">思考中…</text></view>
+            <view class="peer-title"><text class="peer-name">{{ peer.name }}</text><text v-if="queuedTurn" class="thinking">已排队</text><text v-else-if="thinking" class="thinking" aria-live="polite">思考中…</text></view>
             <view class="peer-meta">
               <view class="dot" :class="peer.status" />
               <text>{{ peer.typeLabel }} · {{ statusText(peer.status) }}</text>
@@ -27,6 +27,7 @@
         </view>
 
         <view class="actions">
+          <view v-if="runningTurn || queuedTurn" class="action" role="button" :aria-label="runningTurn ? '停止当前任务' : '取消首条排队消息'" @tap="stopTurn">■</view>
           <view v-if="remote" class="action" role="button" aria-label="语音通话" @tap="startCall">
             <ChatIcon name="phone" :size="20" color="#1a1f2e" />
           </view>
@@ -149,6 +150,7 @@ import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { originText, statusText, type AgentStatus, type ChatMessage as ChatMessageItem, type MessageOrigin } from '@/types/chat';
 import {
+  cancelTurn,
   fileUrl,
   uploadAttachment,
   AgentLinkError,
@@ -220,6 +222,19 @@ const recording = ref(false);
 const recordSeconds = ref(0);
 const holding = ref(false);
 const menuVisible = ref(false);
+const runningTurn = ref('');
+const queuedTurn = ref('');
+async function stopTurn() {
+  const target = runningTurn.value || queuedTurn.value;
+  if (!remote.value || !target) return;
+  try {
+    await cancelTurn(remote.value, target);
+    uni.showToast({ title: '已请求停止', icon: 'none' });
+  } catch {
+    uni.showToast({ title: '未确认停止，请检查原会话', icon: 'none' });
+  }
+  void refreshStatus();
+}
 const thinking = ref(false);
 
 const STATUS_INTERVAL = 10000;
@@ -354,12 +369,21 @@ async function refreshStatus() {
   statusBusy = true;
   try {
     const status = await fetchLinkStatus(binding);
+
     if (remote.value?.agentId !== binding.agentId || remote.value?.baseUrl !== binding.baseUrl) return;
+    runningTurn.value = status.channel?.running || '';
+    queuedTurn.value = status.channel?.queuedId || '';
+    if (!remoteReady) void loadRemote();
     const agent = status.agents?.find(item => item.id === binding.agentId);
     const available = !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
     peer.value.status = available ? bindingConnection(binding) : 'offline';
     if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
       const page = await fetchMessages(binding, 0);
+      for (const row of page.messages) {
+        if (row.direction !== 'in' || !row.clientId) continue;
+        const pending = messages.value.find(item => item.id === 'pending:' + row.clientId);
+        if (pending) pending.id = row.id;
+      }
       applyReadReceipts(messages.value, page.messages);
     }
     thinking.value = available && isThinking(status.activityByAgent?.[binding.agentId]);
@@ -373,11 +397,13 @@ async function refreshStatus() {
   } catch {
     peer.value.status = 'offline';
     peer.value.avatar = agentAvatar(binding, false);
+    runningTurn.value = '';
+    queuedTurn.value = '';
     thinking.value = false;
   } finally {
     statusBusy = false;
     clearTimeout(activityTimer);
-    if (thinking.value && remoteVisible) activityTimer = setTimeout(() => void refreshStatus(), 2000);
+    if ((thinking.value || runningTurn.value) && remoteVisible) activityTimer = setTimeout(() => void refreshStatus(), 2000);
   }
 }
 
@@ -598,9 +624,11 @@ async function sendText() {
       activityTimer = setTimeout(() => void refreshStatus(), 400);
       updateBinding(binding.agentId, { lastMessage: text, lastAt: Date.now() }, binding.baseUrl);
       peer.value.status = bindingConnection(binding);
-    } catch {
+    } catch (error) {
       peer.value.status = 'offline';
-      uni.showToast({ title: '发送失败，请检查局域网连接', icon: 'none' });
+      const uncertain = error instanceof AgentLinkError && error.code === 'OUTCOME_UNKNOWN';
+      if (!uncertain && !draft.value) draft.value = text;
+      uni.showToast({ title: uncertain ? '发送结果未知，请先核对会话' : '发送失败，请检查连接', icon: 'none' });
     }
     return;
   }

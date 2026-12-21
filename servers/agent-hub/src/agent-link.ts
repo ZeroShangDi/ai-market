@@ -16,6 +16,7 @@ export interface IncomingMessage {
   text: string;
   type?: 'text' | 'image' | 'audio' | 'file' | string;
   attachments?: IncomingAttachment[];
+  channelTurn?: boolean;
   clientId?: string | null;
   at: number;
   source?: ReplySource;
@@ -106,7 +107,15 @@ export class AgentLinkClient {
     task = Promise.resolve().then(() => this.onMessage(message)).catch(error => {
       interrupted = this.stopped;
       this.log('error', `message handler failed: ${(error as Error).message}`);
-    }).finally(() => {
+    }).finally(async () => {
+      if (message.channelTurn && !interrupted) {
+        try {
+          await fetch(this.baseUrl + '/api/host/turn-done', {
+            method: 'POST', headers: { Authorization: 'Bearer ' + this.hostToken, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agent: message.agent, id: message.id }), signal: AbortSignal.timeout(3000)
+          });
+        } catch { /* An uncertain operation must never be submitted again. */ }
+      }
       this.tasks.delete(task);
       if (!interrupted) {
         this.accepted.delete(message.id);

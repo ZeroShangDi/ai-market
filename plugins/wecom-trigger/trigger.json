@@ -1,0 +1,9 @@
+{
+  "id": "wecom",
+  "label": "企业微信智能机器人",
+  "identity": "botId",
+  "fields": [
+    { "key": "botId", "label": "Bot ID" },
+    { "key": "secret", "label": "Secret", "private": true }
+  ]
+}

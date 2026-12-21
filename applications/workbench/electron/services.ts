@@ -77,6 +77,7 @@ export function startAgentLink(
   repoRoot: string,
   voice?: { url?: string; token?: string; localPort?: number },
   options: {
+    stopToken?: string;
     dataDir?: string;
     port?: number;
     publicUrl?: string;
@@ -114,6 +115,7 @@ export function startAgentLink(
   const publicArgs = options.publicUrl ? ['--public-url', options.publicUrl] : [];
   const nameArgs = options.desktopName ? ['--desktop-name', options.desktopName] : [];
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
   if (options.agents) { delete env.AGENT_LINK_AGENTS; delete env.HUB_AGENTS; }
   child = spawn(process.execPath, [entry, '--port', String(linkPort), '--host-token', token, ...dataArgs, ...agentArgs, ...publicArgs, ...nameArgs, ...voiceArgs], {
     env,
@@ -303,6 +305,7 @@ export function startHub(
   model?: ModelSettings,
   voice?: { url?: string; token?: string },
   options: {
+    stopToken?: string;
     port?: number;
     token?: string;
     dataDir?: string;
@@ -329,6 +332,7 @@ export function startHub(
   }
 
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
   if (link?.state.status === 'running' && link.state.endpoint) {
     env.AGENT_LINK_URL = link.localEndpoint;
     env.AGENT_LINK_HOST_TOKEN = link.token;

@@ -1,10 +1,12 @@
+import { Integrations } from './integrations';
+import { startTriggers } from './triggers';
 import path from 'node:path';
 import fs from 'node:fs';
 import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
+import { safeStorage, clipboard, app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
 import { startAgentLink, startHub, startVoice, type HubHandle, type LinkHandle, type VoiceHandle } from './services';
 import { loadSettings, publicSettings, saveSettings, type WorkbenchSettings } from './settings';
 import { installedAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
@@ -28,7 +30,6 @@ let currentHubToken = '';
 
 // Preserve the existing settings and pairing directory across the display-name change.
 const dataDirectory = app.getPath('userData');
-app.setName('统子哥');
 app.setPath('userData', dataDirectory);
 
 const ROOT = path.resolve(__dirname, '..');
@@ -114,6 +115,7 @@ async function startAll(): Promise<void> {
     const hubToken = randomBytes(24).toString('base64url');
     currentHubToken = hubToken;
     const hubPort = 34200;
+    const stopToken = randomBytes(32).toString('base64url');
     if (settings.voice.enabled && process.env.WORKBENCH_SKIP_VOICE !== '1') {
       voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken, settings: settings.voice, publicUrl: voicePublicUrl });
     }
@@ -130,6 +132,7 @@ async function startAll(): Promise<void> {
             window.webContents.send('workbench:info-changed', info());
           }
         },
+        stopToken,
         port: settings.network.port,
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
@@ -146,6 +149,7 @@ async function startAll(): Promise<void> {
       settings.model,
       { url: voicePublicUrl, token: voice?.token },
       {
+        stopToken,
         port: hubPort,
         token: hubToken,
         dataDir: process.env.WORKBENCH_HUB_DATA_DIR || undefined,
@@ -335,11 +339,76 @@ function createTray() {
 }
 
 app.whenReady().then(async () => {
+  // Electron caches the macOS keychain service on first use. Initialize it
+  // under the original package identity before changing the display name.
+  if (process.platform === 'darwin') safeStorage.isEncryptionAvailable();
+  app.setName('统子哥');
   app.setAppUserModelId('com.aimarket.workbench');
   repoRoot = path.resolve(ROOT, '..', '..');
   settingsFile = path.join(app.getPath('userData'), 'settings.json');
   settings = loadSettings(settingsFile);
   try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
+  const triggerRoot = path.join(path.dirname(settingsFile), 'triggers');
+  try {
+    const manager = new Integrations(triggerRoot,path.join(repoRoot,'plugins'),safeStorage);
+    app.once('before-quit',()=>manager.close());
+    const triggers = await startTriggers(triggerRoot, id => installedAgents(settings).some(a => a.id === id),
+      async (binding, text, onAccepted, context) => {
+        const agent = installedAgents(settings).find(a => a.id === binding.agentId);
+        if (!controller || !agent?.connected) throw Object.assign(new Error(), { code: 'UNAVAILABLE' });
+        // Load the same built adapter as Agent Hub, keeping the controller token in the main process.
+        const { ControllerDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/adapters/controller.js'));
+        const dialogue = new ControllerDialogue({
+          endpoint: controller.endpoint, token: controller.token, provider: agent.entry,
+          createRequiresMessage: agent.createRequiresMessage, workspace: binding.workspace,
+          sessionFile: path.join(triggerRoot, binding.id + '.json')
+        });
+        const { runMessage, configuredRouter, configuredDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/routing/index.js'));
+        const { UnconfiguredDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/dialogue.js'));
+        const router = configuredRouter(settings.model);
+        const direct = configuredDialogue(settings.model) || new UnconfiguredDialogue();
+        const { collectOutputs } = require(path.join(repoRoot, 'servers/agent-hub/dist/outputs.js'));
+        const { cleanForSpeech } = require(path.join(repoRoot, 'servers/agent-hub/dist/skills.js'));
+        const { prepareMedia } = require(path.join(repoRoot, 'servers/agent-hub/dist/media.js'));
+        const { createVoiceTranscriber } = require(path.join(repoRoot, 'servers/agent-hub/dist/voice.js'));
+        const transcriber = voice?.state.status === 'running' && ['audio', 'voiceText'].includes(context.kind || '')
+          ? createVoiceTranscriber(resolveVoicePublicUrl(), voice.token) : null;
+        const turn = await prepareMedia(context.kind, text, context.files, transcriber);
+        context.setStop(() => dialogue.stopTurn(context.signal));
+        let accepted = false;
+        const { started, result, route } = await runMessage(router, {
+          turn: { ...turn, kind: turn.fromVoice ? 'voice' : context.kind || 'text' },
+          mode: settings.conversationMode, direct, agent: dialogue,
+          notify: async (text: string) => context.notify(text),
+          signal: context.signal, onPrompt: context.onPrompt,
+          onAccepted: async () => { if (!accepted) onAccepted(); accepted = true; }
+        });
+        if (result.target === 'agent' && route?.target !== 'read') for (const file of collectOutputs(binding.workspace, result.text, started)) {
+          context.addOutput(file.buffer, file.name, file.mime);
+        }
+        if (transcriber && turn.fromVoice) {
+          try {
+            const speech = cleanForSpeech(result.text);
+            if (speech && speech.length <= 180) {
+              const audio = await transcriber.synthesize(speech);
+              if (audio.length <= 8 * 1024 * 1024) context.addOutput(audio, 'reply.wav', 'audio/wav');
+            }
+          } catch { /* Preserve the complete text when local TTS is unavailable. */ }
+        }
+        return result.text;
+      }, 34210, id => Boolean(controller && !controller.snapshot().error && installedAgents(settings).some(a => a.id === id && a.connected)), manager);
+    ipcMain.handle('triggers:list', triggers.list);
+    ipcMain.handle('triggers:create', (_, input) => triggers.manage('create',input));
+    ipcMain.handle('triggers:manage', (_, action, input) => triggers.manage(action,input));
+    ipcMain.handle('triggers:copy', (_, id) => {
+      const secret = triggers.secret(id);
+      if (!secret) throw new Error('触发器不存在');
+      clipboard.writeText(secret);
+    });
+    ipcMain.handle('triggers:remove', (_, id) => triggers.remove(id));
+  } catch {
+    ipcMain.handle('triggers:list', () => { throw new Error('无法读取触发器配置'); });
+  }
   seedCharacters(repoRoot);
   ensureWorkspaces(settings);
   void startAll().catch(() => { /* Show startup failure in Agent state. */ });

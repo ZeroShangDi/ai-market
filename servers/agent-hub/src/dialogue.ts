@@ -24,6 +24,7 @@ export interface DialogueMeta {
 
 export interface DialogueBackend {
   readonly name: string;
+  stopTurn?(signal: AbortSignal): Promise<boolean>;
   reply(text: string, attachments?: DialogueAttachment[], meta?: DialogueMeta): Promise<string>;
   read?(query: 'status' | 'history'): Promise<unknown>;
   summarize?(text: string, prompt: string, signal?: AbortSignal): Promise<string>;

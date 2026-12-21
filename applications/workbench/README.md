@@ -14,8 +14,11 @@ assets/               图标
 ## 运行
 
 ```sh
+# 从仓库根目录开始，先构建通信与会话模块
+(cd servers/agent-link && npm ci && npm run build)
+(cd servers/agent-hub && npm ci && npm run build)
 cd applications/workbench
-npm install
+npm ci
 npm start
 ```
 
@@ -64,3 +67,5 @@ Agent 页面固定展示插件声明的五类入口；未安装、已连接、�
 从工作台目录运行 `node scripts/start.cjs` 时，可设置 `WORKBENCH_DETACHED=1`、绝对路径 `WORKBENCH_LOG_FILE`，使预览独立于调用终端的进程组并将日志写到0600文件；默认前台行为不变。需要固定Electron版本时，`WORKBENCH_ELECTRON_PATH`指定已核验的真实 `.app/Contents/MacOS/Electron` 路径。其余测试profile、CMB与link/hub数据隔离变量由调用方明确传入，脚本不推导用户目录、不自动重启或终止其他实例。独立模式不会证明服务健康或Agent已连接，启动后仍须核验。
 
 恢复预览可设置 `WORKBENCH_SKIP_AUTO_CONNECT=1`，启动扫描后不自动启用客户端，用于保全初始化中断状态；用户手动连接仍遵循原确认和任务保护。
+
+- [触发器 WebSocket 接入文档](TRIGGERS.md)

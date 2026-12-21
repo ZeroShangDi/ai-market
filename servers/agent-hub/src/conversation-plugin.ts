@@ -10,10 +10,12 @@ interface ConversationPlugin {
   directPrompt: string;
   voicePrompt: string;
   intentPrompt: string;
+  notification(model: unknown, turn: Turn): Promise<string | undefined>;
   ruleRoute(text: string): TextIntent;
   validateIntent(value: unknown): TextIntent;
   routeMode(mode: ConversationMode, turn: Turn, hasLlm: boolean, automatic: () => Promise<RouteDecision>): Promise<RouteDecision>;
   run(input: {
+    liveCall?: boolean;
     turn: { history?: import('./dialogue.js').CallHistory; text: string; fromVoice: boolean; attachments: DialogueAttachment[] };
     route: RouteDecision | null;
     mode?: ConversationMode;

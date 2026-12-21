@@ -14,6 +14,7 @@ function setup({ withAgent = true } = {}) {
   const router = {
     route: async (turn) => ({
       target: turn.text.includes('天气') ? 'agent' : 'direct',
+      notification: '模型提示',
       needsSearch: turn.text.includes('天气'),
       needsTask: false,
       reason: turn.text.includes('天气') ? 'search' : 'direct-text',

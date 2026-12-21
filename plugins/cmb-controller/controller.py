@@ -219,6 +219,15 @@ def mobile_prompt(request, provider):
                               'id': key, 'options': [{k: item[k] for k in ('label', 'description') if k in item}
                                                      for item in row.get('options') or [] if isinstance(item, dict)]})
         return {**result, 'kind': 'question', 'title': 'Agent 需要你回答', 'questions': questions} if questions else None
+    if provider == 'deepseek' and request.get('needsInput') is False:
+        reason = params.get('reason')
+        tool = request.get('tool')
+        if not isinstance(reason, str) or not reason.strip() or not isinstance(tool, str) or not tool.strip():
+            return None
+        summary = tool + '\n' + reason
+        if len(summary.encode('utf-16-le')) > 600:
+            return None  # Never authorize a truncated operation.
+        return {**result, 'kind': 'approval', 'title': '允许本次操作？', 'reason': summary}
     if provider == 'claude' and request.get('tool') == 'Bash':
         command = params.get('command')
     elif provider == 'codex' and request.get('supported') and method == 'item/commandExecution/requestApproval':
@@ -492,7 +501,15 @@ def create_server(desktop, token):
                                 and sessions.adapters['claude'].cli.contains(request.get('sid')) != (surface == 'cli')):
                             raise ValueError('此会话不属于所选 Claude 入口')
                         if action == 'send' and body.get('attachments'):
-                            images, files = uploads.resolve(provider, request['sid'], body.pop('attachments'))
+                            identifiers = body.pop('attachments')
+                            if provider == 'deepseek':
+                                # DS supports native images only. Resolve ordinary files in this session's private upload storage.
+                                rows = uploads.store.resolve(uploads.scope(provider, request['sid']), identifiers)
+                                identifiers = [row['id'] for row in rows if row.get('image')]
+                                references = [{'name': row['name'], 'path': row['localPath']} for row in rows if not row.get('image')]
+                                if references:
+                                    body['text'] = body.get('text', '') + '\n附件（本次会话本地文件）：' + json.dumps(references, ensure_ascii=False)
+                            images, files = uploads.resolve(provider, request['sid'], identifiers) if identifiers else ([], [])
                             body['resolvedImages'] = images
                             if files:
                                 body['resolvedFiles'] = files
@@ -539,6 +556,7 @@ def create_server(desktop, token):
                               'answer': {'text': assistant.get('text', ''), 'fingerprint': fingerprint,
                                          'complete': turn.get('status') == 'completed', 'failed': turn.get('status') in ('failed', 'error', 'interrupted', 'aborted', 'cancelled')},
                               'waitingForInput': bool(pending),
+                              'busy': provider == 'deepseek' and (result.get('session', {}).get('status') in ('active', 'running') or turn.get('status') in ('inProgress', 'running')),
                               **({'pendingInput': prompt} if prompt else {}),
                               **({'inputReason': input_reason} if input_reason else {})}
                 elif unified and action == 'upload':

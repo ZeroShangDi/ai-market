@@ -1,0 +1,1 @@
+{"name":"wecom-agent-adapter","private":true,"type":"module","scripts":{"test":"node --test"},"dependencies":{"@wecom/aibot-node-sdk":"^1.0.7","benz-amr-recorder":"1.1.5","ws":"^8.23.4"}}

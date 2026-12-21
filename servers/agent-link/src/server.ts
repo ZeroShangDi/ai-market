@@ -1,3 +1,5 @@
+import { phoneChat } from './phone-chat.js';
+import { problem, validAnswers } from './channel.js';
 import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
@@ -303,6 +305,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const result: Attachment[] = [];
     for (const item of input) {
       const id = typeof item === 'string' ? item : (item && typeof item === 'object' && 'id' in item ? String((item as { id: unknown }).id) : '');
+      if (!Object.hasOwn(files.data.files, id)) throw problem('ATTACHMENT_NOT_FOUND');
       const file = files.get(id);
       if (!file) throw Object.assign(new Error('ATTACHMENT_NOT_FOUND'), { code: 'ATTACHMENT_NOT_FOUND' });
       result.push(file);
@@ -322,6 +325,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     else phoneTransport = 'offline';
   }
   function notifyBinding() {
+    chatSocket.reset();
     const pairing = store.pairing();
     for (const [response, owner] of promptConnections) {
       if (owner !== pairing?.tokenHash) response.destroy();
@@ -351,6 +355,40 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   const control = new PhoneControl(req => Boolean(auth(req)), path.join(dataDir, 'control-receipts.json'), linkAddresses);
+
+  const chatSocket = phoneChat({
+    dir: dataDir,
+    authenticate: req => auth(req)?.tokenHash,
+    owner: () => store.pairing()?.tokenHash,
+    known: agent => agents.some(item => item.id === agent),
+    online: agent => availableAgents().some(item => item.id === agent),
+    status: async () => ({ ...(await pairStatus()), ...linkAddresses(), agents: availableAgents(), cursor: cursor() }),
+    page: (owner, agent, after) => ({ messages: phoneMessages(after, agent, owner), cursor: cursor() }),
+    files: resolveAttachments,
+    prepare(input) {
+      const text = typeof input.text === 'string' ? input.text.trim() : '';
+      const attachments = resolveAttachments(input.attachments).map(file => file.id);
+      if ((!text && !attachments.length) || text.length > MAX_TEXT) throw problem('INVALID_MESSAGE');
+      return { text, requestId: input.requestId, attachments,
+        kind: ['audio','image','file'].includes(input.kind) ? input.kind : 'text',
+        ...(Number.isFinite(input.duration) && input.duration > 0 && input.duration <= 86400 ? { duration: Math.ceil(input.duration) } : {}) };
+    },
+    dispatch(agent, job) {
+      const message = store.append({ agent, direction: 'in', text: job.text, type: job.kind,
+        attachments: resolveAttachments(job.attachments), duration: job.duration, clientId: job.requestId,
+        id: job.id, channelTurn: true });
+      flushHostWaiters();
+      Promise.resolve(onMessage({ ...message, device: store.pairing()?.name || '' })).catch(() => {});
+    },
+    respond(owner, agent, input) {
+      if (input.type === 'approval') {
+        if (approvals.get(input.id)?.agent !== agent || !['allow','deny'].includes(input.decision)) return false;
+        return decideApproval(input.id, input.decision, owner);
+      }
+      return questions.get(input.id)?.agent === agent && answerQuestion(input.id, input.answers, owner);
+    }
+  }, process.env.LINK_STOP_TOKEN || '');
+  let chatTimer: NodeJS.Timeout;
 
   function linkAddresses() {
     const localOnly = (host === '0.0.0.0' || host === '::') && baseUrl.startsWith('http://127.0.0.1:');
@@ -400,6 +438,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   }
 
   function flushWaiters(): void {
+    chatSocket.flush();
     const pairing = store.pairing()?.tokenHash;
     for (const waiter of [...waiters]) {
       const isCurrent = waiter.pairing === pairing;
@@ -834,11 +873,18 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/host/turn-done') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false });
+      const body = await readBody(req);
+      chatSocket.done(body.agent, body.id);
+      return json(res, 200, { ok: true });
+    }
     if (req.method === 'POST' && url.pathname === '/api/host/read') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       if (!Array.isArray(body.ids) || body.ids.length > 100 || body.ids.some((id: unknown) => typeof id !== 'string')) return json(res, 400, { ok: false, error: 'INVALID_IDS' });
       store.markRead(body.ids);
+      chatSocket.accepted(body.ids);
       return json(res, 200, { ok: true });
     }
 
@@ -882,6 +928,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const source = replySource(body.source);
       const agent = String(body.agent || '').trim().slice(0, 40) || defaultAgent();
+      if (source?.reason === 'acknowledgement') chatSocket.notify(agent, text);
       const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       flushWaiters();
       return json(res, 200, { ok: true, id: message.id, seq: message.seq });
@@ -1068,13 +1115,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
   function answerQuestion(id: string, answers: PromptAnswer[], pairing?: string): boolean {
     const entry = questions.get(String(id));
     if (!entry || (pairing && pairing !== entry.pairing)) return false;
-    if (entry.managed && (!Array.isArray(answers) || answers.length !== entry.list.length || entry.list.some(q => {
-      const matching = answers.filter(a => a?.id === q.id);
-      const row = matching[0];
-      return matching.length !== 1 || !Array.isArray(row.selected) || row.selected.some(value => typeof value !== 'string' || !value.trim() || value.length > 20000)
-        || row.custom !== undefined && (typeof row.custom !== 'string' || row.custom.length > 20000)
-        || !row.selected.length && !row.custom?.trim();
-    }))) throw new Error('INVALID_ANSWERS');
+    if (entry.managed && !validAnswers(entry.list, answers)) throw new Error('INVALID_ANSWERS');
     if (!updateQuestion(String(id), entry.confirmDelivery ? 'submitted' : 'answered', answers)) return false;
     entry.finish(answers);
     return true;
@@ -1107,6 +1148,11 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       });
       server.on('upgrade', (req, socket, head) => {
         const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+        if (pathname === '/api/chat/socket') {
+          if (!store.pairing()) return socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          chatSocket.wss.handleUpgrade(req, socket, head, ws => chatSocket.wss.emit('connection', ws, req));
+          return;
+        }
         if (pathname !== '/api/control/socket') { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
         refreshLinkAddress();
         control.upgrade(req, socket, head);
@@ -1122,6 +1168,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         });
       });
       refreshLinkAddress();
+      chatTimer = setInterval(() => chatSocket.tick(agents.map(a => a.id)), 1500);
+      chatTimer.unref();
       addressTimer = setInterval(refreshLinkAddress, 3000);
       addressTimer.unref();
       return {
@@ -1144,6 +1192,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       clearInterval(addressTimer);
       clearTimeout(directoryTimer);
       addressTimer = undefined;
+      clearInterval(chatTimer);
+      chatSocket.close();
       control.close();
       for (const waiter of waiters) clearTimeout(waiter.timer);
       waiters.clear();
