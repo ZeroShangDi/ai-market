@@ -70,6 +70,12 @@
     </scroll-view>
 
     <view class="composer">
+      <view v-if="attachmentDraft" class="attachment-draft">
+        <image v-if="attachmentDraft.type === 'image'" class="draft-image" :src="attachmentDraft.path" mode="aspectFill" />
+        <ChatIcon v-else name="file" :size="24" color="#465268" />
+        <text class="draft-name">{{ attachmentDraft.name }}</text>
+        <view class="draft-remove" role="button" aria-label="移除附件" :aria-disabled="sending" @tap="removeAttachment">×</view>
+      </view>
       <view class="input-bar">
         <view class="bar-btn" role="button" :aria-label="voiceMode ? '切换键盘' : '切换语音'" @tap="toggleVoice">
           <ChatIcon :name="voiceMode ? 'keyboard' : 'mic'" :size="24" color="#1a1f2e" />
@@ -81,6 +87,7 @@
             v-model="draft"
             class="input"
             :maxlength="4000"
+            :disabled="sending"
             :auto-height="true"
             :show-confirm-bar="false"
             :cursor-spacing="16"
@@ -105,7 +112,7 @@
           <ChatIcon name="smile" :size="24" color="#1a1f2e" />
         </view>
 
-        <view v-if="canSend" class="send" role="button" @tap="sendText">发送</view>
+        <view v-if="canSend" class="send" role="button" :aria-disabled="sending" @tap="sendText">{{ sending ? '发送中…' : '发送' }}</view>
         <view v-else class="bar-btn" role="button" aria-label="更多功能" @tap="togglePanel('more')">
           <ChatIcon name="plus" :size="24" color="#1a1f2e" />
         </view>
@@ -130,7 +137,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onUnmounted, ref, shallowRef } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
@@ -142,11 +149,14 @@ import ChatVoiceOverlay from '@/components/chat/ChatVoiceOverlay.vue';
 import PromptHost from '@/components/prompt/PromptHost.vue';
 import { showQuestion } from '@/services/approval-watcher';
 import { promptState } from '@/services/prompt-store';
-import { questionTitle, reconcileInteractions } from '@/modules/chat-interactions';
+import { reconcileInteractions } from '@/modules/chat-interactions';
 import { agentAvatar } from '@/modules/agent-avatar';
 import { applyReadReceipts } from '@/modules/read-receipts';
 import { loadCallRecords, callRecordText } from '@/modules/call-history';
 import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media';
+import { chatHistory } from '@/modules/chat-history';
+import { createDraftDelivery, MAX_ATTACHMENT_SIZE, type DraftAttachment } from '@/modules/chat-draft';
+import { pickAndroidChatFile, copyChatImage } from '@/modules/chat-file-picker';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { originText, statusText, type AgentStatus, type ChatMessage as ChatMessageItem, type MessageOrigin } from '@/types/chat';
 import {
@@ -180,6 +190,13 @@ const peer = ref({
 const remote = ref<AgentLinkBinding | null>(null);
 const messages = ref<ChatMessageItem[]>([]);
 const draft = ref('');
+const attachmentDraft = shallowRef<DraftAttachment>();
+const sending = ref(false);
+const delivery = createDraftDelivery();
+let disposed = false;
+let picking = false;
+let pickerInput: HTMLInputElement | undefined;
+let cleanupPicker: (() => void) | undefined;
 const voiceMode = ref(false);
 const panel = ref('');
 const anchor = ref('');
@@ -270,7 +287,7 @@ let scrollHeight = 0;
 let currentScrollTop = 0;
 let stickToBottom = true;
 
-const canSend = computed(() => draft.value.trim().length > 0);
+const canSend = computed(() => draft.value.trim().length > 0 || !!attachmentDraft.value);
 
 const latestOrigin = computed<MessageOrigin | undefined>(() => {
   for (let index = messages.value.length - 1; index >= 0; index -= 1) {
@@ -338,6 +355,10 @@ onHide(() => {
 });
 
 onUnmounted(() => {
+  disposed = true;
+  cleanupPicker?.();
+  // An in-flight upload still owns its source until it settles.
+  if (!sending.value) clearAttachment();
   clearTimeout(highlightTimer);
   if (keyboardHandler) (uni as any).offKeyboardHeightChange?.(keyboardHandler);
   clearTimeout(keyboardTimer);
@@ -411,36 +432,8 @@ function isChatRow(row: RemoteMessage) {
   return (row.type === 'question' && !!row.requestId) || !row.type || row.type === 'text' || row.type === 'image' || row.type === 'audio' || row.type === 'file';
 }
 
-function toOrigin(row: RemoteMessage): MessageOrigin | undefined {
-  if (row.direction !== 'out' || !row.source) return undefined;
-  const target = row.source.target === 'agent' ? 'agent' : row.source.target === 'direct' ? 'direct' : undefined;
-  if (!target) return undefined;
-  return { ...row.source, target };
-}
-
 function toChatMessages(rows: RemoteMessage[], binding: AgentLinkBinding): ChatMessageItem[] {
-  return rows.map((row) => {
-    const attachment = row.attachments?.[0];
-    const origin = toOrigin(row);
-    const base = {
-      id: row.id,
-      side: row.direction === 'in' ? 'me' : 'other',
-      time: row.at,
-      read: row.read === true,
-      ...(origin ? { origin } : {})
-    } as ChatMessageItem;
-    if (row.type === 'question') return { ...base, type: 'question', question: row, text: questionTitle(row) };
-    if (row.type === 'image' && attachment) {
-      return { ...base, type: 'image', src: fileUrl(binding, attachment.id) };
-    }
-    if (row.type === 'audio' && attachment) {
-      return { ...base, type: 'voice', src: fileUrl(binding, attachment.id), duration: audioSeconds(row.duration) };
-    }
-    if (row.type === 'file' && attachment) {
-      return { ...base, type: 'file', src: fileUrl(binding, attachment.id), name: attachment.name, size: attachment.size };
-    }
-    return { ...base, type: 'text', text: row.text };
-  });
+  return chatHistory(rows, id => fileUrl(binding, id));
 }
 
 async function loadRemote() {
@@ -610,39 +603,78 @@ function pushMessage(payload: Omit<ChatMessageItem, 'id' | 'time'>) {
 
 async function sendText() {
   const text = draft.value.trim();
-  if (!text) return;
-
-  if (remote.value) {
-    const binding = remote.value;
-    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const local = pushMessage({ type: 'text', side: 'me', text, read: false });
+  const selected = attachmentDraft.value;
+  const binding = remote.value;
+  if (sending.value || (!text && !selected) || disposed) return;
+  if (!binding) {
+    if (selected) { uni.showToast({ title: '请先连接 Agent 后发送附件', icon: 'none' }); return; }
+    pushMessage({ type: 'text', side: 'me', text, read: false });
     draft.value = '';
     panel.value = '';
-    try {
-      const result = await sendMessage(binding, text, clientId);
-      local.id = result.id;
-      activityTimer = setTimeout(() => void refreshStatus(), 400);
-      updateBinding(binding.agentId, { lastMessage: text, lastAt: Date.now() }, binding.baseUrl);
-      peer.value.status = bindingConnection(binding);
-    } catch (error) {
-      peer.value.status = 'offline';
-      const uncertain = error instanceof AgentLinkError && error.code === 'OUTCOME_UNKNOWN';
-      if (!uncertain && !draft.value) draft.value = text;
-      uni.showToast({ title: uncertain ? '发送结果未知，请先核对会话' : '发送失败，请检查连接', icon: 'none' });
-    }
     return;
   }
-
-  pushMessage({ type: 'text', side: 'me', text, read: false });
-  draft.value = '';
+  sending.value = true;
   panel.value = '';
+  try {
+    const sent = await delivery.send(`${binding.baseUrl}#${binding.agentId}`, text, selected,
+      () => uploadAttachment(binding, selected!.path, selected!.name, selected!.mime),
+      (body, clientId, attachment) => sendMessage(binding, body, clientId, {
+        type: selected?.type || 'text', attachments: attachment ? [attachment] : []
+      }));
+    if (!sent) return;
+    const { result, uploaded } = sent;
+    if (!disposed) {
+      const known = messages.value.find(item => item.id === result.id);
+      if (!known) messages.value.push(...chatHistory([{
+        id: result.id, seq: result.seq, direction: 'in', at: Date.now(), text, read: false,
+        type: selected?.type || 'text', attachments: uploaded ? [uploaded] : []
+      }], id => fileUrl(binding, id)));
+      draft.value = '';
+      clearAttachment();
+      activityTimer = setTimeout(() => void refreshStatus(), 400);
+      peer.value.status = bindingConnection(binding);
+      scrollToBottom();
+    }
+    updateBinding(binding.agentId, { lastMessage: text || (selected?.type === 'image' ? '[图片]' : `[文件] ${selected?.name}`), lastAt: Date.now() }, binding.baseUrl);
+  } catch (error) {
+    const uncertain = error instanceof AgentLinkError && error.code === 'OUTCOME_UNKNOWN';
+    if (!disposed) uni.showToast({ title: uncertain ? '发送结果未知，请先核对会话' : '发送失败，草稿已保留，请重试', icon: 'none' });
+  } finally {
+    sending.value = false;
+    if (disposed) clearAttachment();
+  }
+}
+
+function clearAttachment() {
+  attachmentDraft.value?.dispose?.();
+  attachmentDraft.value = undefined;
+}
+
+function removeAttachment() {
+  if (!sending.value) { clearAttachment(); keepLatestVisible(); }
+}
+
+function setAttachment(item: DraftAttachment) {
+  if (disposed || sending.value) { item.dispose?.(); return; }
+  if (item.size > MAX_ATTACHMENT_SIZE || item.size === 0) {
+    item.dispose?.();
+    uni.showToast({ title: item.size === 0 ? '不能发送空文件' : '附件不能超过 25 MB', icon: 'none' });
+    return;
+  }
+  clearAttachment();
+  attachmentDraft.value = item;
+  voiceMode.value = false;
+  panel.value = '';
+  keepLatestVisible();
 }
 
 function insertEmoji(emoji: string) {
+  if (sending.value) return;
   draft.value += emoji;
 }
 
 function deleteEmoji() {
+  if (sending.value) return;
   draft.value = draft.value.slice(0, -1);
 }
 
@@ -717,6 +749,7 @@ function getRecorder(): UniApp.RecorderManager | undefined {
 }
 
 function onHoldStart(event: any) {
+  if (sending.value) return;
   holding.value = true;
   recording.value = true;
   startY = event.touches?.[0]?.clientY || 0;
@@ -827,81 +860,75 @@ function onMoreAction(key: string) {
 }
 
 function pickImage(source: 'album' | 'camera') {
+  if (sending.value || picking || disposed) return;
   // #ifdef H5
-  pickH5Image();
+  pickH5Attachment('image');
   // #endif
 
   // #ifndef H5
+  picking = true;
+  let copying = false;
   uni.chooseImage({
-    count: 1,
-    sizeType: ['compressed'],
-    sourceType: [source],
-    success: (result) => {
+    count: 1, sizeType: ['compressed'], sourceType: [source],
+    success: async (result) => {
       const path = result.tempFilePaths?.[0];
       if (!path) return;
-      const local = pushMessage({ type: 'image', side: 'me', src: path, read: false });
-      panel.value = '';
-      void sendRemoteAttachment(path, 'image', 'image.jpg', 'image/jpeg', local);
-    }
+      const file = Array.isArray(result.tempFiles) ? result.tempFiles[0] : undefined;
+      copying = true;
+      try { setAttachment(await copyChatImage(path, file?.size ?? -1)); }
+      catch { if (!disposed) uni.showToast({ title: '图片暂存失败，请重新选择', icon: 'none' }); }
+      finally { picking = false; }
+    },
+    complete: () => { if (!copying) picking = false; }
   });
   // #endif
 }
 
-function pickH5Image() {
+function pickH5Attachment(type: 'image' | 'file') {
+  picking = true;
   const input = document.createElement('input');
+  pickerInput = input;
   input.type = 'file';
-  input.accept = 'image/*';
+  if (type === 'image') input.accept = 'image/*';
   input.style.display = 'none';
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  const cleanup = () => {
+    clearTimeout(focusTimer);
+    window.removeEventListener('focus', onPickerFocus);
+    input.remove();
+    if (pickerInput === input) { pickerInput = undefined; cleanupPicker = undefined; picking = false; }
+  };
+  // Older WebViews may omit the input cancel event. Delay until change has had a chance to run.
+  const onPickerFocus = () => { focusTimer = setTimeout(cleanup, 1000); };
+  cleanupPicker = cleanup;
+  window.addEventListener('focus', onPickerFocus);
+  input.addEventListener('cancel', cleanup, { once: true });
   input.addEventListener('change', () => {
     const file = input.files?.[0];
-    input.remove();
+    cleanup();
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const path = String(reader.result || '');
-      if (!path) return;
-      const local = pushMessage({ type: 'image', side: 'me', src: path, read: false });
-      panel.value = '';
-      void sendRemoteAttachment(path, 'image', file.name || 'image.jpg', file.type || 'image/jpeg', local);
-    };
-    reader.readAsDataURL(file);
+    const path = URL.createObjectURL(file);
+    setAttachment({ path, type, name: file.name || (type === 'image' ? 'image.jpg' : 'file'),
+      mime: file.type || 'application/octet-stream', size: file.size, dispose: () => URL.revokeObjectURL(path) });
   }, { once: true });
   document.body.appendChild(input);
   input.click();
 }
 
-function pickFile() {
+async function pickFile() {
+  if (sending.value || picking || disposed) return;
   // #ifdef H5
-  (uni as any).chooseFile({
-    count: 1,
-    success: (result: any) => {
-      const file = result.tempFiles?.[0];
-      if (!file) return;
-      const path = file.path || file.tempFilePath;
-      const local = pushMessage({ type: 'file', side: 'me', name: file.name || '未命名文件', size: file.size || 0, src: path, read: false });
-      panel.value = '';
-      if (path) void sendRemoteAttachment(path, 'file', file.name || 'file', file.type || 'application/octet-stream', local);
-    }
-  });
+  pickH5Attachment('file');
   // #endif
   // #ifndef H5
-  uni.showToast({ title: '文件选择待接入', icon: 'none' });
-  // #endif
-}
-
-async function sendRemoteAttachment(path: string, type: 'image' | 'audio' | 'file', name: string, mime: string, local: ChatMessageItem) {
-  const binding = remote.value;
-  if (!binding) return;
+  picking = true;
   try {
-    const attachment = await uploadAttachment(binding, path, name, mime);
-    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type });
-    local.id = result.id;
-    activityTimer = setTimeout(() => void refreshStatus(), 400);
-    updateBinding(binding.agentId, { lastMessage: type === 'image' ? '[图片]' : type === 'audio' ? '[语音]' : `[文件] ${name}`, lastAt: Date.now() }, binding.baseUrl);
-  } catch {
-    uni.showToast({ title: '附件发送失败，请检查连接', icon: 'none' });
-  }
+    const selected = await pickAndroidChatFile();
+    if (selected) setAttachment(selected);
+  } catch (error) {
+    if (!disposed) uni.showToast({ title: error instanceof Error ? error.message : '文件选择失败，请重试', icon: 'none' });
+  } finally { picking = false; }
+  // #endif
 }
 
 async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
@@ -983,7 +1010,7 @@ function onLongPress(message: ChatMessageItem) {
   });
 }
 
-function previewImage(message: ChatMessageItem) {
+function previewImage(message: { src?: string }) {
   if (message.src) uni.previewImage({ urls: [message.src] });
 }
 
@@ -1004,7 +1031,7 @@ function playVideo() {
   uni.showToast({ title: '视频播放待接入', icon: 'none' });
 }
 
-function openFile(message: ChatMessageItem) {
+function openFile(message: { src?: string }) {
   if (!message.src) return;
   uni.downloadFile({
     url: message.src,
@@ -1021,6 +1048,11 @@ function back() {
 </script>
 
 <style scoped lang="scss">
+.attachment-draft { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid #e9edf4; }
+.draft-image { width: 42px; height: 42px; border-radius: 6px; flex-shrink: 0; }
+.draft-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: #465268; }
+.draft-remove { padding: 6px 10px; font-size: 24px; color: #68778e; }
+.send[aria-disabled="true"], .draft-remove[aria-disabled="true"] { opacity: 0.5; }
 .chat-page {
   height: 100vh;
   height: 100dvh;
