@@ -4,6 +4,9 @@ import type { ConversationMode, Turn, RouteDecision, TextIntent } from './routin
 import type { HandleAgentPrompt } from './agent-control.js';
 
 interface ConversationPlugin {
+  resolveGroupMention(mentions: unknown, members: readonly { id: string }[]):
+    | { agentId: string }
+    | { error: 'INVALID_MENTIONS' | 'MENTION_REQUIRED' | 'MULTIPLE_MENTIONS' | 'UNKNOWN_MEMBER' };
   hasLlmConfiguration(model: { url?: string; model?: string; key?: string; hasKey?: boolean }): boolean;
   normalizeMode(mode: unknown, hasLlm: boolean): ConversationMode;
   promptSpeech(prompt: import('./agent-control.js').AgentPrompt): string;

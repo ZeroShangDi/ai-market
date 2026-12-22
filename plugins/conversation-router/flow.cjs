@@ -137,4 +137,16 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };
 }
-module.exports = { notification, promptSpeech, hasLlmConfiguration, normalizeMode, directPrompt, voicePrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };
+// Only for workgroup messages. The caller supplies the server-side member list.
+function resolveGroupMention(mentions, members) {
+  if (!Array.isArray(mentions)) return { error: 'INVALID_MENTIONS' };
+  if (!mentions.length) return { error: 'MENTION_REQUIRED' };
+  if (mentions.length !== 1) return { error: 'MULTIPLE_MENTIONS' };
+  const [id] = mentions;
+  if (typeof id !== 'string' || !id.trim() || id !== id.trim()) return { error: 'INVALID_MENTIONS' };
+  const matches = members.filter(member => member.id === id);
+  if (matches.length !== 1) return { error: 'UNKNOWN_MEMBER' };
+  return { agentId: id };
+}
+
+module.exports = { resolveGroupMention, notification, promptSpeech, hasLlmConfiguration, normalizeMode, directPrompt, voicePrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };
