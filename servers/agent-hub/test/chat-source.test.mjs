@@ -14,6 +14,7 @@ function setup({ withAgent = true } = {}) {
   const router = {
     route: async (turn) => ({
       target: turn.text.includes('天气') ? 'agent' : 'direct',
+      notification: '模型提示',
       needsSearch: turn.text.includes('天气'),
       needsTask: false,
       reason: turn.text.includes('天气') ? 'search' : 'direct-text',
@@ -38,8 +39,8 @@ test('replies carry direct or desktop agent source metadata', async () => {
   await chat.handle(message('查一下天气', 'm2'));
   assert.deepEqual(sent.map((item) => item.source), [
     { target: 'direct', backend: 'llm', reason: 'direct-text' },
-    { target: 'agent', backend: 'router', reason: 'acknowledgement' },
-    { target: 'agent', backend: 'dsh', reason: 'search' }
+    { target: 'agent', backend: 'router', reason: 'acknowledgement', taskId: 'm2', taskStatus: 'processing' },
+    { target: 'agent', backend: 'dsh', reason: 'search', taskId: 'm2', taskStatus: 'completed' }
   ]);
   assert.deepEqual(sent.map((item) => item.agent), ['dsh', 'dsh', 'dsh']);
 });

@@ -1,18 +1,24 @@
 {
   "name": "@ai-market/workbench",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "private": true,
-  "description": "AI Market PC Workbench",
+  "description": "统子哥 · Agent Hub",
   "main": "dist/main.js",
   "scripts": {
+    "postinstall": "node scripts/install-integrations.cjs",
     "build": "tsc -p tsconfig.json",
     "start": "npm run build && node scripts/start.cjs",
     "dev": "node scripts/start.cjs",
+    "test:chat": "npm run build && node scripts/test-chat.cjs",
     "test:characters": "npm run build && node scripts/test-characters.cjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "electron": "^33.2.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "@types/ws": "^8.18.2"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
   }
 }

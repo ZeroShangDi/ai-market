@@ -51,6 +51,8 @@ export interface Attachment {
 
 /** 宿主回复经过的路由；仅助手消息携带，供手机区分直连 LLM 与桌面 Agent。 */
 export interface ReplySource {
+  taskId?: string;
+  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';
   backend?: string;
   reason?: string;
@@ -69,7 +71,9 @@ export interface StoredMessage {
   requestId?: string;
   title?: string;
   reason?: string;
-  status?: PairingStatus | 'answered';
+  status?: PairingStatus | 'closed' | 'submitted' | 'unconfirmed';
+  answers?: PromptAnswer[];
+  pairingId?: string;
   questions?: PromptQuestion[];
   attachments?: Attachment[];
   /** 音频时长，单位秒；旧记录允许缺失。 */
@@ -146,13 +150,16 @@ export interface ApprovalRequest {
   reason?: string;
   timeoutMs?: number;
   agent?: string;
+  signal?: AbortSignal;
 }
 
 export interface QuestionRequest {
+  confirmDelivery?: boolean;
   title?: string;
   questions: PromptQuestion[];
   timeoutMs?: number;
   agent?: string;
+  signal?: AbortSignal;
 }
 
 export interface PhoneLink {

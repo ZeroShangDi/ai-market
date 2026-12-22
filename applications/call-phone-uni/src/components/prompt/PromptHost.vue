@@ -17,6 +17,22 @@
         </view>
       </template>
 
+      <template v-else-if="prompt.record && prompt.record.status !== 'pending'">
+        <view class="step-head">
+          <text class="step-title">{{ prompt.title }}</text>
+          <view class="skip" @tap="closePrompt">关闭</view>
+        </view>
+        <scroll-view class="history" scroll-y>
+          <view v-for="q in questions" :key="q.id" class="history-item">
+            <text class="question">{{ q.question }}</text>
+            <text v-if="q.detail" class="history-detail">{{ q.detail }}</text>
+            <text v-for="opt in q.options" :key="opt.label" class="history-detail">{{ opt.label }}{{ opt.description ? ' · ' + opt.description : '' }}</text>
+            <text v-if="answerFor(q.id)" class="history-answer">{{ answerFor(q.id) }}</text>
+          </view>
+        </scroll-view>
+        <text class="history-status">{{ questionSummary(prompt.record).split(' · ')[0] }}</text>
+        <view v-if="prompt.quote && canQuote" class="quote" role="button" @tap="quoteQuestion">引用到输入框，另发消息</view>
+      </template>
       <!-- 选择 / 填空 -->
       <template v-else>
         <view class="step-head">
@@ -24,7 +40,7 @@
             <text class="step-title">{{ prompt.title }}</text>
             <text class="step-count">第 {{ index + 1 }} / {{ total }} 题</text>
           </view>
-          <view class="skip" @tap="skip">跳过</view>
+          <view class="skip" @tap="dismiss">稍后回答</view>
         </view>
         <view class="progress"><view class="progress-bar" :style="{ width: percent + '%' }" /></view>
 
@@ -92,6 +108,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
+import { questionSummary } from '@/modules/chat-interactions';
 import { closePrompt, promptState } from '@/services/prompt-store';
 import type { PromptQuestion } from '@/services/agent-link';
 
@@ -106,6 +123,18 @@ const index = ref(0);
 const busy = ref(false);
 const draft = reactive<Record<string, Draft>>({});
 let touchX = 0;
+
+const canQuote = computed(() => ['closed', 'expired', 'unconfirmed'].includes(prompt.value?.record?.status || ''));
+function answerFor(id: string) {
+  const row = prompt.value?.record?.answers?.find(answer => answer.id === id) || draft[id];
+  return row ? [...row.selected, row.custom].filter(Boolean).join('、') : '';
+}
+function quoteQuestion() {
+  if (!prompt.value?.quote || !canQuote.value) return;
+  const text = questions.value.map(q => q.question + '\n我的回答：' + answerFor(q.id)).join('\n');
+  prompt.value.quote('补充回答桌面 Agent 的提问：\n' + text);
+  closePrompt();
+}
 
 const total = computed(() => Math.max(1, questions.value.length));
 const percent = computed(() => ((index.value + 1) / total.value) * 100);
@@ -147,8 +176,10 @@ function choose(question: PromptQuestion, label: string) {
   item.custom = '';
   // 单选完成一个自动切下一个
   if (!isLast.value) {
+    const current = prompt.value;
+    const slide = index.value;
     setTimeout(() => {
-      if (!busy.value) index.value += 1;
+      if (!busy.value && current === prompt.value && slide === index.value && !isLast.value) index.value += 1;
     }, 220);
   }
 }
@@ -212,31 +243,33 @@ async function submitAnswers() {
   if (busy.value || !prompt.value) return;
   busy.value = true;
   try {
-    await prompt.value.submit({ answers: collectAnswers() });
+    const answers = collectAnswers();
+    const missing = answers.findIndex(a => !a.selected.length && !a.custom);
+    if (missing >= 0) {
+      index.value = missing;
+      uni.showToast({ title: '请先回答这道题', icon: 'none' });
+      return;
+    }
+    await prompt.value.submit({ answers });
     closePrompt();
   } catch {
-    uni.showToast({ title: '提交失败，请重试', icon: 'none' });
+    uni.showToast({ title: prompt.value?.record?.status === 'closed' ? '原问题已关闭' : '提交失败，请重试', icon: 'none' });
   } finally {
     busy.value = false;
   }
 }
 
-async function skip() {
-  if (busy.value || !prompt.value) return;
-  busy.value = true;
-  try {
-    const answers = questions.value.map((question) => ({ id: question.id, selected: [] as string[] }));
-    await prompt.value.submit({ answers });
-    closePrompt();
-  } catch {
-    uni.showToast({ title: '提交失败，请重试', icon: 'none' });
-  } finally {
-    busy.value = false;
-  }
+function dismiss() {
+  if (!busy.value) closePrompt();
 }
 </script>
 
 <style scoped lang="scss">
+.history { max-height: 54vh; }
+.history-item { padding: 12px 0; border-bottom: 1px solid #edf0f5; }
+.history-detail, .history-answer, .history-status { display: block; font-size: 13px; color: #52637d; margin-top: 6px; line-height: 20px; word-break: break-word; }
+.history-answer { border-left: 3px solid #426adb; background: #f2f6ff; padding: 9px 12px; color: #284b9e; }
+.quote { text-align: center; padding: 12px; background: #edf3ff; color: #224fc0; border-radius: 10px; }
 .prompt-overlay {
   position: fixed;
   inset: 0;

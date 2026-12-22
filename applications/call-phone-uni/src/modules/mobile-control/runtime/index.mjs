@@ -1,5 +1,5 @@
 import Bottleneck from 'bottleneck/light.js';
-import {linkedSignal} from './signals.mjs';
+import {createControlAbortController,linkedSignal} from './signals.mjs';
 import {actionCopy,error} from '../operator/actions.mjs';
 import {swipePath} from './gestures.mjs';
 export {AppFunctions} from '../adapters/index.mjs';
@@ -15,7 +15,7 @@ const failure=code=>({status:'failed',verified:false,error:{code}});
 export class Runtime {
  constructor(operator,{minIntervalMs=600,maxPerMinute=40,queueLimit=100,functions}={}){
   if(!operator?.execute||!Number.isInteger(minIntervalMs)||minIntervalMs<0||!Number.isInteger(maxPerMinute)||maxPerMinute<1||!Number.isInteger(queueLimit)||queueLimit<1)throw error('INVALID_POLICY');
-  this.operator=operator;this.functions=functions;this.closed=false;this.paused=false;this.history=[];this.rules=new Map();this.lifetime=new AbortController();
+  this.operator=operator;this.functions=functions;this.closed=false;this.paused=false;this.history=[];this.rules=new Map();this.lifetime=createControlAbortController();
   this.queue=new Bottleneck({maxConcurrent:1,minTime:minIntervalMs,reservoir:maxPerMinute,reservoirRefreshAmount:maxPerMinute,reservoirRefreshInterval:60000,highWater:queueLimit,strategy:Bottleneck.strategy.OVERFLOW});
   this.queue.on('error',()=>{});
  }
@@ -59,7 +59,7 @@ export class Runtime {
  async waitFor(condition,{timeoutMs=10000,pollMs=400,signal,expectedPackage}={}){
   if(!Number.isInteger(timeoutMs)||timeoutMs<0||timeoutMs>30000||!Number.isInteger(pollMs)||pollMs<100||pollMs>5000||!condition||!['package','visible','absent','stable'].includes(condition.type))return failure('INVALID_ARGUMENT');
   if(condition.type==='package'&&(typeof condition.packageName!=='string'||!condition.packageName)||['visible','absent'].includes(condition.type)&&(!condition.match||!Object.keys(condition.match).length||Object.entries(condition.match).some(([k,v])=>!['resourceId','text','description','role'].includes(k)||typeof v!=='string'||!v)))return failure('INVALID_ARGUMENT');
-  const timeout=new AbortController(),linked=linkedSignal(signal,this.lifetime.signal,timeout.signal),combined=linked.signal;
+  const timeout=createControlAbortController(),linked=linkedSignal(signal,this.lifetime.signal,timeout.signal),combined=linked.signal;
   const timer=timeoutMs>0?setTimeout(()=>timeout.abort(),timeoutMs):undefined;
   const end=Date.now()+timeoutMs;let previous,stableSince=0;
   try{

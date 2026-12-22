@@ -45,7 +45,7 @@ function pageHarness({ upload, send, extras = {} } = {}) {
  const context = { exports: {}, setTimeout: () => 1, clearTimeout() {}, clearInterval() {}, setInterval: () => 1, uni: { showToast: item => toasts.push(item) }, require(name) {
   if (name === 'vue') return { ...vue, onUnmounted: fn => unmounts.push(fn) };
   if (name === '@dcloudio/uni-app') return { onHide() {}, onLoad() {}, onShow() {} };
-  if (name.endsWith('agent-link')) return { uploadAttachment: upload, sendMessage: send, fileUrl: (_b, id) => '/files/' + id, updateBinding() {}, bindingConnection: () => 'lan' };
+  if (name.endsWith('agent-link')) return { AgentLinkError: class extends Error {}, uploadAttachment: upload, sendMessage: send, fileUrl: (_b, id) => '/files/' + id, updateBinding() {}, bindingConnection: () => 'lan' };
   if (name.endsWith('chat-draft') || name.endsWith('chat-history') || name.endsWith('chat-media')) return modules;
   return {};
  }, ...extras };
@@ -103,4 +103,14 @@ test('H5 cancellation fallback unlocks picker; selection stays in draft and rele
  page.pickH5Attachment('file'); inputs[1].files = [{ name: '附件.txt', size: 3, type: 'text/plain' }]; inputs[1].events.change();
  assert.equal(page.attachmentDraft.value.path, 'blob:chosen'); assert.equal(page.messages.value.length, 0);
  page.removeAttachment(); assert.deepEqual(revoked, ['blob:chosen']); page.pickH5Attachment('image'); page.unmount(); assert.equal(inputs[2].removed, true); assert.equal(events.focus, undefined);
+});
+
+test('history preserves interactive questions and task status alongside attachments', () => {
+ const question = { id: 'q', type: 'question', direction: 'out', questions: [{ question: '选择格式' }], source: { target: 'agent', taskStatus: 'processing' } };
+ const [card, file] = chatHistory([question, { id: 'f', type: 'file', attachments: [uploaded] }], id => id);
+ assert.equal(card.question, question);
+ assert.equal(card.type, 'question');
+ assert.equal(card.text, '选择格式');
+ assert.equal(card.origin.taskStatus, 'processing');
+ assert.equal(file.attachments[0].id, uploaded.id);
 });

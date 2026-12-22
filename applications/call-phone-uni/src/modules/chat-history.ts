@@ -1,3 +1,4 @@
+import { questionTitle } from './chat-interactions';
 import type { RemoteMessage } from '@/services/agent-link';
 import type { ChatMessage, MessageOrigin } from '@/types/chat';
 import { audioSeconds } from './chat-media';
@@ -7,11 +8,12 @@ export function chatHistory(rows: RemoteMessage[], url: (id: string) => string):
   return rows.map(row => {
     const target = row.source?.target;
     const origin: MessageOrigin | undefined = row.direction === 'out' && (target === 'agent' || target === 'direct')
-      ? { target, backend: row.source?.backend, reason: row.source?.reason } : undefined;
+      ? { ...row.source, target } : undefined;
     const base: ChatMessage = {
       id: row.id, type: 'text', side: row.direction === 'in' ? 'me' : 'other', time: row.at,
       text: row.text, read: row.read === true, ...(origin ? { origin } : {})
     };
+    if (row.type === 'question') return { ...base, type: 'question', question: row, text: questionTitle(row) };
     const attachment = row.attachments?.[0];
     // Voice retains its existing playback and timing semantics, outside the composer draft.
     if (row.type === 'audio' && attachment) {

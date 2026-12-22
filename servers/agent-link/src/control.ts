@@ -5,11 +5,13 @@ import type { Duplex } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
+interface LinkAddresses { baseUrl?: string; altBaseUrl: string; instance: string }
 interface Device { deviceId: string; deviceEpoch: string; capabilities: string[]; connectedAt: number }
 interface Command { requestId: string; deviceId: string; deviceEpoch: string; expiresAt: string; call: unknown }
 interface RecordEntry { fingerprint: string; promise: Promise<any>; resolve: (result: any) => void; timer?: ReturnType<typeof setTimeout>; result?: any; command: Command }
 const result = (status: string, code: string) => ({ status, verified: false, error: { code } });
 const identifier = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256;
+const validRequestId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
 
 /** Generic, authenticated control transport. No action implementation or task planning belongs here. */
 export class PhoneControl {
@@ -17,10 +19,14 @@ export class PhoneControl {
   private socket?: WebSocket;
   private device?: Device;
   private readonly requests = new Map<string, RecordEntry>();
-  constructor(private readonly authenticate: (request: http.IncomingMessage) => boolean, private readonly journalFile: string) {
+  constructor(
+    private readonly authenticate: (request: http.IncomingMessage) => boolean,
+    private readonly journalFile: string,
+    private readonly addresses: () => LinkAddresses
+  ) {
     try {
       for (const row of JSON.parse(fs.readFileSync(journalFile, 'utf8'))) {
-        if (!identifier(row.requestId) || typeof row.fingerprint !== 'string') continue;
+        if (!validRequestId(row.requestId) || typeof row.fingerprint !== 'string') continue;
         const value = result('unknown', 'PREVIOUS_EXECUTION_UNCONFIRMED');
         this.requests.set(row.requestId, { fingerprint: row.fingerprint, promise: Promise.resolve(value), resolve: () => {}, result: value, command: { requestId: row.requestId } as Command });
       }
@@ -37,6 +43,12 @@ export class PhoneControl {
     this.wss.handleUpgrade(req, socket, head, ws => this.connect(ws));
   }
   status() { return { connected: Boolean(this.socket && this.device), device: this.device || null }; }
+  publishAddresses() {
+    if (this.device && this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({ type: 'addresses', addresses: this.addresses() }));
+    }
+  }
+
   private connect(ws: WebSocket) {
     this.disconnect('CONNECTION_REPLACED');
     this.socket = ws;
@@ -58,10 +70,14 @@ export class PhoneControl {
         if (message.type !== 'hello' || !identifier(message.deviceId) || !identifier(message.epoch) || !Array.isArray(message.capabilities) || message.capabilities.length > 100 || message.capabilities.some((v: unknown) => !identifier(v))) { ws.close(1008, 'INVALID_HELLO'); return; }
         clearTimeout(helloTimer);
         this.device = { deviceId: message.deviceId, deviceEpoch: message.epoch, capabilities: message.capabilities, connectedAt: Date.now() };
-        ws.send(JSON.stringify({ type: 'ready', deviceId: message.deviceId, deviceEpoch: message.epoch }));
+        ws.send(JSON.stringify({ type: 'ready', deviceId: message.deviceId, deviceEpoch: message.epoch, addresses: this.addresses() }));
         return;
       }
-      if (message.type === 'result' && message.deviceEpoch === this.device.deviceEpoch && identifier(message.requestId)) {
+      if (message.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      }
+      if (message.type === 'result' && message.deviceEpoch === this.device.deviceEpoch && validRequestId(message.requestId)) {
         const entry = this.requests.get(message.requestId);
         if (!entry || entry.result || entry.command.deviceEpoch !== message.deviceEpoch) return;
         if (!message.result || !['completed', 'dispatched', 'failed', 'unknown'].includes(message.result.status)) { this.finish(entry, result('unknown', 'INVALID_PHONE_RESULT')); return; }
@@ -85,7 +101,7 @@ export class PhoneControl {
     }
   }
   execute(input: any): Promise<any> {
-    if (!input || !identifier(input.requestId) || !identifier(input.deviceId) || !identifier(input.deviceEpoch) || typeof input.expiresAt !== 'string' || !input.call || typeof input.call !== 'object') return Promise.resolve(result('failed', 'INVALID_REQUEST'));
+    if (!input || !validRequestId(input.requestId) || !identifier(input.deviceId) || !identifier(input.deviceEpoch) || typeof input.expiresAt !== 'string' || !input.call || typeof input.call !== 'object') return Promise.resolve(result('failed', 'INVALID_REQUEST'));
     const expires = Date.parse(input.expiresAt);
     if (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 60000) return Promise.resolve(result('failed', 'INVALID_EXPIRY'));
     const command: Command = { requestId: input.requestId, deviceId: input.deviceId, deviceEpoch: input.deviceEpoch, expiresAt: input.expiresAt, call: input.call };
@@ -114,7 +130,8 @@ export class PhoneControl {
   private sendCancel(requestId: string, deviceEpoch: string) {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: 'cancel', requestId, deviceEpoch }));
   }
-  cancel(requestId: string) {
+  cancel(requestId: unknown) {
+    if (!validRequestId(requestId)) return { ok: false, error: 'INVALID_REQUEST' };
     const entry = this.requests.get(requestId);
     if (!entry) return { ok: false, error: 'REQUEST_NOT_FOUND' };
     if (entry.result) return { ok: true, settled: true, result: entry.result };

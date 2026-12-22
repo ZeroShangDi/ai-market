@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
-function callPage(permission, lanHost = '') {
+function callPage(permission, lanHost = '', advertisedLanHost = '') {
   let load, hide, events;
   const records = [], routes = [], listeners = [];
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
@@ -19,7 +19,18 @@ function callPage(permission, lanHost = '') {
     '@/modules/call-history': { saveCallRecord: record => { records.push(record); return true; } },
     '@/modules/device-readiness': { requestRuntimePermissions: permission },
     '@/modules/voice/native-agent': { closeVoice: () => { counters.closes++; }, controlVoice: value => controls.push(value), supportsInlineVoiceLan: () => Boolean(lanHost), openInlineVoiceLan: (_url, host, port, fn) => { counters.opens++; routes.push({host, port}); listeners.push(fn); events = fn; }, openInlineVoice: (_url, fn) => { counters.opens++; listeners.push(fn); events = fn; } },
-    '@/services/agent-link': { AgentLinkError: class extends Error {}, findBinding: id => ({ agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }), requestVoiceSession: async (_binding, preferLan) => { counters.sessions++; return { url: 'https://voice.example/?ticket=' + counters.sessions, ...(preferLan ? { lanPort: 48093 } : {}) }; } }
+    '@/services/logger': { logger: { info() {}, warn() {} } },
+    '@/services/agent-link': {
+      AgentLinkError: class extends Error {},
+      findBinding: id => ({ agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }),
+      requestVoiceSession: async (_binding, preferLan) => {
+        counters.sessions++;
+        return {
+          url: 'https://voice.example/?ticket=' + counters.sessions,
+          ...(preferLan ? { lanPort: 48093, lanBaseUrl: advertisedLanHost ? 'http://' + advertisedLanHost : undefined } : {})
+        };
+      }
+    }
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
     { exports, require: id => modules[id], uni: { navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval });
@@ -70,10 +81,10 @@ test('failed call saves a failed record without claiming it connected', async ()
 });
 
 
-test('LAN failure closes the attempt and obtains one fresh ticket for the fallback', async () => {
-  const page = callPage(async () => {}, '192.168.27.152');
+test('uses the advertised LAN address and obtains a fresh fallback ticket on failure', async () => {
+  const page = callPage(async () => {}, '192.168.27.152', '192.168.31.99');
   await page.load();
-  assert.deepEqual(page.routes, [{host: '192.168.27.152', port: 48093}]);
+  assert.deepEqual(page.routes, [{host: '192.168.31.99', port: 48093}]);
   page.emit('error');
   page.listeners[0]('closed');
   page.listeners[0]('connected');

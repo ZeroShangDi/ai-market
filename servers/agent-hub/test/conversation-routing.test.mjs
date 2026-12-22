@@ -10,7 +10,7 @@ const router = new TurnRouter(new RuleTextIntentRouter());
 const turn = (text, extra = {}) => ({ kind: 'text', text, fromVoice: false, attachments: [], ...extra });
 
 test('text and transcribed speech share routing; attachments cannot enter fast text mode', async () => {
-  for (const [text, target] of [['你好', 'direct'], ['解释一下光合作用', 'direct'], ['查询任务进度', 'read'], ['翻看上次聊天记录', 'read'], ['继续上次的任务', 'agent'], ['搜索今天的天气', 'agent']]) {
+  for (const [text, target] of [['你好', 'direct'], ['补充回答桌面 Agent 的提问：\n格式？\n我的回答：PDF', 'agent'], ['解释一下光合作用', 'direct'], ['查询任务进度', 'read'], ['翻看上次聊天记录', 'read'], ['继续上次的任务', 'agent'], ['搜索今天的天气', 'agent']]) {
     const textRoute = await router.route(turn(text));
     const voiceRoute = await router.route(turn(text, { kind: 'voice', fromVoice: true }));
     assert.equal(textRoute.target, target, text);
@@ -27,20 +27,23 @@ test('invalid semantic output falls back; explicit status and tasks cannot be ov
   assert.equal((await semantic.route('部署这个项目')).target, 'agent');
 });
 
-test('configured desktop entries have a separate fast backend and require fast model configuration', async () => {
+test('desktop entries keep fast model configuration separate while missing LLM routes to Agent', async () => {
   const old = { ...process.env };
   try {
     process.env.CMB_CONTROLLER_URL = 'http://127.0.0.1:1';
     process.env.CMB_CONTROLLER_TOKEN = 'test';
     delete process.env.HUB_LLM_URL; delete process.env.HUB_LLM_MODEL; delete process.env.HUB_LLM_API_KEY;
     const entry = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
-    assert.notEqual(entry.dialogue, entry.agent);
     assert.equal(entry.dialogue.name, 'unconfigured');
-    await assert.rejects(entry.dialogue.reply('你好'), /配置快速模型/);
+    assert.equal(entry.agent.name, 'cmb');
+    assert.notEqual(entry.dialogue, entry.agent);
+    const chat = new ChatService(new AgentRegistry([entry]), null, router);
+    assert.equal((await chat.routeText('你好')).target, 'agent');
     process.env.HUB_LLM_URL = 'http://127.0.0.1:1'; process.env.HUB_LLM_MODEL = 'fast'; process.env.HUB_LLM_API_KEY = 'test';
     const first = buildConfiguredEntry({ id: 'codex', kind: 'cmb-controller' });
     const second = buildConfiguredEntry({ id: 'deepseek', kind: 'cmb-controller' });
     assert.equal(first.dialogue.name, 'llm');
+    assert.notEqual(first.dialogue, first.agent);
     assert.notEqual(first.dialogue, second.dialogue);
   } finally { for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key]; Object.assign(process.env, old); }
 });
@@ -58,12 +61,14 @@ test('read-only query avoids reply/send, and acknowledgement remains distinct fr
   const sent = [], activity = [], prompts = [];
   const direct = { name: 'llm', reply: async () => 'fast', summarize: async text => `摘要：${text}` };
   const agent = { name: 'cmb', reply: async text => { prompts.push(text); return '真实结果'; }, read: async query => `只读${query}` };
-  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null, router);
+  const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: direct, agent }]), null,
+    new TurnRouter(new RuleTextIntentRouter(), { complete: async () => JSON.stringify({notify:true,text:'模型决定提示'}) }));
   chat.attach({ send: async (text, attachments, source) => sent.push({ text, source }), setActivity: async (id, state) => activity.push(state) });
   await chat.handle({ id: '1', agent: 'codex', direction: 'in', text: '查询任务进度' });
   assert.equal(sent[0].text, '只读status'); assert.equal(prompts.length, 0);
   await chat.handle({ id: '2', agent: 'codex', direction: 'in', text: '部署这个项目' });
   assert.equal(sent[1].source.reason, 'acknowledgement');
+  assert.equal(sent[1].text, '模型决定提示');
   assert.equal(sent[2].text, '摘要：真实结果');
   assert.equal(sent[2].source.target, 'agent');
   assert.deepEqual(prompts, ['部署这个项目']);
@@ -90,5 +95,128 @@ test('short audio without ASR is rejected instead of being silently sent to a de
   chat.attach({ send: async text => sent.push(text), setActivity: async (id, state) => activity.push(state), download: async () => ({ buffer: Buffer.from('audio'), mime: 'audio/webm' }) });
   await chat.handle({ id: 'a', agent: 'codex', direction: 'in', type: 'audio', text: '', attachments: [{ id: 'file', name: 'voice.webm', mime: 'audio/webm' }] });
   assert.match(sent[0], /语音识别服务未配置/);
-  assert.deepEqual(activity, ['thinking', 'idle']);
+  assert.deepEqual(activity, []);
+});
+
+test('shared route only emits opt-in model notifications, even in Agent mode',async()=>{
+  const {runMessage,createRouter}=await import('../dist/routing/index.js')
+  for(const raw of ['{"notify":false}', 'bad', null, '{"notify":true,"text":"模型提示"}']) {
+    const notes=[]
+    const model={complete:async()=>{if(!raw)throw Error('offline');return raw}}
+    const {result}=await runMessage(createRouter(model),{mode:'agent',turn:turn('整理项目'),
+      direct:{name:'llm'},agent:{name:'ds',reply:async()=> 'done'},notify:async text=>notes.push(text)})
+    assert.equal(result.text,'done')
+    assert.deepEqual(notes,raw?.includes('模型提示')?['模型提示']:[])
+  }
+})
+
+test('a call returns a generated receipt, preserves pending input and delivers after hangup', async () => {
+  const sent = [], spoken = [], abort = new AbortController();
+  const answer = Promise.withResolvers(), delivered = Promise.withResolvers();
+  const direct = { name: 'llm', summarize: async text => text === '完成' ? '导出功能已加好。' : '我去安排导出功能。' };
+  let runs = 0;
+  const agent = { name: 'cmb', async reply(text, files, meta) {
+    runs++;
+    await meta.onPrompt({ kind: 'question', questions: [{ question: '文件格式？' }] }, meta.signal);
+    assert.equal(meta.signal.aborted, false);
+    return '完成';
+  } };
+  const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: direct, agent }]), {
+    async speak(call, text) { spoken.push([call, text]); if (abort.signal.aborted) throw Error('gone'); }
+  }, router);
+  chat.attach({ requestPrompt: () => answer.promise, send: async (text, files, source, id) => {
+    sent.push([id, text]); delivered.resolve();
+  } });
+  assert.equal(await chat.voiceTurn('给项目增加导出功能', 'a', undefined, abort.signal, 'call-a'), '我去安排导出功能。');
+  assert.match(spoken[0][1], /文件格式/);
+  abort.abort();
+  answer.resolve({ answers: { format: ['csv'] } });
+  await delivered.promise;
+  assert.equal(runs, 1);
+  assert.deepEqual(sent, [['a', '导出功能已加好。']]);
+  assert.deepEqual(spoken.at(-1), ['call-a', '导出功能已加好。']);
+});
+
+test('voice task failure reaches the original call and chat without replay', async () => {
+  const failed = Promise.withResolvers(), delivered = Promise.withResolvers(), spoken = [];
+  let runs = 0;
+  const agent = { name: 'cmb', reply() { runs++; return failed.promise; } };
+  const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: { name: 'unconfigured' }, agent }]),
+    { speak: async (id, text) => spoken.push([id, text]) }, router);
+  chat.attach({ send: async text => delivered.resolve(text) });
+  await chat.voiceTurn('执行任务', 'a', undefined, undefined, 'call-b');
+  failed.reject(Error('private details'));
+  const message = await delivered.promise;
+  assert.match(message, /没能正常/);
+  assert.deepEqual(spoken, [['call-b', message]]);
+  assert.equal(runs, 1);
+});
+
+test('early failure prevents a late model receipt from contradicting the error', async () => {
+  const model = Promise.withResolvers(), sent = [];
+  const direct = { name: 'llm', summarize: () => model.promise };
+  const agent = { name: 'cmb', reply: async () => { throw Error('offline'); } };
+  const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: direct, agent }]), null, router);
+  chat.attach({ send: async text => sent.push(text) });
+  await chat.handle({ direction: 'in', agent: 'a', text: '部署项目' });
+  model.resolve('正在处理。');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /offline/);
+});
+
+test('an explicit no-tools clause is preserved for speech and text before semantic routing', async () => {
+  const semantic = new TurnRouter(new LlmTextIntentRouter({ complete: async () => {
+    throw Error('unavailable');
+  } }));
+  for (const fromVoice of [false, true]) {
+    const input = turn('请执行连接测试，只回复测试成功，不调用任何工具。', { fromVoice });
+    const decision = await semantic.route(input);
+    assert.equal(decision.target, 'direct');
+    assert.equal(decision.needsTask, false);
+    assert.match(decision.reason, /no-tools/);
+  }
+});
+
+test('plain text layout applies to messages and summaries, not spoken replies', async () => {
+  const prompts = [];
+  const direct = new LlmDialogue({ complete: async messages => {
+    prompts.push(messages[0].content);
+    return '已完成。\n\n1. 第一项\n2. 第二项';
+  } });
+  await direct.reply('介绍一下');
+  await direct.reply('介绍一下', [], { fromVoice: true });
+  const plugin = (await import('../dist/conversation-plugin.js')).loadConversationPlugin();
+  const result = await plugin.run({ turn: turn('执行测试'), route: { target: 'agent' }, direct,
+    agent: { name: 'fixture', reply: async () => '测试完成' } });
+  for (const prompt of [prompts[0], prompts[2]]) {
+    assert.match(prompt, /纯文本/);
+    assert.match(prompt, /逐项换行/);
+  }
+  assert.doesNotMatch(prompts[1], /逐项换行/);
+  assert.match(result.text, /\n\n1\. 第一项\n2\. 第二项/);
+});
+
+test('voice recap uses only caller context, with no repeated desktop operation or cross-call memory', async () => {
+  const calls = [];
+  const direct = new LlmDialogue({ complete: async rows => { calls.push(rows); return '答复'; } });
+  const agent = { name: 'cmb', reply: () => assert.fail('recap must not start a task') };
+  const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: direct, agent }]), null, router);
+  const history = [{ role: 'user', content: '我喜欢蓝色' }, { role: 'assistant', content: '选蓝色。' }];
+  await chat.voiceTurn('刚才说了什么？', 'a', undefined, undefined, 'first', history);
+  assert.deepEqual(calls[0].slice(1, -1), history);
+  await chat.voiceTurn('你好', 'a', undefined, undefined, 'second');
+  assert.equal(calls[1].length, 2);
+  await direct.reply('你好', [], { history });
+  assert.equal(calls[2].length, 2);
+});
+
+test('barge-in during routing prevents a stale dispatch', async () => {
+  const abort = new AbortController();
+  const entry = { id: 'a', dialogue: { name: 'llm' }, agent: { name: 'cmb', reply: () => assert.fail('cancelled') } };
+  const chat = new ChatService(new AgentRegistry([entry]), null, {
+    route: async () => { abort.abort(); return { target: 'agent' }; }
+  });
+  chat.attach({ send: () => assert.fail('cancelled') });
+  await assert.rejects(chat.voiceTurn('执行任务', 'a', undefined, abort.signal, 'first'), { name: 'AbortError' });
 });

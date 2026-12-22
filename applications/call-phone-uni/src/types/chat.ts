@@ -1,3 +1,4 @@
+import type { RemoteMessage } from '../services/agent-link';
 export type AgentStatus = 'checking' | 'online' | 'offline' | 'busy' | 'lan' | 'public';
 
 export interface AgentConversation {
@@ -19,12 +20,14 @@ export interface AgentConversation {
   desktopName?: string;
 }
 
-export type ChatMessageType = 'text' | 'image' | 'voice' | 'video' | 'file' | 'time' | 'system' | 'call';
+export type ChatMessageType = 'text' | 'image' | 'voice' | 'video' | 'file' | 'time' | 'system' | 'call' | 'question';
 
 export interface MessageOrigin {
   target: 'direct' | 'agent';
   backend?: string;
   reason?: string;
+  taskId?: string;
+  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
 }
 
 export interface ChatAttachment {
@@ -49,6 +52,7 @@ export interface ChatMessage {
   attachments?: ChatAttachment[];
   /** 助手回复的来源，仅助手消息携带 */
   origin?: MessageOrigin;
+  question?: RemoteMessage;
 }
 
 export function statusText(status: AgentStatus): string {
@@ -62,7 +66,10 @@ export function statusText(status: AgentStatus): string {
 
 export function originText(origin?: MessageOrigin): string {
   if (!origin) return '';
-  if (origin.reason === 'acknowledgement') return '处理中';
+  if (origin.reason === 'acknowledgement') {
+    if (!origin.taskStatus) return '已交接';
+    return { processing: '处理中', completed: '已完成', failed: '处理失败', interrupted: '已中断' }[origin.taskStatus];
+  }
   if (origin.target === 'agent') return '桌面 Agent';
   return '直连 LLM';
 }

@@ -1,5 +1,6 @@
-/* AI Market Workbench renderer */
+/* 统子哥 renderer */
 const api = window.workbench;
+const modeConfig = window.ConversationModeConfig;
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
@@ -14,20 +15,7 @@ const state = {
   voiceEnabled: true
 };
 
-const PAGES = {
-  agents: {
-    title: 'Agent',
-    subtitle: '一台电脑，多个好友。手机扫码后，这里启用的 Agent 会分别出现在手机上。'
-  },
-  characters: {
-    title: '人设',
-    subtitle: ''
-  },
-  settings: {
-    title: '设置',
-    subtitle: '连接、模型、语音和工作目录。'
-  }
-};
+const PAGES = { chat: '聊天', triggers: '触发器', agents: '连接管理', characters: '角色库', settings: '设置' };
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -50,6 +38,8 @@ function toast(message) {
   toast.timer = setTimeout(() => { node.hidden = true; }, 2400);
 }
 
+window.chatToast = toast;
+
 function avatarHtml(agent, extra = '') {
   const icon = state.info?.agentIcons?.[agent.icon] || agent.icon || '';
   const initial = esc((agent.name || '?').slice(0, 1).toUpperCase());
@@ -60,50 +50,44 @@ function avatarHtml(agent, extra = '') {
 }
 
 function agentState(agent) {
-  const link = state.info.link || {};
-  if (!agent.installed) return { tone: 'off', text: '未检测到安装', pill: '未安装' };
-  if (!agent.enabled) return { tone: 'off', text: '已停用，不会出现在手机上', pill: '已停用' };
-  if (!agent.connectable) return { tone: 'warn', text: agent.connectHint || '已安装，等待接入', pill: '待接入' };
-  if (link.status === 'running') {
-    return { tone: 'ok', text: '已连接 · 局域网优先', pill: '运行中' };
-  }
-  return { tone: 'warn', text: '等待本地服务启动', pill: '未运行' };
+  return window.AgentPresentation.describe(agent, state.info);
 }
 
-function renderAll() {
+function renderAll({ preserveSettings = false } = {}) {
   if (!state.info) return;
+  window.DesktopChatView.configure(state.info);
   renderRail();
   renderTopbar();
   renderServiceStrip();
-  renderPage();
+  if (!preserveSettings || state.page !== 'settings') renderPage();
   renderDiag();
+  const statusRows = $('[data-agent-status-id]');
+  if (statusRows) {
+    const agent = state.info.agents.find(item => item.id === statusRows.dataset.agentStatusId);
+    if (agent) statusRows.innerHTML = agentStatusRows(agent);
+  }
 }
 
 function renderRail() {
-  $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.page === state.page));
-  const services = [state.info.link, state.info.hub, state.info.voice].filter(Boolean);
-  const running = services.filter((service) => service.status === 'running').length;
-  const broken = services.some((service) => service.status === 'error' || service.status === 'missing');
-  const dot = $('#rail-dot');
-  dot.className = 'dot ' + (broken ? 'bad' : running === services.length ? 'ok' : '');
-  $('#rail-state').textContent = broken ? '服务需要处理' : running === services.length ? '本地服务运行中' : `${running}/${services.length} 运行中`;
-  $('#rail-version').textContent = `Workbench ${state.info.app.version}`;
+  $$('.nav-item').forEach((item) => {
+    const active = item.dataset.page === state.page;
+    item.classList.toggle('active', active);
+    if (active) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
 }
 
 function renderTopbar() {
   const meta = PAGES[state.page] || PAGES.agents;
   const actions = [];
   if (state.page === 'agents') {
-    actions.push('<button class="btn ghost" data-act="refresh">刷新</button>');
-
-  } else if (state.page === 'characters') {
-    // TODO: 新增人物入口。
-  } else {
+    actions.push('<button class="btn refresh" data-act="refresh"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg>刷新</button>');
+  } else if (state.page === 'settings') {
     actions.push('<button class="btn ghost" data-act="diagnose">检测网络</button>');
     actions.push('<button class="btn primary" data-act="save-settings">保存设置</button>');
   }
   $('#topbar').innerHTML = `
-    <div class="title"><h1>${meta.title}</h1><p>${meta.subtitle}</p></div>
+    <div class="title"><h1>${meta}</h1></div>
     <div class="actions">${actions.join('')}</div>`;
 }
 
@@ -127,9 +111,33 @@ function renderServiceStrip() {
 
 function renderPage() {
   const pages = $('#pages');
+  pages.classList.toggle('chat-mode', state.page === 'chat');
+  if (state.page === 'chat') { window.DesktopChatView.mount(pages, state.info); pages.classList.remove('settings-mode'); return; }
+  window.DesktopChatView.unmount();
   if (state.page === 'agents') pages.innerHTML = agentsPage();
   else if (state.page === 'characters') pages.innerHTML = charactersPage();
-  else pages.innerHTML = settingsPage();
+  else if (state.page === 'triggers') renderTriggers(pages);
+  else {
+    pages.innerHTML = settingsPage();
+    const sections = $$('.settings-grid section');
+    const group = document.createElement('div');
+    group.className = 'preferences';
+    sections.forEach((section, i) => {
+      const button = document.createElement('button');
+      button.textContent = section.dataset.title;
+      button.onclick = () => {
+        state.preference = i;
+        sections.forEach((panel, j) => {
+          panel.hidden = i !== j;
+          group.children[j].setAttribute('aria-pressed', String(i === j));
+        });
+        pages.scrollTop = 0;
+      };
+      group.append(button);
+    });
+    pages.prepend(group);
+    group.children[state.preference || 0].onclick();
+  }
   pages.classList.toggle('settings-mode', state.page === 'settings');
 }
 
@@ -138,49 +146,63 @@ function renderPage() {
 function agentsPage() {
   const info = state.info;
   const agents = info.agents || [];
-  const cards = agents.map(agentCard).join('');
   const link = info.link || {};
-  const device = link.paired
-    ? `<div class="device">
-        <span class="phone">▤</span>
-        <div style="flex:1">
-          <b>${esc(link.device?.name || '已连接的手机')}</b><span>${link.phoneOnline && link.phoneTransport === 'public' ? '公网' : link.phoneOnline && link.phoneTransport === 'lan' ? '局域网' : '离线'}</span>
-          <span>配对一直保留，重启不用重扫</span>
-        </div>
-        <button class="btn small ghost" data-act="unpair">断开</button>
-      </div>`
-    : `<div class="empty" style="margin-top:14px">还没有连接手机，点击「连接手机」扫码连接。</div>`;
-
   return `
-    <div class="agent-grid">${cards || '<div class="empty">没有可接入的 Agent</div>'}</div>
-    <div class="section-head"><h2>我的手机</h2><div class="actions"><button class="btn primary" data-act="scan">连接手机</button></div></div>
-    ${device}
-  `;
+    <section class="connections">
+      <div class="section-head"><h2>本机 Agent</h2><span>${agents.filter(a => a.connected).length} / ${agents.length} 已连接</span></div>
+      <div class="agent-grid">${agents.map(agentCard).join('') || '<div class="empty">没有可接入的 Agent</div>'}</div>
+      <div class="section-head"><h2>手机</h2></div>
+      ${phoneRow(link)}
+    </section>`;
+}
+
+function phoneRow(link) {
+  const online = link.paired && link.phoneOnline;
+  const transport = link.phoneTransport === 'public' ? '公网' : link.phoneTransport === 'lan' ? '局域网' : '在线';
+  return `<div class="device">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M10.5 19h3"/></svg>
+        <div class="agent-identity"><b>${link.paired ? esc(link.device?.name || '已配对手机') : '尚未配对'}</b>
+        <div class="agent-ws">${online ? transport : link.paired ? '已配对 · 离线' : '使用手机 App 扫码连接'}</div></div>
+        ${link.paired ? '<button class="btn ghost" data-act="unpair">断开</button>' : ''}
+        <button class="connect-action" data-act="scan">连接手机</button>
+      </div>`;
+}
+
+function updatePhone() {
+  const row = $('.connections .device');
+  if (!row) return;
+  const template = document.createElement('template');
+  template.innerHTML = phoneRow(state.info.link);
+  const next = template.content.firstElementChild;
+  if (!row.isEqualNode(next)) row.replaceWith(next);
 }
 
 function agentBadges(agent) {
-  if (!agent.installationKnown) return '<span class="state-pill warn">检查中</span>';
-  if (!agent.installed) return '<span class="state-pill bad">未安装</span>';
-  return [
-    `<span class="state-pill ${agent.connected ? 'ok' : 'warn'}">${agent.connected ? '已连接' : '未连接'}</span>`,
-    `<span class="state-pill ${agent.running ? 'ok' : 'off'}">${agent.running ? '已启动' : '未启动'}</span>`,
-    `<span class="state-pill ${agent.enabled ? 'ok' : 'off'}">${agent.enabled ? '已启用' : '已停用'}</span>`
-  ].join('');
+  const view = agentState(agent);
+  return `<span class="state-pill ${view.tone}">${esc(view.label)}</span><span class="agent-runtime">${agent.installationKnown ? agent.installed ? '已安装' : '未安装' : '检测安装中'} · ${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</span>`;
 }
 
 function agentCard(agent) {
-  const actions = [`<button class="btn small" data-act="agent-detail" data-id="${esc(agent.id)}">详情</button>`, `<button class="btn small ghost" data-act="agent-test" data-id="${esc(agent.id)}">测试</button>`];
-  if (agent.installed) actions.push(agent.enabled
-    ? `<button class="btn small ghost" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="0">停用</button>`
-    : `<button class="btn small primary" data-act="agent-toggle" data-id="${esc(agent.id)}" data-on="1">启用</button>`);
-  return `<article class="agent-card ${agent.enabled && agent.installed ? '' : 'off'}">
-    <div class="agent-head">
+  const id = esc(agent.id);
+  const path = esc(agent.workspace || '默认工作目录');
+  const connect = agent.installed && !agent.connected;
+  const name = esc(agent.name);
+  return `<article class="agent-card">
+    <button class="card-detail" title="查看详情 · ${path}" data-act="agent-detail" data-id="${id}" aria-label="查看 ${name} 详情">
       ${avatarHtml(agent)}
-      <div class="agent-identity"><div class="agent-name">${esc(agent.name)}</div><div class="agent-badges">${agentBadges(agent)}</div></div>
-      <span class="agent-surface">${agent.surface === 'cli' ? 'CLI' : 'Desktop'}</span>
+      <span class="agent-identity"><b>${name}</b><span class="surface">${agent.surface === 'cli' ? '命令行' : '桌面端'}</span></span>
+    </button>
+    <div class="agent-actions">
+      <button class="test-action" data-act="agent-test" data-id="${id}" aria-label="测试 ${name} 连接" title="测试 ${name} 连接">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+      </button>
+      ${connect ? `<button class="connect-action" data-act="agent-connect" data-id="${id}" aria-label="连接 ${name}">连接</button>` : ''}
     </div>
-    <div class="agent-ws" title="${esc(agent.workspace)}">${esc(agent.workspace)}</div>
-    <div class="agent-actions">${actions.join('')}</div>
+    <div class="agent-card-status">${agentBadges(agent)}</div>
+    <div class="agent-ws">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>
+      <span>${path}</span>
+    </div>
   </article>`;
 }
 
@@ -269,83 +291,123 @@ function characterCard(item, users) {
 
 function settingsPage() {
   const s = state.info.settings;
+  const configured = modeConfig.hasLlmConfiguration(s.model);
+  const mode = modeConfig.normalizeMode(s.conversationMode, configured);
   state.voiceEnabled = s.voice.enabled;
   state.launchAtLogin = s.ui.launchAtLogin;
   const models = state.info.voiceModels || [];
   const modelRows = models.map((model) => `
     <div class="kv"><span>${esc(model.name)}</span><b>${model.installed ? fmtBytes(model.bytes) : '未安装'}</b></div>`).join('');
+  const permission = [
+    ['ask', '每次询问', '执行前请求确认'],
+    ['standard', '工作目录内自动', '允许在工作目录内自动执行'],
+    ['full', '不限制', '允许访问工作目录以外的位置']
+  ].map(([value, name, detail]) => `<label class="permission-choice">
+    <input type="radio" name="permission" value="${value}" ${s.permission === value ? 'checked' : ''}>
+    <span>${name}<small>${detail}</small></span>
+  </label>`).join('');
   return `
   <div class="settings-grid">
-    <section class="card-block">
-      <h3>通用</h3>
-      <p class="desc">桌面名称会显示在手机的连接信息里。</p>
-      <div class="field"><label>桌面名称</label><input id="s-desktopName" value="${esc(s.desktopName)}"></div>
-      <div class="field"><label>通用工作目录</label>
-        <div class="row"><input id="s-workspaceRoot" value="${esc(s.workspaceRoot)}">
-        <button class="btn small" data-act="open-workspace">打开</button></div>
-        <p class="hint">每个 Agent 默认使用 <code>工作目录/&lt;agent&gt;-workspace</code></p>
+    <section data-title="通用">
+      <h3>这台电脑</h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-desktopName">桌面名称<small>显示在手机的连接信息中</small></label>
+          <input id="s-desktopName" value="${esc(s.desktopName)}"></div>
+        <div class="pref-row"><label for="s-workspaceRoot">工作目录</label>
+          <div class="path-control"><input id="s-workspaceRoot" value="${esc(s.workspaceRoot)}" spellcheck="false">
+            <button class="btn small" data-act="choose-workspace">选择…</button>
+            <button class="btn small ghost" data-act="open-workspace">打开</button>
+          </div>
+        </div>
       </div>
-      <div class="field"><label>默认权限</label>
-        <select id="s-permission">
-          <option value="ask" ${s.permission === 'ask' ? 'selected' : ''}>每次询问</option>
-          <option value="standard" ${s.permission === 'standard' ? 'selected' : ''}>工作目录内自动</option>
-          <option value="full" ${s.permission === 'full' ? 'selected' : ''}>不限制</option>
-        </select>
-        <p class="hint">权限由接入层执行，界面只负责传递。</p>
+      <h3 id="permissions-title">默认权限</h3>
+      <div class="pref-group" role="radiogroup" aria-labelledby="permissions-title">${permission}</div>
+    </section>
+    <section data-title="网络">
+      <h3>局域网</h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-net-port">连接端口</label><input id="s-net-port" type="number" min="1024" max="65535" value="${esc(s.network.port)}"></div>
+      </div>
+      <h3>外网访问 <small>可选</small></h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-net-public">消息地址</label><input id="s-net-public" placeholder="https://home.example.com" value="${esc(s.network.publicUrl)}"></div>
+        <div class="pref-row"><label for="s-net-voice">语音地址</label><input id="s-net-voice" placeholder="https://voice.example.com:48093" value="${esc(s.network.voicePublicUrl)}"></div>
+      </div>
+      <p class="hint">手机优先通过局域网连接。语音需要单独的 HTTPS 入口。</p>
+    </section>
+    <section data-title="模型">
+      <h3>对话</h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-conversation-mode">对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent。配置完整后可选择全部模式，保存后生效。">?</span></label>
+          <select id="s-conversation-mode">
+            ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <h3>语言模型 <small id="s-model-configured">${configured ? '已配置' : '未配置'}</small></h3>
+      <div class="pref-group">
+        <div class="pref-row"><label for="s-model-url">API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
+        <div class="pref-row"><label for="s-model-name">模型名称</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
+        <div class="pref-row"><label for="s-model-key">API Key</label><input id="s-model-key" type="password" autocomplete="off" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
+        ${s.model.hasKey ? '<div class="pref-row"><button class="btn small ghost" data-act="clear-model">清除模型配置</button></div>' : ''}
       </div>
     </section>
-
-    <section class="card-block">
-      <h3>网络</h3>
-      <p class="desc">默认走局域网。填了外网地址后，手机会在局域网不通时自动切换。</p>
-      <div class="field"><label>局域网端口</label><input id="s-net-port" type="number" min="1024" max="65535" value="${esc(s.network.port)}"></div>
-      <div class="field"><label>外网地址（可选）</label><input id="s-net-public" placeholder="https://home.example.com" value="${esc(s.network.publicUrl)}"></div>
-      <div class="field"><label>语音外网地址（可选）</label><input id="s-net-voice" placeholder="https://voice.example.com:48093" value="${esc(s.network.voicePublicUrl)}"></div>
-      <p class="hint">外网地址需要指向本机 agent-link 端口，或由反代转发；语音需要单独一条 HTTPS 入口。</p>
-    </section>
-
-    <section class="card-block">
-      <h3>模型</h3>
-      <p class="desc">不填时是 echo 模式，只用于联调。</p>
-      <div class="field"><label>API 地址</label><input id="s-model-url" placeholder="https://api.deepseek.com/v1" value="${esc(s.model.url)}"></div>
-      <div class="field"><label>模型名</label><input id="s-model-name" placeholder="deepseek-flash" value="${esc(s.model.model)}"></div>
-      <div class="field"><label>API Key</label><input id="s-model-key" type="password" placeholder="${s.model.hasKey ? '已保存，留空表示不修改' : '未设置'}"></div>
-    </section>
-
-    <section class="card-block">
-      <h3>语音</h3>
-      <p class="desc">本地识别与合成，不配置就不启用语音。</p>
-      <div class="switch"><div><b>启用语音服务</b><span>启动时托管 voice 进程</span></div>
-        <button class="toggle ${s.voice.enabled ? 'on' : ''}" id="s-voice-toggle" data-act="voice-toggle"></button></div>
-      <div class="field" style="margin-top:12px"><label>语音识别</label>
-        <select id="s-voice-stt">
-          <option value="local-qwen" ${s.voice.stt === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-ASR</option>
-          <option value="local-whisper" ${s.voice.stt === 'local-whisper' ? 'selected' : ''}>本地 Whisper</option>
-          <option value="cloud" ${s.voice.stt === 'cloud' ? 'selected' : ''}>云端接口</option>
-        </select>
+    <section data-title="语音">
+      <h3>通话</h3>
+      <div class="pref-group">
+        <div class="pref-row"><span>启用语音服务</span>
+          <button class="toggle ${s.voice.enabled ? 'on' : ''}" id="s-voice-toggle" role="switch" aria-label="启用语音服务" aria-checked="${s.voice.enabled}" data-act="voice-toggle"></button></div>
+        <div class="pref-row"><label for="s-voice-stt">语音识别</label>
+          <select id="s-voice-stt">
+            <option value="local-qwen" ${s.voice.stt === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-ASR</option>
+            <option value="local-whisper" ${s.voice.stt === 'local-whisper' ? 'selected' : ''}>本地 Whisper</option>
+            <option value="cloud" ${s.voice.stt === 'cloud' ? 'selected' : ''}>云端接口</option>
+          </select></div>
+        <div class="pref-row"><label for="s-voice-tts">语音合成</label>
+          <select id="s-voice-tts">
+            <option value="local-qwen" ${s.voice.tts === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-TTS</option>
+            <option value="cloud" ${s.voice.tts === 'cloud' ? 'selected' : ''}>云端接口</option>
+          </select></div>
       </div>
-      <div class="field"><label>语音合成</label>
-        <select id="s-voice-tts">
-          <option value="local-qwen" ${s.voice.tts === 'local-qwen' ? 'selected' : ''}>本地 Qwen3-TTS</option>
-          <option value="cloud" ${s.voice.tts === 'cloud' ? 'selected' : ''}>云端接口</option>
-        </select>
-      </div>
-      <div class="field"><label>模型状态</label>${modelRows || '<p class="hint">未检测</p>'}
-        <div class="form-foot"><button class="btn small" data-act="open-models">打开模型目录</button></div>
-      </div>
+      <h3>本地模型 <button class="btn small" data-act="open-models">打开模型目录</button></h3>
+      <div class="pref-group">${modelRows || '<div class="pref-row">未检测到模型</div>'}</div>
     </section>
-
-
-    <section class="card-block">
-      <h3>启动</h3>
-      <p class="desc">Workbench 常驻托盘，关闭窗口不退出。</p>
-      <div class="switch"><div><b>开机启动</b><span>下次启动系统时自动运行</span></div>
-        <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" data-act="launch-toggle"></button></div>
-      <div class="kv"><span>版本</span><b>${esc(state.info.app.version)}</b></div>
-      <div class="kv"><span>Electron</span><b>${esc(state.info.app.electron)}</b></div>
+    <section data-title="启动">
+      <h3>登录与启动</h3>
+      <div class="pref-group">
+        <div class="pref-row"><span>开机启动<small>关闭窗口后，工作台仍会在后台运行</small></span>
+          <button class="toggle ${s.ui.launchAtLogin ? 'on' : ''}" role="switch" aria-label="开机启动" aria-checked="${s.ui.launchAtLogin}" data-act="launch-toggle"></button></div>
+      </div>
+      <h3>关于统子哥</h3>
+      <div class="pref-group">
+        <div class="pref-row"><span>工作台版本</span><span>${esc(state.info.app.version)}</span></div>
+        <div class="pref-row"><span>Electron</span><span>${esc(state.info.app.electron)}</span></div>
+      </div>
     </section>
   </div>`;
 }
+
+// Draft availability is presentation only; saveSettings and the plugin enforce the same policy.
+function syncConversationModeOptions() {
+  const select = $('#s-conversation-mode');
+  if (!select) return;
+  const configured = modeConfig.hasLlmConfiguration({
+    url: $('#s-model-url').value,
+    model: $('#s-model-name').value,
+    key: $('#s-model-key').value,
+    hasKey: state.info.settings.model.hasKey
+  });
+  select.value = modeConfig.normalizeMode(select.value, configured);
+  for (const option of select.options) option.disabled = option.value !== 'agent' && !configured;
+  $('#s-model-configured').textContent = `${configured ? '已配置' : '未配置'}（未保存）`;
+}
+
+document.addEventListener('input', event => {
+  if (event.target.matches('#s-model-url, #s-model-name, #s-model-key')) syncConversationModeOptions();
+});
+document.addEventListener('change', event => {
+  if (event.target.matches('#s-conversation-mode')) syncConversationModeOptions();
+});
 
 /* ---------------- diagnostics ---------------- */
 
@@ -364,6 +426,7 @@ async function loadDiagnostics() {
 
 function renderDiag() {
   const bar = $('#diagbar');
+  bar.setAttribute('aria-expanded', String(state.diagOpen));
   const items = state.diagnostics;
   if (!items.length) {
     bar.innerHTML = '<span class="diag-item">正在检测…</span><span class="diag-spacer"></span><span>详情</span>';
@@ -422,6 +485,16 @@ function closeQr() {
   clearInterval(state.qrTimer);
 }
 
+function agentStatusRows(agent) {
+  const view = agentState(agent);
+  return `<h3>状态</h3>
+    <div class="kv"><span>安装</span><b>${agent.installationKnown ? agent.installed ? '已安装' : '未安装' : '检查中'}</b></div>
+    <div class="kv"><span>运行</span><b>${agent.running ? '已运行' : agent.surface === 'cli' ? '按需启动' : '未运行'}</b></div>
+    <div class="kv"><span>连接</span><div><b>${esc(view.label)}</b><span class="status-reason">${esc(view.detail)}</span></div></div>
+    <div class="kv"><span>发送</span><b>${view.canSend ? '可发送' : '不可发送'}</b></div>
+`;
+}
+
 /* ---------------- drawer ---------------- */
 
 function openDrawer(html) {
@@ -470,14 +543,7 @@ async function openAgentDrawer(id) {
       </select>
     </div>
 
-    <div class="drawer-section agent-status-rows">
-      <h3>状态</h3>
-      <div class="kv"><span>安装</span><b>${fresh.installationKnown ? fresh.installed ? '已安装' : '未安装' : '检查中'}</b></div>
-      <div class="kv"><span>连接</span><div><b>${fresh.connected ? '已连接' : '未连接'}</b>${fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
-      <div class="kv"><span>启动</span><div><b>${fresh.running ? '已启动' : '未启动'}</b>${fresh.surface === 'cli' && !fresh.running ? '<span class="status-reason">发送消息时按需启动</span>' : ''}</div></div>
-      <div class="kv"><span>手机好友</span><b>${fresh.enabled ? '已启用' : '已停用'}</b></div>
-      <div class="kv"><span>可用性</span><div><b>${fresh.checking ? '检查中' : fresh.available ? '可使用' : '暂不可用'}</b>${fresh.available || !fresh.connected ? '' : `<span class="status-reason">${esc(connector.detail || fresh.connectHint)}</span>`}</div></div>
-    </div>
+    <div class="drawer-section agent-status-rows" data-agent-status-id="${esc(fresh.id)}">${agentStatusRows(fresh)}</div>
 
     <div class="form-foot" style="margin-top:24px">
       <button class="btn ghost" data-act="drawer-close">取消</button>
@@ -640,12 +706,9 @@ const actions = {
     toast('已断开');
   },
   'agent-detail': (el) => openAgentDrawer(el.dataset.id),
-  'agent-toggle': async (el) => {
-    const on = el.dataset.on === '1';
-    await api.updateAgent(el.dataset.id, { enabled: on });
-    state.info = await api.info();
+  'agent-connect': async (el) => {
+    state.info = await api.connectAgent(el.dataset.id);
     renderAll();
-    toast(on ? '已启用' : '已停用');
   },
   'agent-save': async (el) => {
     const id = el.dataset.id;
@@ -689,16 +752,27 @@ const actions = {
     } finally { el.disabled = false; }
   },
   'drawer-close': closeDrawer,
+  'clear-model': async el => {
+    if (el.disabled) return;
+    el.disabled = true;
+    try {
+      state.info = await api.saveSettings({ clearModel: true });
+      renderAll();
+      toast('模型配置已清除');
+    } finally { el.disabled = false; }
+  },
   'save-settings': async () => {
+    syncConversationModeOptions();
     const value = {
       desktopName: $('#s-desktopName').value.trim(),
       workspaceRoot: $('#s-workspaceRoot').value.trim(),
-      permission: $('#s-permission').value,
+      permission: $('input[name=permission]:checked').value,
       network: {
         port: Number($('#s-net-port').value),
         publicUrl: $('#s-net-public').value.trim(),
         voicePublicUrl: $('#s-net-voice').value.trim()
       },
+      conversationMode: $('#s-conversation-mode').value,
       model: {
         url: $('#s-model-url').value.trim(),
         model: $('#s-model-name').value.trim(),
@@ -721,15 +795,22 @@ const actions = {
       toast(String(error.message || error).replace(/^Error invoking remote method '[^']+': /, ''));
     }
   },
-  'voice-toggle': () => {
+  'voice-toggle': (el) => {
     state.voiceEnabled = !state.voiceEnabled;
-    $('#s-voice-toggle').classList.toggle('on', state.voiceEnabled);
+    el.classList.toggle('on', state.voiceEnabled);
+    el.setAttribute('aria-checked', String(state.voiceEnabled));
   },
   'launch-toggle': (el) => {
     state.launchAtLogin = !state.launchAtLogin;
     el.classList.toggle('on', state.launchAtLogin);
+    el.setAttribute('aria-checked', String(state.launchAtLogin));
   },
   'open-models': () => api.openPath(`${state.info.link?.endpoint ? '' : ''}`).catch(() => {}),
+  'choose-workspace': async () => {
+    const field = $('#s-workspaceRoot');
+    const selected = await api.selectDirectory(field.value);
+    if (selected) field.value = selected;
+  },
   'open-workspace': () => api.openPath($('#s-workspaceRoot').value.trim()).catch((error) => toast(String(error.message || error))),
   'open-path': (el) => api.openPath(el.dataset.path).catch((error) => toast(String(error.message || error))),
   'restart': async (el) => {
@@ -747,6 +828,166 @@ const actions = {
   }
 };
 
+function renderTriggers(pages) {
+  const agents = state.info.agents.filter(a => a.installed);
+  const signature = JSON.stringify(agents.map(a => [a.id, a.name, a.workspace]));
+  if ($('#trigger-list')?.dataset.agents === signature) return;
+  const draft = $('#trigger-name')?.value || '';
+  pages.innerHTML = `
+    <section class="trigger-layout">
+      <div class="card-block">
+        <div class="field"><label for="trigger-name">名称</label>
+          <input id="trigger-name" maxlength="60" placeholder="例如，企微助手"></div>
+        <div class="field"><label for="trigger-agent">Agent</label>
+          <select id="trigger-agent">${agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option>暂无已安装的 Agent</option>'}</select></div>
+        <div class="field"><label for="trigger-dir">工作目录</label>
+          <div class="row"><input id="trigger-dir" readonly value="${esc(agents[0]?.workspace)}">
+          <button class="btn ghost" data-act="trigger-dir">选择目录</button></div></div>
+        <div class="field"><label for="trigger-kind">接入方式</label>
+          <select id="trigger-kind"><option value="ws">通用 WebSocket</option></select></div>
+        <div id="channel-fields"></div>
+        <button id="channel-test" hidden class="btn ghost" data-act="trigger-test">测试连接</button>
+        <button class="btn primary" data-act="trigger-create" ${agents.length ? '' : 'disabled'}>创建触发器</button>
+      </div>
+      <div id="trigger-list"></div>
+    </section>`;
+  $('#trigger-list').dataset.agents = signature;
+  $('#trigger-name').value = draft;
+  $('#trigger-agent').onchange = event => {
+    $('#trigger-dir').value = agents.find(a => a.id === event.target.value)?.workspace || '';
+  };
+  refreshTriggers().catch(error => toast(error.message));
+}
+
+function triggerStatus(item) {
+  const task = item.waiting ? '等待答复' : item.running ? '执行中' : '空闲';
+  return [item.online ? 'Agent 在线' : 'Agent 离线', item.enabled===false?'已停用':item.channel ? '渠道 '+item.channel+' · WS '+(item.connected?'已连接':'未连接') : item.connected + ' 个连接', task, '排队 ' + item.pending].join(' · ');
+}
+
+setInterval(async () => {
+  const list = $('#trigger-list');
+  if (!list || document.hidden) return;
+  try {
+    const { items } = await api.triggers();
+    for (const item of items) {
+      const node = list.querySelector('[data-trigger-status="' + item.id + '"]');
+      if (node) node.textContent = triggerStatus(item);
+    }
+  } catch { /* Refresh on next tick. */ }
+}, 2500);
+
+function integrationFields(plugin, edit=false) {
+  return (plugin?.fields||[]).map(f=>`<label class="field">${esc(f.label)}
+    <input data-config="${esc(f.key)}" type="${f.private?'password':'text'}" autocomplete="off"
+      maxlength="2048" placeholder="${edit?'留空保留原值':'请输入 '+esc(f.label)}"></label>`).join('');
+}
+
+function channelValues(root) {
+  return Object.fromEntries($$('[data-config]',root).map(el=>[el.dataset.config,el.value.trim()]));
+}
+
+function initChannelForm(catalog) {
+  const select=$('#trigger-kind');
+  if (!select || select.dataset.ready) return;
+  select.dataset.ready='1';
+  for(const p of catalog)select.add(new Option(p.label,p.id));
+  select.onchange=()=>{
+    $('#channel-fields').innerHTML=integrationFields(catalog.find(p=>p.id===select.value));
+    $('#channel-test').hidden=select.value==='ws';
+  };
+}
+
+function channelControls(item,plugin) {
+  const btn=(action,label)=>`<button class="btn small" data-act="trigger-manage" data-op="${action}" data-id="${esc(item.id)}">${label}</button>`;
+  return `<div class="trigger-row">
+    ${item.kind!=='ws'?'':`<code>${esc(item.id)}</code><button class="btn small" data-act="trigger-copy">复制 ID</button>
+    <button class="btn small" data-act="trigger-secret" data-id="${esc(item.id)}">复制密钥</button>`}
+    ${item.enabled===false?btn('enable','启用'):btn('disable','停用')}
+    ${plugin?(item.enabled===false?btn('settings','修改配置'):btn('restart','重新连接')):''}
+    ${btn('logs','日志')}
+    <button class="btn small" data-act="trigger-remove" data-id="${esc(item.id)}">删除</button>
+  </div>
+  <div class="channel-editor" hidden>${integrationFields(plugin,true)}${btn('edit','验证并保存')}</div>
+  <pre class="channel-log" hidden></pre>`;
+}
+
+async function refreshTriggers() {
+  const list = $('#trigger-list');
+  const { url, items, catalog=[] } = await api.triggers();
+  if (!list?.isConnected) return;
+  initChannelForm(catalog);
+  list.innerHTML = `
+    <div class="trigger-row"><code>${esc(url || 'WS 未监听，请检查 34210 端口并重启工作台')}</code>
+      ${url ? '<button class="btn small" data-act="trigger-copy">复制地址</button>' : ''}</div>
+    ${items.map(item => {
+      const plugin=catalog.find(p=>p.id===item.kind);
+      return `<article class="card-block">
+        <h3>${esc(item.name)} · ${esc(state.info.agents.find(a => a.id === item.agentId)?.name || item.agentId)}</h3>
+        <div class="desc">${esc(plugin?.label||'通用 WebSocket')} · ${esc(item.workspace)}</div>
+        <div class="desc" data-trigger-status="${esc(item.id)}">${esc(triggerStatus(item))}</div>
+        ${channelControls(item,plugin)}
+      </article>`;
+    }).join('') || '<div class="muted">暂无触发器</div>'}`;
+}
+
+Object.assign(actions,{
+  'trigger-test':async button=>{
+    button.disabled=true;
+    try {
+      await api.manageTrigger('check',{kind:$('#trigger-kind').value,values:channelValues($('#channel-fields'))});
+      toast('连接验证通过');
+    } finally {button.disabled=false;}
+  },
+  'trigger-manage':async button=>{
+    const {id,op}=button.dataset;
+    const article=button.closest('article');
+    const editor=$('.channel-editor',article);
+    if(op==='settings'){editor.hidden=!editor.hidden;return;}
+    button.disabled=true;
+    try{
+      const result=await api.manageTrigger(op,{id,values:channelValues(editor)});
+      if(op==='logs'){
+        const log=$('.channel-log',article);
+        log.hidden=!log.hidden;
+        log.textContent=result.map(x=>[new Date(x.at).toLocaleString(),x.event,x.ref,x.code].filter(Boolean).join('  ')).join('\n')||'暂无日志';
+        return;
+      }
+      await refreshTriggers();
+      if(op==='edit')toast('配置已保存，可启用渠道');
+    } finally {button.disabled=false;}
+  }
+});
+Object.assign(actions, {
+  'trigger-dir': async () => {
+    const input = $('#trigger-dir');
+    const selected = await api.selectDirectory(input.value);
+    if (selected) input.value = selected;
+  },
+  'trigger-create': async button => {
+    button.disabled = true;
+    const name = $('#trigger-name');
+    try {
+      await api.createTrigger({ kind: $('#trigger-kind').value, values:channelValues($('#channel-fields')), name: name.value, agentId: $('#trigger-agent').value, workspace: $('#trigger-dir').value });
+      name.value = '';
+      $('#channel-fields').querySelectorAll('input').forEach(el=>el.value='');
+      await refreshTriggers();
+    } finally { button.disabled = false; }
+  },
+  'trigger-copy': async button => {
+    await navigator.clipboard.writeText(button.parentNode.querySelector('code').textContent);
+    toast('已复制');
+  },
+  'trigger-secret': async button => {
+    await api.copyTriggerSecret(button.dataset.id);
+    toast('密钥已复制，请妥善保管');
+  },
+  'trigger-remove': async button => {
+    if (!confirm('删除触发器并断开连接？已提交给 Agent 的任务可能继续执行。')) return;
+    await api.removeTrigger(button.dataset.id);
+    await refreshTriggers();
+  }
+});
+
 /* fix open-models */
 actions['open-models'] = async () => {
   const models = state.info.voiceModels || [];
@@ -758,6 +999,8 @@ actions['open-models'] = async () => {
 document.addEventListener('click', async (event) => {
   const nav = event.target.closest('.nav-item');
   if (nav) {
+    if (nav.dataset.page === state.page) return;
+    $('#pages').scrollTop = 0;
     state.page = nav.dataset.page;
     renderAll();
     return;
@@ -813,20 +1056,30 @@ document.addEventListener('keydown', (event) => {
       else if (state.page === 'agents') openAgentDrawer(target).catch(() => {});
     }, 900);
   } catch (error) {
-    document.body.innerHTML = `<pre style="padding:40px;font:13px/1.6 monospace">Workbench 启动失败\n${esc(error.stack || error.message || error)}</pre>`;
+    document.body.innerHTML = `<pre style="padding:40px;font:13px/1.6 monospace">统子哥启动失败\n${esc(error.stack || error.message || error)}</pre>`;
   }
 })();
 
 api.onInfoChanged((info) => {
   state.info = info;
-  renderAll();
+  if (state.page === 'settings' && $('.preferences')) {
+    renderRail();
+    renderServiceStrip();
+  } else renderAll({ preserveSettings: true });
 });
 
 api.onLinkChanged((link) => {
   if (!state.info) return;
+  const addressChanged = state.info.link.endpoint !== link.endpoint;
   state.info.link = link;
-  renderAll();
+  if (state.page === 'chat') renderAll({ preserveSettings: true });
+  else {
+  renderRail();
+  renderServiceStrip();
+  updatePhone();
+  }
   if (link.paired) closeQr();
+  else if (addressChanged && !$('#qr-modal').hidden) void openQr();
 });
 
 // 服务和网络可在启动后改变，独立复检，不依赖当前页面或手机绑定状态。
@@ -836,7 +1089,13 @@ let statusRefreshing = false;
 setInterval(async () => {
   if (statusRefreshing || !state.info || state.page !== 'agents' || !$('#agent-drawer').hidden) return;
   statusRefreshing = true;
-  try { Object.assign(state.info.link, await api.phoneStatus()); renderPage(); } catch { /* Keep the last visible state. */ }
+  try {
+    const status = await api.phoneStatus();
+    if (state.page === 'agents') {
+      Object.assign(state.info.link, status);
+      updatePhone();
+    }
+  } catch { /* Keep the last visible state. */ }
   finally { statusRefreshing = false; }
 }, 10000);
 

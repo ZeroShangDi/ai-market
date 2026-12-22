@@ -1,0 +1,4 @@
+interface:
+  display_name: "开发流程"
+  short_description: "开发流程：按编号需求协调开发、精简沟通并保留可恢复的交付状态"
+  default_prompt: "使用 $development-flow，按项目已约定的多会话开发流程执行。"

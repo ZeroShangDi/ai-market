@@ -1,6 +1,7 @@
 import type { LlmClient } from './llm.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import type { CmbAdapter } from './adapters/cmb.js';
+import type { HandleAgentPrompt } from './agent-control.js';
 
 export interface DialogueAttachment {
   buffer: Buffer;
@@ -8,18 +9,25 @@ export interface DialogueAttachment {
   mime: string;
 }
 
+export type CallHistory = Array<{role: 'user' | 'assistant'; content: string}>;
+
 export interface DialogueMeta {
+  history?: CallHistory;
+  onText?: (text: string) => Promise<void>;
+  signal?: AbortSignal;
   fromVoice?: boolean;
   onAccepted?: () => Promise<void>;
+  onPrompt?: HandleAgentPrompt;
   needsSearch?: boolean;
   needsTask?: boolean;
 }
 
 export interface DialogueBackend {
   readonly name: string;
+  stopTurn?(signal: AbortSignal): Promise<boolean>;
   reply(text: string, attachments?: DialogueAttachment[], meta?: DialogueMeta): Promise<string>;
   read?(query: 'status' | 'history'): Promise<unknown>;
-  summarize?(text: string, prompt: string): Promise<string>;
+  summarize?(text: string, prompt: string, signal?: AbortSignal): Promise<string>;
 }
 
 export class EchoDialogue implements DialogueBackend {
@@ -40,10 +48,13 @@ export class LlmDialogue implements DialogueBackend {
   readonly name = 'llm';
   constructor(private readonly llm: LlmClient) {}
   async reply(text: string, _attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
-    return this.llm.complete([{ role: 'system', content: loadConversationPlugin().directPrompt }, { role: 'user', content: text }], meta.onAccepted);
+    const plugin = loadConversationPlugin();
+    const messages = [{ role: 'system' as const, content: meta.fromVoice ? plugin.voicePrompt : plugin.directPrompt }, ...(meta.fromVoice ? meta.history || [] : []), { role: 'user' as const, content: text }];
+    if (meta.onText) return this.llm.stream(messages, meta.onText, meta.signal);
+    return this.llm.complete(messages, meta.onAccepted, meta.signal);
   }
-  async summarize(text: string, prompt: string): Promise<string> {
-    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: text.slice(0, 16000) }]);
+  async summarize(text: string, prompt: string, signal?: AbortSignal): Promise<string> {
+    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: text.slice(0, 16000) }], undefined, signal);
   }
 }
 

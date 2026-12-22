@@ -1,16 +1,19 @@
+import { Integrations } from './integrations';
+import { startTriggers } from './triggers';
 import path from 'node:path';
 import fs from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
+import { safeStorage, clipboard, app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from 'electron';
 import { startAgentLink, startHub, startVoice, type HubHandle, type LinkHandle, type VoiceHandle } from './services';
 import { loadSettings, publicSettings, saveSettings, type WorkbenchSettings } from './settings';
-import { enabledAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
+import { installedAgents, ensureWorkspaces, hubAgentConfig, listAgents } from './agents';
 import { characterActions, listCharacters, readCharacter, saveCharacter, seedCharacters } from './characters';
 import { connectorPrompt } from './plugins';
 import { startController } from './controller';
+import { DesktopChat } from './chat';
 let controller: Awaited<ReturnType<typeof startController>> | null = null;
 
 let window: BrowserWindow | null = null;
@@ -24,6 +27,10 @@ let repoRoot = '';
 let starting: Promise<void> | null = null;
 let startFailure = '';
 let currentHubToken = '';
+
+// Preserve the existing settings and pairing directory across the display-name change.
+const dataDirectory = app.getPath('userData');
+app.setPath('userData', dataDirectory);
 
 const ROOT = path.resolve(__dirname, '..');
 const ASSETS = path.join(ROOT, 'assets');
@@ -39,6 +46,12 @@ function resolveVoicePublicUrl(): string {
   } catch {
     // Tailscale is optional for LAN-only chat.
   }
+  try {
+    const certPath = process.env.VOICE_TLS_CERT || path.join(repoRoot, 'servers', 'voice', '.local', 'cert.pem');
+    const cert = new X509Certificate(fs.readFileSync(certPath));
+    const host = /(?:^|, )DNS:([a-z\d.-]+)(?:$|, )/i.exec(cert.subjectAltName || '')?.[1];
+    if (host) return `https://${host}:${port}`;
+  } catch { /* The local voice service reports missing TLS configuration. */ }
   return `https://${os.hostname()}:${port}`;
 }
 
@@ -53,7 +66,7 @@ function createWindow() {
     height: 780,
     minWidth: 960,
     minHeight: 640,
-    title: 'AI Market Workbench',
+    title: '统子哥',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     icon: path.join(ASSETS, 'icon.png'),
     backgroundColor: '#f6f7f9',
@@ -96,16 +109,13 @@ async function startAll(): Promise<void> {
       for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:info-changed', info());
     });
     try {
-      await controller.call('scan');
-      for (const agent of listAgents(settings).filter(item => item.installed)) {
-        try { await controller.call('enable', agent.entry, { enabled: true }); }
-        catch (error) { controller.setError(error, agent.entry); }
-      }
+      await discoverAgents();
     } catch (error) { controller.setError(error); }
     ensureWorkspaces(settings);
     const hubToken = randomBytes(24).toString('base64url');
     currentHubToken = hubToken;
     const hubPort = 34200;
+    const stopToken = randomBytes(32).toString('base64url');
     if (settings.voice.enabled && process.env.WORKBENCH_SKIP_VOICE !== '1') {
       voice = startVoice(repoRoot, { hubUrl: `http://127.0.0.1:${hubPort}`, hubToken, settings: settings.voice, publicUrl: voicePublicUrl });
     }
@@ -116,12 +126,18 @@ async function startAll(): Promise<void> {
       repoRoot,
       { url: voicePublicUrl, token: voice?.token, localPort: voice?.localPort },
       {
-        onBindingChanged: (state) => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:link-changed', state); },
+        onBindingChanged: (state) => {
+          for (const window of BrowserWindow.getAllWindows()) {
+            window.webContents.send('workbench:link-changed', state);
+            window.webContents.send('workbench:info-changed', info());
+          }
+        },
+        stopToken,
         port: settings.network.port,
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
         desktopName: settings.desktopName,
-        agents: enabledAgents(settings).map((agent) => ({ id: agent.id, name: agent.name, icon: agent.icon, kind: agent.kind, state: agent.connected && agent.available ? 'ready' : 'stopped' }))
+        agents: installedAgents(settings).map((agent) => ({ id: agent.id, name: agent.name, icon: agent.icon, kind: agent.kind, state: 'stopped' }))
       }
     );
     debug('link spawned');
@@ -133,16 +149,32 @@ async function startAll(): Promise<void> {
       settings.model,
       { url: voicePublicUrl, token: voice?.token },
       {
+        stopToken,
         port: hubPort,
         token: hubToken,
+        dataDir: process.env.WORKBENCH_HUB_DATA_DIR || undefined,
         agents: hubAgentConfig(settings),
         desktopName: settings.desktopName,
+        conversationMode: settings.conversationMode,
         controller: controller || undefined
       }
     );
     debug('hub spawned');
   })().catch((error) => { startFailure = error?.message || '本地服务启动失败'; debug('startAll error ' + (error?.stack || error)); throw error; }).finally(() => { starting = null; for (const window of BrowserWindow.getAllWindows()) window.webContents.send('workbench:info-changed', info()); });
   return starting;
+}
+
+async function discoverAgents(): Promise<void> {
+  const current = controller;
+  if (!current) throw new Error(startFailure || '控制器正在启动');
+  await current.call('scan');
+  // Recovery previews must inspect interrupted initialization without restarting clients.
+  if (process.env.WORKBENCH_SKIP_AUTO_CONNECT === '1') return;
+  for (const agent of installedAgents(settings)) {
+    if (agent.connected || !agent.autoConnect) continue;
+    try { await current.call('enable', agent.entry, { enabled: true }); }
+    catch (error) { current.setError(error, agent.entry); }
+  }
 }
 
 async function stopAll(): Promise<void> {
@@ -165,16 +197,18 @@ function agentViews() {
     const runtime = link?.state.agents?.find((item) => item.id === agent.id);
     const snapshot = controller?.snapshot();
     const client = snapshot?.clients.find(item => item.id === agent.entry);
-    const connected = Boolean(client?.connected && !snapshot?.error);
-    const detail = startFailure || snapshot?.error || snapshot?.errors.get(agent.entry) || client?.reason || '正在检测 CMB 控制器';
+    const connected = link?.state.status === 'running' && hub?.state.status === 'running' && runtime?.state === 'ready';
+    const detail = startFailure || snapshot?.error || snapshot?.errors.get(agent.entry) || client?.reason ||
+      (client?.available ? '正在同步手机好友' : '正在检测 CMB 控制器');
     return {
       ...agent,
       installed: client?.installed ?? agent.installed,
-      connectable: connected,
-      connected, checking: Boolean(client?.checking), running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
+      configured: Boolean(client?.configured),
+      connected, checking: Boolean(client?.checking || !client),
+      running: Boolean(client?.running), available: Boolean(client?.available && !snapshot?.error),
       connectHint: connected ? '' : detail,
-      runtime: runtime ? { connected, state: client?.available ? 'ready' as const : 'error' as const } : null,
-      connector: { installed: Boolean(client?.configured), connected, hostReady: connected, version: null, detail }
+      runtime: runtime ? { state: runtime.state } : null,
+      connector: { connected, detail }
     };
   });
 }
@@ -206,7 +240,7 @@ function voiceModels() {
 function info() {
   return {
     app: {
-      name: 'AI Market Workbench',
+      name: '统子哥',
       version: app.getVersion(),
       electron: process.versions.electron,
       node: process.versions.node,
@@ -265,7 +299,7 @@ async function diagnose() {
 
 async function refreshPair() {
   if (!link || !link.state.endpoint) throw new Error('配对服务未启动');
-  const response = await fetch(`${link.state.endpoint}/api/host/pair`, {
+  const response = await fetch(`${link.localEndpoint}/api/host/pair`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${link.token}` }
   });
@@ -277,7 +311,7 @@ async function refreshPair() {
 
 async function unpair() {
   if (!link || !link.state.endpoint) throw new Error('配对服务未启动');
-  const response = await fetch(`${link.state.endpoint}/api/host/unpair`, {
+  const response = await fetch(`${link.localEndpoint}/api/host/unpair`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${link.token}` }
   });
@@ -295,9 +329,9 @@ async function restart(name: 'link' | 'hub' | 'voice') {
 function createTray() {
   const image = nativeImage.createFromPath(path.join(ASSETS, 'tray.png')).resize({ width: 18, height: 18 });
   tray = new Tray(image);
-  tray.setToolTip('AI Market Workbench');
+  tray.setToolTip('统子哥');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '打开工作台', click: createWindow },
+    { label: '打开统子哥', click: createWindow },
     { type: 'separator' },
     { label: '退出', click: () => { app.quit(); } }
   ]));
@@ -305,11 +339,76 @@ function createTray() {
 }
 
 app.whenReady().then(async () => {
+  // Electron caches the macOS keychain service on first use. Initialize it
+  // under the original package identity before changing the display name.
+  if (process.platform === 'darwin') safeStorage.isEncryptionAvailable();
+  app.setName('统子哥');
   app.setAppUserModelId('com.aimarket.workbench');
   repoRoot = path.resolve(ROOT, '..', '..');
   settingsFile = path.join(app.getPath('userData'), 'settings.json');
   settings = loadSettings(settingsFile);
   try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
+  const triggerRoot = path.join(path.dirname(settingsFile), 'triggers');
+  try {
+    const manager = new Integrations(triggerRoot,path.join(repoRoot,'plugins'),safeStorage);
+    app.once('before-quit',()=>manager.close());
+    const triggers = await startTriggers(triggerRoot, id => installedAgents(settings).some(a => a.id === id),
+      async (binding, text, onAccepted, context) => {
+        const agent = installedAgents(settings).find(a => a.id === binding.agentId);
+        if (!controller || !agent?.connected) throw Object.assign(new Error(), { code: 'UNAVAILABLE' });
+        // Load the same built adapter as Agent Hub, keeping the controller token in the main process.
+        const { ControllerDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/adapters/controller.js'));
+        const dialogue = new ControllerDialogue({
+          endpoint: controller.endpoint, token: controller.token, provider: agent.entry,
+          createRequiresMessage: agent.createRequiresMessage, workspace: binding.workspace,
+          sessionFile: path.join(triggerRoot, binding.id + '.json')
+        });
+        const { runMessage, configuredRouter, configuredDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/routing/index.js'));
+        const { UnconfiguredDialogue } = require(path.join(repoRoot, 'servers/agent-hub/dist/dialogue.js'));
+        const router = configuredRouter(settings.model);
+        const direct = configuredDialogue(settings.model) || new UnconfiguredDialogue();
+        const { collectOutputs } = require(path.join(repoRoot, 'servers/agent-hub/dist/outputs.js'));
+        const { cleanForSpeech } = require(path.join(repoRoot, 'servers/agent-hub/dist/skills.js'));
+        const { prepareMedia } = require(path.join(repoRoot, 'servers/agent-hub/dist/media.js'));
+        const { createVoiceTranscriber } = require(path.join(repoRoot, 'servers/agent-hub/dist/voice.js'));
+        const transcriber = voice?.state.status === 'running' && ['audio', 'voiceText'].includes(context.kind || '')
+          ? createVoiceTranscriber(resolveVoicePublicUrl(), voice.token) : null;
+        const turn = await prepareMedia(context.kind, text, context.files, transcriber);
+        context.setStop(() => dialogue.stopTurn(context.signal));
+        let accepted = false;
+        const { started, result, route } = await runMessage(router, {
+          turn: { ...turn, kind: turn.fromVoice ? 'voice' : context.kind || 'text' },
+          mode: settings.conversationMode, direct, agent: dialogue,
+          notify: async (text: string) => context.notify(text),
+          signal: context.signal, onPrompt: context.onPrompt,
+          onAccepted: async () => { if (!accepted) onAccepted(); accepted = true; }
+        });
+        if (result.target === 'agent' && route?.target !== 'read') for (const file of collectOutputs(binding.workspace, result.text, started)) {
+          context.addOutput(file.buffer, file.name, file.mime);
+        }
+        if (transcriber && turn.fromVoice) {
+          try {
+            const speech = cleanForSpeech(result.text);
+            if (speech && speech.length <= 180) {
+              const audio = await transcriber.synthesize(speech);
+              if (audio.length <= 8 * 1024 * 1024) context.addOutput(audio, 'reply.wav', 'audio/wav');
+            }
+          } catch { /* Preserve the complete text when local TTS is unavailable. */ }
+        }
+        return result.text;
+      }, 34210, id => Boolean(controller && !controller.snapshot().error && installedAgents(settings).some(a => a.id === id && a.connected)), manager);
+    ipcMain.handle('triggers:list', triggers.list);
+    ipcMain.handle('triggers:create', (_, input) => triggers.manage('create',input));
+    ipcMain.handle('triggers:manage', (_, action, input) => triggers.manage(action,input));
+    ipcMain.handle('triggers:copy', (_, id) => {
+      const secret = triggers.secret(id);
+      if (!secret) throw new Error('触发器不存在');
+      clipboard.writeText(secret);
+    });
+    ipcMain.handle('triggers:remove', (_, id) => triggers.remove(id));
+  } catch {
+    ipcMain.handle('triggers:list', () => { throw new Error('无法读取触发器配置'); });
+  }
   seedCharacters(repoRoot);
   ensureWorkspaces(settings);
   void startAll().catch(() => { /* Show startup failure in Agent state. */ });
@@ -336,14 +435,61 @@ app.whenReady().then(async () => {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('无效测试标识');
     return testRequest(`/api/host/agent-tests/${id}`);
   });
+  const chat = new DesktopChat(() => link);
+  const chatHandler = (name: string, handler: (input: any) => unknown) => ipcMain.handle(`workbench:chat:${name}`, (event, input) => {
+    if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('无效聊天窗口');
+    return handler(input);
+  });
+  chatHandler('history', () => chat.history());
+  chatHandler('status', () => chat.status());
+  chatHandler('send', input => chat.send(input));
+  chatHandler('prompt', input => chat.prompt(input));
+  chatHandler('upload', input => chat.upload(input));
+  chatHandler('file', id => chat.file(id));
+  chatHandler('voice', agent => chat.voice(agent));
+  chatHandler('save-file', async ({ id, name }) => {
+    const file = await chat.file(id);
+    const choice = await dialog.showSaveDialog(window!, { defaultPath: path.basename(String(name || '附件')) });
+    if (choice.canceled || !choice.filePath) return false;
+    await fs.promises.writeFile(choice.filePath, file.bytes);
+    return true;
+  });
   ipcMain.handle('workbench:info', () => info());
   ipcMain.handle('workbench:agents:refresh', async () => {
-    if (!controller) throw new Error(startFailure || '控制器正在启动');
-    await controller.call('scan');
-    for (const agent of listAgents(settings).filter(item => item.installed)) {
-      try { await controller.call('enable', agent.entry, { enabled: true }); }
-      catch (error) { controller.setError(error, agent.entry); }
+    await discoverAgents();
+    ensureWorkspaces(settings);
+    await syncAgents();
+    return info();
+  });
+  ipcMain.handle('workbench:agent:connect', async (_event, id: string) => {
+    const agent = installedAgents(settings).find(item => item.id === id);
+    const current = controller;
+    if (!agent || !current) throw new Error('找不到已安装的 Agent');
+    if (agent.entry === 'codex') {
+      await current.call('clients');
+      const client = current.snapshot().clients.find(item => item.id === agent.entry);
+      if (client?.connected || client?.checking) return info();
+      if (client?.canInitializeDesktop) {
+        const { response } = await dialog.showMessageBox({
+          type: 'warning',
+          buttons: ['取消', '确认初始化'],
+          defaultId: 0,
+          cancelId: 0,
+          message: '初始化 Codex 桌面连接？',
+          detail: client.confirmTaskState
+            ? '部分任务状态无法自动核验。请先在 Codex 确认任务已结束。继续会正常重启 Codex，可能中断运行中的任务或待确认操作。'
+            : '请先确认所有 Codex 桌面任务已结束。初始化会正常重启 Codex，保留账号和聊天记录。'
+        });
+        if (response !== 1 || controller !== current) return info();
+        await current.call('initialize-desktop', agent.entry, {
+          requestId: randomUUID(),
+          confirmed: true, tasksConfirmed: true,
+          ...(client.confirmTaskState ? { acknowledgeUnavailable: true } : {})
+        });
+        return info();
+      }
     }
+    await current.call('enable', agent.entry, { enabled: true });
     ensureWorkspaces(settings);
     await syncAgents();
     return info();
@@ -352,7 +498,7 @@ app.whenReady().then(async () => {
     const result = await dialog.showOpenDialog({ defaultPath: current, properties: ['openDirectory', 'createDirectory'] });
     return result.canceled ? null : result.filePaths[0];
   });
-  ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings>) => {
+  ipcMain.handle('workbench:settings:save', async (_event, value: Partial<WorkbenchSettings> & { clearModel?: boolean }) => {
     settings = saveSettings(settingsFile, value, settings);
     try { app.setLoginItemSettings({ openAtLogin: settings.ui.launchAtLogin }); } catch { /* 平台不支持时忽略 */ }
     ensureWorkspaces(settings);
@@ -384,7 +530,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('workbench:phone-status', async () => {
     if (!link?.state.endpoint) return { phoneOnline: false, phoneTransport: 'offline' };
     try {
-      const response = await fetch(`${link.state.endpoint}/api/host/status`, { headers: { Authorization: `Bearer ${link.token}` }, signal: AbortSignal.timeout(4000) });
+      const response = await fetch(`${link.localEndpoint}/api/host/status`, { headers: { Authorization: `Bearer ${link.token}` }, signal: AbortSignal.timeout(4000) });
       if (!response.ok) throw new Error('配对状态不可用');
       const body = await response.json() as { phoneOnline?: boolean; phoneTransport?: 'lan' | 'public' | 'offline' };
       const status = { phoneOnline: Boolean(body.phoneOnline), phoneTransport: body.phoneOnline ? body.phoneTransport || 'offline' : 'offline' as const };

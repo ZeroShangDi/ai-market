@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 /** Provider-independent interface used by both conversations and diagnostics. */
 export interface AgentStatus {
@@ -7,17 +8,24 @@ export interface AgentStatus {
   capabilities: { create: boolean; send: boolean; read: boolean; createRequiresMessage?: boolean };
 }
 export interface AgentSession { id: string; initialMessageSent: boolean }
+export type AgentPrompt = { id: string; kind: 'approval'; title: string; reason: string }
+  | { id: string; kind: 'question'; title: string; questions: Array<{ id: string; question: string }> };
+export type AgentPromptResponse = { decision: 'accept' | 'decline' } | { answers: Record<string, string[]>; confirm?: (delivered: boolean) => Promise<void> };
+export type HandleAgentPrompt = (prompt: AgentPrompt, signal: AbortSignal) => Promise<AgentPromptResponse>;
 export interface SessionView {
-  id: string; ready?: boolean; readinessReason?: string; messages: Array<{ id?: string; role: string; text: string }>;
+  id: string; busy?: boolean; ready?: boolean; readinessReason?: string; messages: Array<{ id?: string; role: string; text: string }>;
   answer: { text: string; fingerprint: string; complete: boolean; failed: boolean };
   waitingForInput: boolean;
+  inputReason?: string;
+  pendingInput?: AgentPrompt;
 }
 export interface AgentControl {
   getStatus(): Promise<AgentStatus>;
   createSession(title: string, firstMessage: string): Promise<AgentSession>;
   prepareSession(sessionId: string): Promise<void>;
   sendMessage(sessionId: string, text: string, attachments?: string[]): Promise<void>;
-  readSession(sessionId: string): Promise<SessionView>;
+  readSession(sessionId: string, signal?: AbortSignal): Promise<SessionView>;
+  respond(sessionId: string, requestId: string, response: AgentPromptResponse): Promise<void>;
   upload(sessionId: string, attachment: { buffer: Buffer; name: string; mime: string }): Promise<string>;
   stopSession(sessionId: string): Promise<void>;
 }
@@ -26,17 +34,18 @@ export class AgentControlError extends Error {
 }
 export class AgentControlClient implements AgentControl {
   constructor(private readonly config: { endpoint: string; token: string; agentId: string; workspace?: string; timeoutMs?: number }) {}
-  private async call(action: string, body: Record<string, unknown> = {}, sessionId?: string): Promise<any> {
+  private async call(action: string, body: Record<string, unknown> = {}, sessionId?: string, signal?: AbortSignal): Promise<any> {
     let response: Response;
     try { response = await fetch(this.config.endpoint, {
       method: 'POST', headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, agentId: this.config.agentId, sessionId, body: { ...body, ...(['agent.status', 'session.create'].includes(action) ? { workspace: this.config.workspace } : {}) } }),
-      signal: AbortSignal.timeout(this.config.timeoutMs || 150000)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs || 150000)]) : AbortSignal.timeout(this.config.timeoutMs || 150000)
     }); } catch {
-      const write = ['session.create', 'session.prepare', 'session.send', 'session.upload', 'session.stop'].includes(action);
+      signal?.throwIfAborted();
+      const write = action !== 'session.read' && action !== 'agent.status';
       throw new AgentControlError(write ? '操作结果待核对，请检查原会话；不会自动重发' : '读取控制器失败，请检查连接', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
     }
-    const write = ['session.create', 'session.prepare', 'session.send', 'session.upload', 'session.stop'].includes(action);
+    const write = action !== 'session.read' && action !== 'agent.status';
     let value: any;
     try { value = await response.json(); }
     catch { throw new AgentControlError(write ? '返回结果无法核对，请检查原会话；不会自动重发' : '控制器返回了无效结果', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'); }
@@ -54,7 +63,11 @@ export class AgentControlClient implements AgentControl {
   async sendMessage(sessionId: string, text: string, attachments: string[] = []): Promise<void> {
     await this.call('session.send', { id: randomUUID(), text, mode: 'send', attachments }, sessionId);
   }
-  readSession(sessionId: string): Promise<SessionView> { return this.call('session.read', {}, sessionId); }
+  readSession(sessionId: string, signal?: AbortSignal): Promise<SessionView> { return this.call('session.read', {}, sessionId, signal); }
+  async respond(sessionId: string, requestId: string, response: AgentPromptResponse): Promise<void> {
+    const payload = 'answers' in response ? { answers: response.answers } : { decision: response.decision };
+    await this.call('session.respond', { requestId, operationId: randomUUID(), ...payload }, sessionId);
+  }
   async stopSession(sessionId: string): Promise<void> { await this.call('session.stop', {}, sessionId); }
   async upload(sessionId: string, attachment: { buffer: Buffer; name: string; mime: string }): Promise<string> {
     const result = await this.call('session.upload', { id: randomUUID(), name: attachment.name, data: attachment.buffer.toString('base64') }, sessionId);
@@ -62,27 +75,73 @@ export class AgentControlClient implements AgentControl {
     return result.id;
   }
 }
-export async function waitForSession(control: AgentControl, sessionId: string, timeoutMs = 30000): Promise<SessionView> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const view = await control.readSession(sessionId);
-    if (view.waitingForInput) throw new AgentControlError('会话等待人工回答或权限确认', 'NEEDS_USER_INPUT');
-    if (view.ready !== false) return view;
-    await new Promise(resolve => setTimeout(resolve, 800));
-  }
-  throw new AgentControlError('会话未就绪，尚未发送测试消息；请在原客户端打开会话后再测试', 'NEEDS_USER_INPUT');
+export function waitForSession(control: AgentControl, sessionId: string, timeoutMs = 30000, signal?: AbortSignal, onPrompt?: HandleAgentPrompt) {
+  return waitForView(control, sessionId, undefined, signal, onPrompt, timeoutMs);
 }
 
-export async function waitForReply(control: AgentControl, sessionId: string, baseline = '', timeoutMs = 180000): Promise<SessionView> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const view = await control.readSession(sessionId);
-    if (view.waitingForInput) throw new AgentControlError('Agent 等待人工回答或权限确认，请在原会话处理', 'NEEDS_USER_INPUT');
-    if (view.answer.fingerprint !== baseline) {
-      if (view.answer.failed) throw new AgentControlError('Agent 本轮执行未完成');
-      if (view.answer.complete && view.answer.text) return view;
+export function waitForReply(control: AgentControl, sessionId: string, baseline = '', signal?: AbortSignal, onPrompt?: HandleAgentPrompt) {
+  return waitForView(control, sessionId, baseline, signal, onPrompt);
+}
+
+// Resolve a pre-existing prompt before taking the baseline. A follow-up is never an implicit answer.
+async function waitForView(control: AgentControl, sessionId: string, baseline?: string, signal?: AbortSignal, onPrompt?: HandleAgentPrompt, timeoutMs = 30000): Promise<SessionView> {
+  let deadline = Date.now() + timeoutMs;
+  let failedReads = 0;
+  let pending: { id: string; cancel: AbortController; error?: unknown } | undefined;
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      let view: SessionView;
+      try {
+        view = await control.readSession(sessionId, signal);
+        failedReads = 0;
+      } catch (error) {
+        signal?.throwIfAborted();
+        // Only retry observation of a submitted turn. Never reissue a write.
+        if (baseline === undefined || !(error instanceof AgentControlError) || error.code !== 'CONTROL_FAILED') throw error;
+        if (++failedReads > 12) throw new AgentControlError('无法核实已提交任务的结果，请检查原会话', 'OUTCOME_UNKNOWN');
+        await delay(Math.min(10000, 500 * 2 ** failedReads), undefined, { signal });
+        continue;
+      }
+      if (pending && pending.id !== view.pendingInput?.id) {
+        pending.cancel.abort();
+        pending = undefined;
+      }
+      if (view.waitingForInput) {
+        deadline = Date.now() + timeoutMs;
+        // A restored native request may disappear before its turn has finished.
+        // Do not let a queued follow-up consume the old turn's reply.
+        if (baseline === undefined && view.answer?.complete === false) baseline = '';
+        const prompt = view.pendingInput;
+        if (!prompt || !onPrompt) throw new AgentControlError(view.inputReason || 'Agent 等待人工回答或权限确认，请在原会话处理', 'NEEDS_USER_INPUT');
+        if (pending?.error) throw pending.error;
+        if (!pending) {
+          const item = { id: prompt.id, cancel: new AbortController(), error: undefined as unknown };
+          pending = item;
+          void onPrompt(prompt, item.cancel.signal).then(async response => {
+            let delivered = false;
+            try {
+              item.cancel.signal.throwIfAborted();
+              signal?.throwIfAborted();
+              await control.respond(sessionId, prompt.id, response);
+              delivered = true;
+            } finally {
+              if ('answers' in response) await response.confirm?.(delivered);
+            }
+          }).catch(error => { if (!item.cancel.signal.aborted) item.error = error; });
+        }
+      } else if (baseline === undefined) {
+        if (!view.busy && view.ready !== false) return view;
+        if (view.busy) deadline = Date.now() + timeoutMs;
+        if (Date.now() >= deadline) throw new AgentControlError('会话仍在加载，尚未提交消息', 'SESSION_NOT_READY');
+      } else if (view.answer.fingerprint !== baseline) {
+        if (view.answer.failed) throw new AgentControlError('Agent 本轮执行未完成');
+        if (view.answer.complete) {
+          if (!view.answer.text) throw new AgentControlError('Agent 已结束这一轮，没有返回可转发的回复');
+          return view;
+        }
+      }
+      await delay(800, undefined, { signal });
     }
-    await new Promise(resolve => setTimeout(resolve, 800));
-  }
-  throw new AgentControlError('等待回复超时，请检查原会话；消息不会自动重发', 'OUTCOME_UNKNOWN');
+  } finally { pending?.cancel.abort(); }
 }

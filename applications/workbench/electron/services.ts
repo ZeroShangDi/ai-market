@@ -30,6 +30,7 @@ export interface ServiceState {
 export interface LinkHandle {
   state: ServiceState;
   token: string;
+  localEndpoint: string;
   ready: Promise<void>;
   stop(): Promise<void>;
 }
@@ -76,6 +77,7 @@ export function startAgentLink(
   repoRoot: string,
   voice?: { url?: string; token?: string; localPort?: number },
   options: {
+    stopToken?: string;
     dataDir?: string;
     port?: number;
     publicUrl?: string;
@@ -86,11 +88,13 @@ export function startAgentLink(
 ): LinkHandle {
   const entry = path.join(repoRoot, 'servers', 'agent-link', 'bin', 'agent-link.js');
   const token = randomBytes(24).toString('base64url');
+  const linkPort = options.port ?? 34120;
   let child: ChildProcess | undefined;
   let resolveReady!: () => void;
   const handle: LinkHandle = {
     state: { status: 'not-started' },
     token,
+    localEndpoint: `http://127.0.0.1:${linkPort}`,
     ready: new Promise<void>((resolve) => { resolveReady = resolve; }),
     stop() { return stopChild(child); }
   };
@@ -106,12 +110,12 @@ export function startAgentLink(
   const voiceToken = voice?.token || process.env.VOICE_HOST_TOKEN || '';
   if (voiceUrl && voiceToken) voiceArgs.push('--voice-url', voiceUrl, '--voice-host-token', voiceToken);
   if (voice?.localPort) voiceArgs.push('--voice-local-port', String(voice.localPort));
-  const linkPort = options.port ?? 34120;
   const dataArgs = options.dataDir ? ['--data-dir', options.dataDir] : [];
   const agentArgs = options.agents ? ['--agents-stdin'] : [];
   const publicArgs = options.publicUrl ? ['--public-url', options.publicUrl] : [];
   const nameArgs = options.desktopName ? ['--desktop-name', options.desktopName] : [];
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
   if (options.agents) { delete env.AGENT_LINK_AGENTS; delete env.HUB_AGENTS; }
   child = spawn(process.execPath, [entry, '--port', String(linkPort), '--host-token', token, ...dataArgs, ...agentArgs, ...publicArgs, ...nameArgs, ...voiceArgs], {
     env,
@@ -122,6 +126,20 @@ export function startAgentLink(
   handle.state = { status: 'starting' };
   const lines = readline.createInterface({ input: child.stdout! });
   lines.on('line', (line) => {
+    const network = line.match(/^workbench-network:(https?:\/\/\S+)$/);
+    if (network) {
+      handle.state.endpoint = network[1];
+      options.onBindingChanged?.(handle.state);
+      return;
+    }
+    const agents = line.match(/^workbench-agents:(\[.*\])$/);
+    if (agents) {
+      try {
+        handle.state.agents = JSON.parse(agents[1]);
+        options.onBindingChanged?.(handle.state);
+      } catch { /* Ignore malformed service output. */ }
+      return;
+    }
     const binding = line.match(/workbench-binding:(\{.*\})/);
     if (binding) {
       try {
@@ -129,8 +147,11 @@ export function startAgentLink(
         options.onBindingChanged?.(handle.state);
       } catch { /* Ignore malformed service output. */ }
     }
-    const pair = line.match(/配对页:\s*(http:\/\/\S+)/);
-    if (pair) handle.state.pairUrl = pair[1];
+    const pair = line.match(/^配对页:\s*((http:\/\/127\.0\.0\.1:\d+)\/pair\?key=[0-9a-f]+)$/);
+    if (pair) {
+      handle.state.pairUrl = pair[1];
+      handle.localEndpoint = pair[2];
+    }
     const base = line.match(/局域网地址:\s*(http:\/\/\S+)/);
     if (base) {
       handle.state = { ...handle.state, status: 'running', endpoint: base[1] };
@@ -284,12 +305,14 @@ export function startHub(
   model?: ModelSettings,
   voice?: { url?: string; token?: string },
   options: {
+    stopToken?: string;
     port?: number;
     token?: string;
     dataDir?: string;
     agents?: unknown[];
     onBindingChanged?: (state: LinkHandle['state']) => void;
     desktopName?: string;
+    conversationMode?: 'auto' | 'llm' | 'agent';
     controller?: { endpoint: string; token: string };
     cmb?: { baseUrl?: string; cookie?: string; csrf?: string; project?: string };
   } = {}
@@ -309,14 +332,16 @@ export function startHub(
   }
 
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
   if (link?.state.status === 'running' && link.state.endpoint) {
-    env.AGENT_LINK_URL = link.state.endpoint;
+    env.AGENT_LINK_URL = link.localEndpoint;
     env.AGENT_LINK_HOST_TOKEN = link.token;
   }
   if (voice?.url && voice.token) {
     env.VOICE_SERVICE_URL = voice.url;
     env.VOICE_HOST_TOKEN = voice.token;
   }
+  env.HUB_CONVERSATION_MODE = options.conversationMode || 'auto';
   if (model?.url && model?.key && model?.model) {
     env.HUB_LLM_URL = model.url;
     env.HUB_LLM_API_KEY = model.key;

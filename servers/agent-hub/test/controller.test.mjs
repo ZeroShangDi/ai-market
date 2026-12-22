@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ControllerDialogue } from '../dist/adapters/controller.js';
+import { waitForReply } from '../dist/agent-control.js';
 
 async function fixture(run, handler) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmb-controller-'));
@@ -22,6 +23,43 @@ async function fixture(run, handler) {
     await run(config);
   } finally { await new Promise(resolve => server.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); }
 }
+
+test('a running desktop turn can complete after the old reply deadline', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const view = { messages: [], waitingForInput: false, answer: { fingerprint: 'new-turn', failed: false, text: '', complete: false } };
+  const control = { readSession: async () => {
+    if (now > 180000) return { ...view, answer: { ...view.answer, text: 'late answer', complete: true } };
+    now = 181000;
+    return view;
+  } };
+  assert.equal((await waitForReply(control, 'existing', 'old-turn')).answer.text, 'late answer');
+});
+
+test('a pending native question is forwarded once, then the original turn completes', async () => {
+  let reads = 0;
+  let resolveAnswer;
+  const answer = new Promise(resolve => { resolveAnswer = resolve; });
+  const prompt = { id: 'native-3', kind: 'question', title: 'Choose', questions: [{ id: 'q', question: 'A or B?' }] };
+  let answered = false;
+  const calls = [];
+  const control = {
+    readSession: async () => {
+      if (++reads === 2) resolveAnswer({ answers: { q: ['A'] } });
+      return { messages: [], waitingForInput: !answered,
+        pendingInput: answered ? undefined : prompt,
+        answer: { fingerprint: 'turn-2', text: answered ? 'received A' : '', complete: answered, failed: false } };
+    },
+    respond: async (...args) => { calls.push(args); answered = true; }
+  };
+  let requests = 0;
+  const view = await waitForReply(control, 'bound', 'turn-1', undefined, async value => {
+    assert.equal(value, prompt); requests++; return answer;
+  });
+  assert.equal(requests, 1);
+  assert.deepEqual(calls, [['bound', 'native-3', { answers: { q: ['A'] } }]]);
+  assert.equal(view.answer.text, 'received A');
+});
 
 test('waits for a new completed turn, accepts repeated text, and restores the session', async () => {
   let turn = 0; let reads = 0; let creates = 0; let uploads = 0;
@@ -125,4 +163,63 @@ test('create-with-initial-message confirms acceptance before waiting for final r
     assert.equal(accepted, 1);
     return { id: 'existing', messages: [], waitingForInput: false, answer: { fingerprint: 'done', text: 'answer', failed: false, complete: true } };
   });
+});
+
+test('stop targets only the active turn and waits for the provider response', async () => {
+  let running;
+  const ready = new Promise(resolve => { running = resolve; });
+  let stopped = false;
+  await fixture(async config => {
+    const backend = new ControllerDialogue(config);
+    const controller = new AbortController();
+    const pending = backend.reply('run', [], { signal: controller.signal });
+    await ready;
+    assert.equal(await backend.stopTurn(new AbortController().signal), false);
+    assert.equal(stopped, false);
+    assert.equal(await backend.stopTurn(controller.signal), true);
+    await assert.rejects(pending, /未完成/);
+    assert.equal(await backend.stopTurn(controller.signal), false);
+  }, request => {
+    if (request.action === 'session.create') return { id: 's1', initialMessageSent: true };
+    if (request.action === 'session.stop') {
+      assert.equal(request.sessionId, 's1');
+      stopped = true;
+      return {};
+    }
+    running();
+    return { answer: { fingerprint: 'one', complete: false, failed: stopped } };
+  });
+});
+
+test('restored CLI question is delivered before new work, without replaying the old task', async () => {
+  const writes = [];
+  await fixture(async config => {
+    fs.writeFileSync(config.sessionFile, JSON.stringify({ id: 'existing', workspace: config.workspace }));
+    const dialogue = new ControllerDialogue({ ...config, provider: 'codex-cli' });
+    const result = await dialogue.reply('new task', [], { onPrompt: async prompt => {
+      assert.equal(prompt.id, 'q1');
+      return { answers: { color: ['blue'] } };
+    } });
+    assert.equal(result, 'new answer');
+    assert.deepEqual(writes, ['q1', 'new task']);
+  }, request => {
+    assert.equal(request.sessionId, 'existing');
+    if (request.action === 'session.respond') writes.push(request.body.requestId);
+    if (request.action === 'session.send') writes.push(request.body.text);
+    return { waitingForInput: !writes.length, messages: [],
+      pendingInput: writes.length ? undefined : { id: 'q1', kind: 'question', questions: [{ id: 'color', question: 'Color?' }] },
+      answer: { complete: true, text: writes.length === 2 ? 'new answer' : 'old', fingerprint: String(writes.length) } };
+  });
+});
+
+test('closed native request reports failed delivery instead of confirming an answer', async () => {
+  const receipts = [];
+  const control = {
+    readSession: async () => ({ waitingForInput: true, pendingInput: { id: 'original', kind: 'question' } }),
+    respond: async () => { throw Error('closed'); }
+  };
+  await assert.rejects(waitForReply(control, 'bound', '', AbortSignal.timeout(3000), async () => ({
+    answers: { q: ['A'] }, confirm: async ok => { receipts.push(ok); }
+  })), /closed/);
+  assert.deepEqual(receipts, [false]);
 });

@@ -7,6 +7,12 @@ export class ControllerDialogue implements DialogueBackend {
   readonly name = 'cmb';
   readonly control: AgentControlClient;
   private sessionId: string | null = null;
+  private current?: AbortSignal;
+  async stopTurn(signal: AbortSignal): Promise<boolean> {
+    if (!this.sessionId || this.current !== signal) return false;
+    await this.control.stopSession(this.sessionId);
+    return true;
+  }
   private queue: Promise<unknown> = Promise.resolve();
   constructor(private readonly config: { endpoint: string; token: string; provider: string; createRequiresMessage?: boolean; workspace?: string; sessionFile: string }) {
     this.control = new AgentControlClient({ ...config, agentId: config.provider });
@@ -26,6 +32,7 @@ export class ControllerDialogue implements DialogueBackend {
     return operation;
   }
   private async run(text: string, attachments: DialogueAttachment[], meta: DialogueMeta): Promise<string> {
+    meta.signal?.throwIfAborted();
     let initialMessageSent = false;
     if (!this.sessionId) {
       if (attachments.length && this.config.createRequiresMessage) throw new Error('此 Agent 首次会话请先发送文字，建立会话后再发送图片');
@@ -37,13 +44,16 @@ export class ControllerDialogue implements DialogueBackend {
       fs.writeFileSync(this.config.sessionFile, JSON.stringify({ id: this.sessionId, workspace: this.config.workspace }), { mode: 0o600 });
     }
     if (!initialMessageSent) await this.control.prepareSession(this.sessionId);
-    const baseline = initialMessageSent ? '' : (await waitForSession(this.control, this.sessionId)).answer.fingerprint;
+    const baseline = initialMessageSent ? '' : (await waitForSession(this.control, this.sessionId, 30000, meta.signal, meta.onPrompt)).answer.fingerprint;
     const ids = [];
     for (const attachment of attachments) ids.push(await this.control.upload(this.sessionId, attachment));
     if (!initialMessageSent) {
+      meta.signal?.throwIfAborted();
       await this.control.sendMessage(this.sessionId, text, ids);
       await meta.onAccepted?.();
     }
-    return (await waitForReply(this.control, this.sessionId, baseline)).answer.text;
+    this.current = meta.signal;
+    try { return (await waitForReply(this.control, this.sessionId, baseline, meta.signal, meta.onPrompt)).answer.text; }
+    finally { this.current = undefined; }
   }
 }

@@ -19,7 +19,9 @@ from .providers import required, synthesize_local_wav
 from .tickets import issue_ticket, verify_ticket
 
 MAX_SESSIONS = 4
-active_workers = set()
+ESTABLISH_TIMEOUT = 30
+DISCONNECT_GRACE = 15
+active_workers = {}
 
 
 def create_app():
@@ -45,6 +47,9 @@ def create_app():
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             })
         response = await call_next(request)
+        if request.method == "POST" and request.url.path in ("/session", "/offer"):
+            # Record only the handshake stage and HTTP result, never tickets or SDP.
+            logging.getLogger("uvicorn.error").info("voice_%s status=%d", request.url.path[1:], response.status_code)
         response.headers.update({
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
@@ -201,6 +206,7 @@ def create_app():
         except Exception:
             raise HTTPException(503, "TTS is not configured") from None
 
+    @app.post("/speak/session")
     @app.post("/speak")
     async def speak(request: Request):
         if not host_token or len(host_token) < 16:
@@ -210,14 +216,20 @@ def create_app():
             raise HTTPException(401, "Unauthorized")
         body = await request.json()
         text = str(body.get("text") or "").strip()
-        if not text:
-            raise HTTPException(400, "text is required")
-        for worker in list(active_workers):
-            try:
-                await worker.queue_frame(TTSSpeakFrame(text[:1000]))
-                return {"ok": True, "workers": len(active_workers)}
-            except Exception:
+        key = body.get("noticeId")
+        cancel = body.get("cancel") is True
+        if key is not None and (not isinstance(key, str) or not 0 < len(key) <= 100):
+            raise HTTPException(400, "invalid noticeId")
+        if (cancel and not key) or (not cancel and not text):
+            raise HTTPException(400, "missing speech or noticeId")
+        for worker, nonce in list(active_workers.items()):
+            if request.url.path == "/speak/session" and body.get("callId") != nonce:
                 continue
+            if cancel:
+                worker.call_playback.withdraw(key)
+            elif not worker.call_playback.enqueue(text[:1000], key):
+                raise HTTPException(429, "playback queue full")
+            return {"ok": True, "workers": len(active_workers)}
         raise HTTPException(409, "no active call")
 
     @app.post("/session")
@@ -252,7 +264,7 @@ def create_app():
         async with lock:
             if len(sessions) >= MAX_SESSIONS:
                 for stale_id, (stale_connection, stale_task) in list(sessions.items()):
-                    if not getattr(stale_connection, "is_connected", lambda: True)():
+                    if stale_task.done() or stale_connection.pc.connectionState in ("closed", "failed"):
                         stale_task.cancel()
                         try:
                             await stale_connection.disconnect()
@@ -276,7 +288,6 @@ def create_app():
             # Lazy imports keep health/session/tests independent of the media stack.
             from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
             from pipecat.workers.runner import WorkerRunner
-            from pipecat.frames.frames import TTSSpeakFrame
             from .pipeline import build_pipeline
 
             connection = SmallWebRTCConnection()
@@ -287,11 +298,14 @@ def create_app():
                 raise HTTPException(503, "语音连接初始化失败，请稍后重试") from None
             try:
                 worker = build_pipeline(connection, identity)
-                active_workers.add(worker)
+                active_workers[worker] = identity["nonce"]
             except Exception as error:
                 logging.getLogger(__name__).warning("voice_pipeline_unavailable error_type=%s", type(error).__name__)
                 await connection.disconnect()
                 raise HTTPException(503, "语音识别或播报服务未就绪") from None
+
+            loop = asyncio.get_running_loop()
+            started = loop.time()
 
             async def run():
                 try:
@@ -300,10 +314,17 @@ def create_app():
                     await runner.run()
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as error:
+                    logging.getLogger("uvicorn.error").warning(
+                        "voice_worker_failed exception=%s", type(error).__name__,
+                    )
                     connection.send_app_message({"type": "voice", "state": "error", "message": "语音连接已结束，请重新打开"})
                 finally:
-                    active_workers.discard(worker)
+                    active_workers.pop(worker, None)
+                    logging.getLogger("uvicorn.error").info(
+                        "voice_session_finished state=%s duration_seconds=%d",
+                        connection.pc.connectionState, int(loop.time() - started),
+                    )
                     try:
                         await worker.cancel()
                     finally:
@@ -316,20 +337,33 @@ def create_app():
             sessions[connection.pc_id] = (connection, task)
 
             async def watch():
-                age = 0
+                was_connected = False
+                interrupted_since = None
                 while connection.pc_id in sessions:
                     await asyncio.sleep(3)
-                    age += 3
+                    if task.done():
+                        break
+                    now = loop.time()
                     state = getattr(getattr(connection, "pc", None), "connectionState", None)
-                    connected = getattr(connection, "is_connected", lambda: True)()
-                    if state in ("closed", "failed", "disconnected") or (age >= 30 and not connected):
-                        if not task.done():
-                            task.cancel()
-                        try:
-                            await connection.disconnect()
-                        except Exception:
-                            pass
-                        sessions.pop(connection.pc_id, None)
+                    connected = state == "connected" and connection.is_connected()
+                    if connected:
+                        was_connected = True
+                        interrupted_since = None
+                        continue
+                    if interrupted_since is None:
+                        interrupted_since = now
+                    reason = None
+                    if state in ("closed", "failed"):
+                        reason = state
+                    elif was_connected and now - interrupted_since >= DISCONNECT_GRACE:
+                        reason = "media_interrupted"
+                    elif not was_connected and now - started >= ESTABLISH_TIMEOUT:
+                        reason = "connection_timeout"
+                    if reason:
+                        logging.getLogger("uvicorn.error").info(
+                            "voice_session_ended reason=%s duration_seconds=%d", reason, int(now - started),
+                        )
+                        task.cancel()
                         break
 
             asyncio.create_task(watch())

@@ -1,7 +1,7 @@
 # servers/voice
 
 独立的语音媒体服务。只负责声音：WebRTC、VAD、ASR、TTS、打断和一次性 ticket。
-不持有 LLM、不负责任务/会话历史/路由；对话统一转发给 agent-hub。
+每通电话只保留临时的媒体回合上下文。模型、长期历史、路由与任务由宿主负责。
 
 从外部 `voice-center` 的 Python 后端抽出核心；market 版 `voice-service` 只作历史参考。
 
@@ -124,3 +124,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
 接口测试覆盖 ticket 签发/一次性/过期/角色 claim。媒体链路需要真实 Pipecat 依赖与 WebRTC 环境，另做真机验收。
+
+## 通话回合与插话
+
+Pipecat 的用户聚合器驱动 Silero 和 Smart Turn。约 400 ms 停顿后本地判断，即使模型判断已经说完也保留约 2.8 秒的总停顿时间，不确定或模型不可用时等待约 3.0 秒，续说后重新计时。另有 500 ms 续说窗口与识别并行，最终提交还要等转写。只发聚合后的整轮输入，最近 11 条发言用作临时上下文，每条限 1500 字符。助手侧在输出链末端收集，挂断即释放。流式 ASR 自身的分段策略另受供应商影响。
+
+插话由 Pipecat 取消普通对话流和播放。本地合成串行运行在专用线程，已进入底层推理的单块可继续算完，但不会接着播出。独立播报按通话隔离，POST /speak/session 接收 callId、noticeId 和 text。撤回使用相同 ID 和 cancel=true。成功仅表示入队，每通电话最多排队 10 条，最近 128 个标识去重，已开始播放的提醒不能撤回。挂断直接释放队列，消息由 Hub 另行发送。
+
+### 隔离回环
+
+在本目录配置本地 Qwen 模型和参考音频后运行 `PYTHONPATH=src .venv/bin/python scripts/smoke_turns.py`。脚本使用本机回环 Hub、合成麦克风、实际 WebRTC 和本地识别合成，检查句中停顿、插话断流、重复通知去重、第三轮上下文。不会给桌面 Agent 下发指令。

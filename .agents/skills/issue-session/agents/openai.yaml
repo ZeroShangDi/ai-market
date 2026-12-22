@@ -1,0 +1,4 @@
+interface:
+  display_name: "需求会话"
+  short_description: "需求会话：按编号需求协调开发、精简沟通并保留可恢复的交付状态"
+  default_prompt: "使用 $issue-session，按项目已约定的多会话开发流程执行。"

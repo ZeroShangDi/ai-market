@@ -29,10 +29,15 @@ export interface AgentLinkBinding {
   baseUrl: string;
   altBaseUrl?: string;
   desktopName?: string;
+  /** Keep the original pairing address as the key for existing chats and call history. */
+  lanBaseUrl?: string;
+  linkInstance?: string;
   token: string;
   pairedAt: number;
   /** 宿主停用时隐藏好友，保留配对以便重新启用后自动恢复。 */
   hostEnabled?: boolean;
+  wsChat?: boolean;
+  pending?: PendingChat[];
   lastMessage?: string;
   lastAt?: number;
   unread?: number;
@@ -67,6 +72,7 @@ export interface AgentAttachment {
 }
 
 export interface RemoteMessage {
+  clientId?: string;
   id: string;
   seq: number;
   direction: 'in' | 'out';
@@ -81,9 +87,10 @@ export interface RemoteMessage {
   reason?: string;
   status?: string;
   questions?: PromptQuestion[];
+  answers?: PromptAnswer[];
   attachments?: AgentAttachment[];
   /** 宿主回复的路由来源，旧服务端没有该字段 */
-  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string };
+  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted' };
 }
 
 interface MessagePage {
@@ -95,7 +102,7 @@ export class AgentLinkError extends Error {
   code: string;
   status: number;
 
-  constructor(code: string, status = 0) {
+  constructor(code: string, status = 0, readonly instance?: string) {
     super(code);
     this.code = code;
     this.status = status;
@@ -166,7 +173,7 @@ function request<T>(
           resolve(body as T);
           return;
         }
-        reject(new AgentLinkError(body?.error || `HTTP_${response.statusCode}`, response.statusCode));
+        reject(new AgentLinkError(body?.error || `HTTP_${response.statusCode}`, response.statusCode, body?.instance));
       },
       fail(error) {
         reject(new AgentLinkError(error.errMsg || 'NETWORK_ERROR'));
@@ -212,7 +219,10 @@ export function upsertBinding(binding: AgentLinkBinding) {
   const list = loadBindings().filter(
     (item) => !(item.baseUrl === binding.baseUrl && item.agentId === binding.agentId)
   );
-  list.unshift(binding);
+  const previous = currentChat(binding);
+  binding = { ...binding, pending: previous?.pending, wsChat: previous?.wsChat };
+  const saved = loadBindings().find(item => item.token === binding.token);
+  list.unshift(saved ? { ...binding, lanBaseUrl: saved.lanBaseUrl, altBaseUrl: saved.altBaseUrl, linkInstance: saved.linkInstance } : binding);
   saveBindings(list);
 }
 
@@ -229,18 +239,19 @@ export function removeBinding(agentId: string, baseUrl?: string) {
 
 /** Unbinding a desktop removes its directory, while preserving another desktop's same Agent IDs. */
 export function removeDesktopBindings(binding: AgentLinkBinding) {
+  pipes.get(binding.token)?.close();
   saveBindings(loadBindings().filter(item => !(item.baseUrl === binding.baseUrl && item.token === binding.token)));
 }
 
 export async function claimPair(
   payload: PairPayload,
   deviceName: string
-): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; desktop?: { name?: string } }> {
+): Promise<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; baseUrl?: string; instance?: string; desktop?: { name?: string } }> {
   const bases = [payload.baseUrl, ...(payload.altBaseUrl && payload.altBaseUrl !== payload.baseUrl ? [payload.altBaseUrl] : [])];
   let last: unknown;
   for (const base of bases) {
     try {
-      const result = await request<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; desktop?: { name?: string } }>(`${base}/api/pair/claim`, {
+      const result = await request<{ token: string; agent: PairAgent; agents?: PairAgent[]; altBaseUrl?: string; baseUrl?: string; instance?: string; desktop?: { name?: string } }>(`${base}/api/pair/claim`, {
         method: 'POST', transport: transportOf(base), data: { code: payload.code, secret: payload.secret, deviceName }
       });
       preferredBases.set(result.token, base);
@@ -269,12 +280,225 @@ export function bindingConnection(binding: AgentLinkBinding): 'lan' | 'public' |
   return base ? transportOf(base) : 'offline';
 }
 
-function bindingBases(binding: AgentLinkBinding): string[] {
-  const list = [normalizeBase(binding.baseUrl)];
-  const alt = normalizeBase(binding.altBaseUrl || '');
+export function currentLinkBinding(binding: AgentLinkBinding): AgentLinkBinding | undefined {
+  return loadBindings().find(item => item.token === binding.token && item.baseUrl === binding.baseUrl);
+}
+
+export function bindingBases(binding: AgentLinkBinding): string[] {
+  const saved = currentLinkBinding(binding) || binding;
+  const list = [normalizeBase(saved.lanBaseUrl || saved.baseUrl)];
+  const alt = normalizeBase(saved.altBaseUrl || '');
   if (alt && !list.includes(alt)) list.push(alt);
   const preferred = preferredBases.get(binding.token);
   return preferred && list.includes(preferred) ? [preferred, ...list.filter(base => base !== preferred)] : list;
+}
+
+interface AdvertisedAddresses {
+  baseUrl?: unknown;
+  altBaseUrl?: unknown;
+  instance?: unknown;
+}
+
+function advertisedUrl(value: unknown, allowPath = false): string | undefined {
+  if (typeof value !== 'string') return;
+  const url = normalizeBase(value);
+  const match = /^https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::[0-9]+)?(\/[^?#\s\\]*)?$/i.exec(url);
+  if (match && (allowPath || !match[1])) return url;
+}
+
+/** Only call with addresses from an authenticated response for this pairing. */
+export function saveLinkAddresses(binding: AgentLinkBinding, addresses: AdvertisedAddresses) {
+  const rows = loadBindings();
+  const saved = rows.find(item => item.baseUrl === binding.baseUrl && item.token === binding.token);
+  if (!saved) return;
+  const instance = typeof addresses.instance === 'string' ? addresses.instance : undefined;
+  if (instance && saved.linkInstance && instance !== saved.linkInstance) return;
+  const lan = advertisedUrl(addresses.baseUrl);
+  const alt = addresses.altBaseUrl === '' ? '' : advertisedUrl(addresses.altBaseUrl, true);
+  const updates = {
+    lanBaseUrl: lan || saved.lanBaseUrl,
+    altBaseUrl: alt ?? saved.altBaseUrl,
+    linkInstance: instance || saved.linkInstance
+  };
+  if (Object.entries(updates).every(([key, value]) => saved[key as keyof typeof updates] === value)) return;
+  try {
+    saveBindings(rows.map(item => item.token === binding.token ? { ...item, ...updates } : item));
+  } catch {
+    // An authenticated connection remains usable if local configuration could not be saved.
+  }
+}
+
+export function rememberLinkAddress(binding: AgentLinkBinding, base: string) {
+  preferredBases.set(binding.token, base);
+}
+
+export function forgetLinkAddress(binding: AgentLinkBinding, base?: string) {
+  if (!base || preferredBases.get(binding.token) === base) preferredBases.delete(binding.token);
+}
+
+// One socket per paired desktop and route. Independent RPCs share it across all chats.
+interface PendingChat {
+  at: number;
+  packet: { type: string; agent: string; requestId: string; text: string; kind: string; attachments: AgentAttachment[]; duration?: number };
+}
+const acknowledgements = new Map<string, { id: string; seq: number }>();
+const draining = new Map<string, Promise<void>>();
+function currentChat(binding: AgentLinkBinding) {
+  return loadBindings().find(row => row.token === binding.token && bindingKey(row) === bindingKey(binding));
+}
+function persistPending(binding: AgentLinkBinding, pending: PendingChat[]) {
+  const current = currentChat(binding);
+  if (!current) throw new AgentLinkError('UNPAIRED');
+  updateBinding(binding.agentId, { pending }, binding.baseUrl);
+}
+function drain(binding: AgentLinkBinding, pipe: ChatPipe): Promise<void> {
+  const key = binding.token + ':' + binding.agentId;
+  const active = draining.get(key);
+  if (active) return active;
+  const run = async () => {
+    for (;;) {
+      const job = currentChat(binding)?.pending?.[0];
+      if (!job) return;
+      const expired = Date.now() - job.at > 86400000;
+      if (!expired) {
+        try {
+          const result = await pipe.call(job.packet, 15000);
+          acknowledgements.set(key + ':' + job.packet.requestId, result);
+          if (acknowledgements.size > 100) acknowledgements.delete(acknowledgements.keys().next().value!);
+        }
+        catch (error) {
+          if (!(error instanceof AgentLinkError) || !['ID_CONFLICT','INVALID_MESSAGE','ATTACHMENT_NOT_FOUND'].includes(error.code)) return;
+          uni.showToast({ title: '有待发消息被拒绝，请检查会话', icon: 'none' });
+        }
+      } else uni.showToast({ title: '待发消息已过期', icon: 'none' });
+      const saved = currentChat(binding);
+      if (!saved) return;
+      persistPending(binding, (saved.pending || []).filter(item => item.packet.requestId !== job.packet.requestId));
+    }
+  };
+  const promise = run().finally(() => draining.delete(key));
+  draining.set(key, promise);
+  return promise;
+}
+
+interface ChatPipe {
+  call: (packet: Record<string, unknown>, timeout: number) => Promise<any>;
+  close: () => void;
+}
+const pipes = new Map<string, ChatPipe>();
+const retryAt = new Map<string, number>();
+let rpcCounter = 0;
+function socketFor(binding: AgentLinkBinding, base: string) {
+  const key = binding.token;
+  const existing = pipes.get(key) as (ChatPipe & { base: string }) | undefined;
+  if (existing?.base === base) return existing;
+  existing?.close();
+  if ((retryAt.get(base) || 0) > Date.now()) return;
+  const socket = uni.connectSocket({
+    url: base.replace(/^http/, 'ws') + '/api/chat/socket',
+    header: { 'X-Agent-Link-Transport': transportOf(base) }, complete() {}
+  });
+  const calls = new Map<string, { write: boolean; resolve(value: any): void; reject(error: Error): void }>();
+  let open = false, disposed = false, last = Date.now();
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  const deadline = setTimeout(() => close(), 3500);
+  const heartbeat = setInterval(() => {
+    if (Date.now() - last > 65000) return close();
+    socket.send({ data: JSON.stringify({ type: 'ping', rpc: 'ping' }), fail: close });
+  }, 20000);
+  function close() {
+    if (disposed) return;
+    disposed = true;
+    if (!open) retryAt.set(base, Date.now() + 30000);
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    if (pipes.get(key) === pipe) pipes.delete(key);
+    release();
+    for (const item of calls.values()) item.reject(new AgentLinkError(item.write ? 'OUTCOME_UNKNOWN' : 'SOCKET_CLOSED'));
+    calls.clear();
+    try { socket.close({}); } catch { /* Already closed. */ }
+  }
+  const pipe = {
+    base, close,
+    async call(packet: Record<string, unknown>, timeout: number) {
+      await ready;
+      if (disposed) throw new AgentLinkError('SOCKET_CLOSED');
+      const rpc = String(++rpcCounter);
+      return new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(close, timeout);
+        calls.set(rpc, {
+          write: ['message','approval','answer','cancel'].includes(String(packet.type)),
+          resolve(value) { clearTimeout(timer); resolve(value); },
+          reject(error) { clearTimeout(timer); reject(error); }
+        });
+        socket.send({ data: JSON.stringify({ ...packet, rpc }), fail: close });
+      });
+    }
+  };
+  pipes.set(key, pipe);
+  socket.onOpen(() => {
+    if (!disposed) socket.send({ data: JSON.stringify({ type: 'auth', token: key }), fail: close });
+  });
+  socket.onMessage(event => {
+    let msg;
+    try { msg = JSON.parse(String(event.data)); } catch { return close(); }
+    last = Date.now();
+    if (msg.type === 'ready') {
+      open = true;
+      clearTimeout(deadline);
+      release();
+      return;
+    }
+    const item = calls.get(msg.rpc);
+    if (!item) return;
+    calls.delete(msg.rpc);
+    if (msg.error) item.reject(new AgentLinkError(msg.error, 409));
+    else item.resolve(msg.data);
+  });
+  socket.onError(close);
+  socket.onClose(close);
+  return pipe;
+}
+
+function chatPacket(path: string, data: any): Record<string, unknown> | undefined {
+  if (path === '/api/link/status') return { type: 'status' };
+  if (path === '/api/messages') return { ...data, type: 'message', kind: data.type, requestId: data.clientId };
+  if (path.startsWith('/api/messages?') || path.startsWith('/api/messages/wait?')) {
+    return { type: path.includes('/wait?') ? 'wait' : 'history',
+      after: Number(path.match(/after=(\d+)/)?.[1] || 0), timeout: Number(path.match(/timeout=(\d+)/)?.[1] || 0) };
+  }
+  if (path === '/api/approvals/decision') return { type: 'approval', ...data };
+  if (path === '/api/questions/answer') return { type: 'answer', ...data };
+  if (path === '/api/chat/cancel') return { type: 'cancel', ...data };
+}
+
+async function chatRequest<T>(binding: AgentLinkBinding, base: string, path: string,
+  options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number }): Promise<T> {
+  const packet = chatPacket(path, options.data);
+  if (packet && typeof uni.connectSocket === 'function') {
+    try {
+      const pipe = socketFor(binding, base);
+      if (pipe) {
+        const result = await pipe.call({ ...packet, agent: binding.agentId }, options.timeout || 15000);
+        const saved = currentChat(binding);
+        if (saved && !saved.wsChat) {
+          try { updateBinding(binding.agentId, { wsChat: true }, binding.baseUrl); }
+          catch { /* Do not repeat an accepted write on storage failure. */ }
+        }
+        if (saved?.pending?.length) void drain(binding, pipe).catch(() => {});
+        return result;
+      }
+    } catch (error) {
+      if (error instanceof AgentLinkError && (error.status || error.code === 'OUTCOME_UNKNOWN')) throw error;
+    }
+  }
+  if (packet?.type === 'cancel') throw new AgentLinkError('SOCKET_REQUIRED');
+  return request<T>(base + path, { ...options, token: binding.token, transport: transportOf(base), timeout: options.timeout || 30000 });
+}
+
+export function cancelTurn(binding: AgentLinkBinding, requestId: string) {
+  return bindingRequest(binding, '/api/chat/cancel', { method: 'POST', data: { requestId } });
 }
 
 async function bindingRequest<T>(
@@ -282,26 +506,50 @@ async function bindingRequest<T>(
   path: string,
   options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number } = {}
 ): Promise<T> {
+  const saved = currentLinkBinding(binding) || binding;
+  const bases = bindingBases(saved);
   let last: unknown;
-  for (const base of bindingBases(binding)) {
+  for (const base of bases) {
     try {
-      const result = await request<T>(`${base}${path}`, { ...options, token: binding.token, transport: transportOf(base), timeout: options.timeout || 30000 });
-      preferredBases.set(binding.token, base);
+      const result = await chatRequest<T>(binding, base, path, options);
+      rememberLinkAddress(binding, base);
+      if (path === '/api/link/status') {
+        const current = currentLinkBinding(binding);
+        if (current && current.lanBaseUrl === saved.lanBaseUrl && current.altBaseUrl === saved.altBaseUrl) {
+          saveLinkAddresses(binding, result as AdvertisedAddresses);
+        }
+      }
       return result;
     } catch (error) {
-      last = error;
-      if (preferredBases.get(binding.token) === base) preferredBases.delete(binding.token);
+      if (error instanceof AgentLinkError && (error.status === 409 || error.code === 'OUTCOME_UNKNOWN')) throw error;
+      forgetLinkAddress(binding, base);
       if (error instanceof AgentLinkError && error.status === 401) {
-        // 同一配对令牌代表同一电脑环境；旧请求不能删除重新扫码后的新绑定。
-        saveBindings(loadBindings().filter(item => item.token !== binding.token));
-        throw error;
-      }
+        const sameHost = saved.linkInstance && error.instance === saved.linkInstance;
+        const legacyHost = !saved.linkInstance && (bases.length === 1 || base === saved.altBaseUrl);
+        if (!sameHost && !legacyHost && saved.linkInstance && !error.instance && path !== '/api/link/status') {
+          try {
+            await request(`${base}/api/link/status`, { token: binding.token, timeout: 6000, transport: transportOf(base) });
+          } catch (probe) {
+            if (probe instanceof AgentLinkError && probe.status === 401 && probe.instance === saved.linkInstance) {
+              saveBindings(loadBindings().filter(item => item.token !== binding.token));
+              throw probe;
+            }
+          }
+        }
+        if (sameHost || legacyHost) {
+          saveBindings(loadBindings().filter(item => item.token !== binding.token));
+          throw error;
+        }
+        // The previous LAN address may have been reassigned. Try the remaining known route.
+        last = new AgentLinkError('NETWORK_ERROR');
+      } else last = error;
     }
   }
   throw last instanceof Error ? last : new AgentLinkError('NETWORK_ERROR');
 }
 
 export interface LinkStatus {
+  channel?: { queuedId?: string; online: boolean; pending: number; running: string | null };
   agents?: PairAgent[];
   altBaseUrl?: string;
   desktop?: { name?: string };
@@ -325,10 +573,19 @@ export async function probeBinding(binding: AgentLinkBinding): Promise<BindingPr
 }
 
 export async function fetchMessages(binding: AgentLinkBinding, after = 0): Promise<MessagePage> {
-  return bindingRequest(binding, `/api/messages?after=${after}&agent=${encodeURIComponent(binding.agentId)}`);
+  const page = await bindingRequest<MessagePage>(binding, `/api/messages?after=${after}&agent=${encodeURIComponent(binding.agentId)}`);
+  if (!after) {
+    for (const { packet, at } of currentChat(binding)?.pending || []) {
+      if (!page.messages.some(m => m.clientId === packet.requestId)) page.messages.push({
+        id: 'pending:' + packet.requestId, clientId: packet.requestId, at, seq: 0, direction: 'in',
+        type: packet.kind as RemoteMessage['type'], text: packet.text, read: false, attachments: packet.attachments, duration: packet.duration
+      });
+    }
+  }
+  return page;
 }
 
-/** 长轮询等 Agent 回复；timeout 是服务端等待窗口（毫秒），客户端超时略大一些。 */
+/** 优先通过 WS 等待 Agent 回复，旧工作台回退长轮询；timeout 是服务端等待窗口（毫秒），客户端超时略大一些。 */
 export async function waitMessages(
   binding: AgentLinkBinding,
   after: number,
@@ -345,17 +602,33 @@ export async function sendMessage(
   clientId: string,
   options: { attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
 ): Promise<{ id: string; seq: number }> {
-  return bindingRequest(binding, '/api/messages', {
-    method: 'POST',
-    data: {
-      agent: binding.agentId,
-      text,
-      clientId,
-      type: options.type || (options.attachments?.length ? 'file' : 'text'),
-      attachments: options.attachments || [],
-      ...(options.duration ? { duration: options.duration } : {})
-    }
-  });
+  const data = {
+    agent: binding.agentId, text, clientId,
+    type: options.type || (options.attachments?.length ? 'file' : 'text'),
+    attachments: options.attachments || [],
+    ...(options.duration ? { duration: options.duration } : {})
+  };
+  const current = currentChat(binding);
+  if (!current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
+  // Never switch a potentially delivered write to a legacy transport. Repeat only with the original ID.
+  const pending = current.pending || [];
+  if (pending.length >= 100) throw new AgentLinkError('QUEUE_FULL');
+  if (!text.trim() && !data.attachments.length || text.trim().length > 4000) throw new AgentLinkError('INVALID_MESSAGE');
+  const packet = { ...data, kind: data.type, type: 'message', requestId: clientId };
+  if (!pending.some(item => item.packet.requestId === clientId)) {
+    persistPending(binding, [...pending, { at: Date.now(), packet }]);
+  }
+  let pipe = pipes.get(binding.token);
+  if (!pipe) {
+    try { pipe = socketFor(binding, bindingBases(binding)[0]); } catch { /* Reconnect on the next read. */ }
+  }
+  if (pipe) await drain(binding, pipe);
+  const ack = acknowledgements.get(binding.token + ':' + binding.agentId + ':' + clientId);
+  if (ack) { acknowledgements.delete(binding.token + ':' + binding.agentId + ':' + clientId); return ack; }
+  const queued = currentChat(binding)?.pending?.some(item => item.packet.requestId === clientId);
+  if (!queued) throw new AgentLinkError('DELIVERY_FAILED');
+  uni.showToast({ title: '已暂存，连接恢复后发送', icon: 'none' });
+  return { id: 'pending:' + clientId, seq: 0 };
 }
 
 function readBase64(path: string): Promise<string> {
@@ -451,7 +724,7 @@ export async function uploadAttachment(
 export async function requestVoiceSession(
   binding: AgentLinkBinding,
   preferLan = false
-): Promise<{ ticket: string; url: string; lanPort?: number }> {
+): Promise<{ ticket: string; url: string; lanPort?: number; lanBaseUrl?: string }> {
   return bindingRequest(binding, '/api/voice/session', {
     method: 'POST', data: { agent: binding.agentId, ...(preferLan ? { transport: 'lan' } : {}) }, timeout: 15000
   });

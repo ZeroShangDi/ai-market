@@ -1,5 +1,6 @@
 """Provider details stay inside the optional voice capability."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import re
@@ -54,6 +55,10 @@ class LocalWhisperSTT(SegmentedSTTService):
         self.model = None
         super().__init__(sample_rate=16000, settings=STTSettings(model="whisper-small", language=Language.ZH))
 
+    @property
+    def wants_wav_segments(self) -> bool:
+        return False
+
     async def run_stt(self, audio: bytes):
         import mlx_whisper
         try:
@@ -73,6 +78,23 @@ class LocalWhisperSTT(SegmentedSTTService):
             yield ErrorFrame("语音识别失败，请再说一次")
 
 
+def compact_quiet_pcm(samples: np.ndarray) -> np.ndarray:
+    """Shorten only sustained near-silence in 16 kHz mono ASR input, after VAD."""
+    block = 320  # 20 ms
+    end = samples.size // block * block
+    if end < 40 * block:
+        return samples
+    quiet = np.max(np.abs(samples[:end].reshape(-1, block)), axis=1) < 0.002
+    edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+    parts, cursor = [], 0
+    for start, stop in edges.reshape(-1, 2):
+        if stop - start >= 40:
+            # Preserve 160 ms on both sides for soft onsets and consonants.
+            parts.append(samples[cursor:(start + 8) * block])
+            cursor = (stop - 8) * block
+    return np.concatenate([*parts, samples[cursor:]]) if parts else samples
+
+
 class LocalQwenASR(SegmentedSTTService):
     """Local MLX Qwen3-ASR; model files live under servers/voice/.models."""
 
@@ -80,6 +102,10 @@ class LocalQwenASR(SegmentedSTTService):
         self.model_path = required("VOICE_STT_MODEL")
         self.model = None
         super().__init__(sample_rate=16000, settings=STTSettings(model="qwen3-asr", language=Language.ZH))
+
+    @property
+    def wants_wav_segments(self) -> bool:
+        return False
 
     async def run_stt(self, audio: bytes):
         import numpy as np
@@ -89,7 +115,7 @@ class LocalQwenASR(SegmentedSTTService):
                 self.model = await asyncio.to_thread(load_model, self.model_path)
             samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
             result = await asyncio.to_thread(
-                self.model.generate, samples, language="Chinese", max_tokens=512, verbose=False
+                self.model.generate, compact_quiet_pcm(samples), language="Chinese", max_tokens=512, verbose=False
             )
             text = str(getattr(result, "text", "")).strip()
             if text:
@@ -165,8 +191,8 @@ class StreamingPCMService(TTSService):
     def __init__(self, voice: str | None = None):
         self.voice = voice or os.environ.get("VOICE_TTS_VOICE", "default")
         self.local_model = None
-        self.local_reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO", "")
-        self.local_reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT", "")
+        self.local_reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO") or None
+        self.local_reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT") or None
         if os.environ.get("VOICE_TTS_BACKEND") == "local-qwen":
             from mlx_audio.tts.utils import load_model
             self.local_model = load_model(Path(required("VOICE_TTS_MODEL_PATH")))
@@ -181,6 +207,34 @@ class StreamingPCMService(TTSService):
         super().__init__(sample_rate=int(os.environ.get("VOICE_TTS_SAMPLE_RATE", "24000")),
                          settings=TTSSettings(model=self.model, voice=self.voice, language=Language.ZH))
 
+        self.synthesis_pool = ThreadPoolExecutor(max_workers=1) if self.local_model is not None else None
+
+    def _local_chunks(self, segment):
+        results = self.local_model.generate(
+            text=segment,
+            ref_audio=self.local_reference,
+            ref_text=self.local_reference_text,
+            lang_code="chinese",
+            stream=True,
+            verbose=False,
+            temperature=0.7,
+            top_p=0.9,
+            repetition_penalty=1.1,
+            max_tokens=768,
+        )
+        try:
+            for result in results:
+                samples = np.asarray(result.audio).reshape(-1)
+                if samples.size and np.isfinite(samples).all():
+                    yield (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+        finally:
+            results.close()
+
+    async def cleanup(self):
+        if self.synthesis_pool:
+            self.synthesis_pool.shutdown(wait=False)
+        await super().cleanup()
+
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         logging.getLogger(__name__).info("tts_run chars=%d", len(text))
         yield TTSStartedFrame(context_id=context_id)
@@ -188,34 +242,22 @@ class StreamingPCMService(TTSService):
             logging.getLogger(__name__).info("local_tts_start chars=%d", len(text))
             try:
                 for segment in speech_segments(text):
-                    results = self.local_model.generate(
-                        text=segment,
-                        ref_audio=self.local_reference,
-                        ref_text=self.local_reference_text,
-                        lang_code="chinese",
-                        stream=True,
-                        verbose=False,
-                        temperature=0.7,
-                        top_p=0.9,
-                        repetition_penalty=1.1,
-                        max_tokens=768,
-                    )
+                    chunks = self._local_chunks(segment)
+                    loop = asyncio.get_running_loop()
                     try:
-                        for result in results:
-                            samples = np.asarray(result.audio).reshape(-1)
-                            if not np.isfinite(samples).all():
-                                continue
-                            pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
-                            if pcm:
-                                logging.getLogger(__name__).info("local_tts_chunk bytes=%d", len(pcm))
-                                yield TTSAudioRawFrame(pcm, self.sample_rate, 1, context_id=context_id)
+                        while True:
+                            pcm = await loop.run_in_executor(self.synthesis_pool, next, chunks, None)
+                            if pcm is None:
+                                break
+                            yield TTSAudioRawFrame(pcm, self.sample_rate, 1, context_id=context_id)
                     finally:
-                        results.close()
+                        # Serialize close behind any in-flight MLX call, even on interruption.
+                        self.synthesis_pool.submit(chunks.close)
             except Exception as error:
                 logging.getLogger(__name__).warning("local_tts_failed error_type=%s", type(error).__name__)
                 yield ErrorFrame("语音合成失败，可以继续对话")
-            finally:
-                yield TTSStoppedFrame(context_id=context_id)
+            # Closing or cancelling a generator must not enqueue a stale stop frame.
+            yield TTSStoppedFrame(context_id=context_id)
             return
         try:
             # Bound the whole utterance, including an upstream that keeps sending bad audio.
@@ -253,8 +295,8 @@ class StreamingPCMService(TTSService):
             status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
             logging.getLogger(__name__).warning('tts_failed error_type=%s status=%s', type(error).__name__, status)
             yield ErrorFrame("语音合成失败，可以继续对话")
-        finally:
-            yield TTSStoppedFrame(context_id=context_id)
+        # Closing or cancelling a generator must not enqueue a stale stop frame.
+        yield TTSStoppedFrame(context_id=context_id)
 
 _local_tts_model = None
 
@@ -268,8 +310,8 @@ def synthesize_local_wav(text: str) -> bytes:
     from mlx_audio.tts.utils import load_model
     if _local_tts_model is None:
         _local_tts_model = load_model(Path(required("VOICE_TTS_MODEL_PATH")))
-    reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO", "")
-    reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT", "")
+    reference = os.environ.get("VOICE_TTS_REFERENCE_AUDIO") or None
+    reference_text = os.environ.get("VOICE_TTS_REFERENCE_TEXT") or None
     chunks = []
     results = _local_tts_model.generate(
         text=text,

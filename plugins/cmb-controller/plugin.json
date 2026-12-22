@@ -39,6 +39,7 @@
       "provider": "claude",
       "surface": "desktop",
       "vendor": "Anthropic",
+      "autoConnect": false,
       "createRequiresMessage": true
     },
     {

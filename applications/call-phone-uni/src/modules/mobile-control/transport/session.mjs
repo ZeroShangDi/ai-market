@@ -1,3 +1,5 @@
+import {createControlAbortController} from '../runtime/signals.mjs';
+
 const fail = code => ({status:'failed',verified:false,error:{code}});
 const unknown = code => ({status:'unknown',verified:false,error:{code}});
 const validId = value => typeof value==='string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
@@ -26,7 +28,7 @@ export class ControlSession {
   let accepted;
   try{accepted=this.checkpoint(`${this.scope}#${id}`,expiry);}catch{return this.result(id,fail('CHECKPOINT_FAILED'));}
   if(!accepted)return this.result(id,unknown('REQUEST_ALREADY_ACCEPTED'));
-  const abort=new AbortController();this.active.set(id,abort);
+  const abort=createControlAbortController();this.active.set(id,abort);
   const timeout=setTimeout(()=>abort.abort(),Math.max(1,expiry-this.now()));
   try{
    const result=await this.dispatch(this.runtime,value.call,{signal:abort.signal});
