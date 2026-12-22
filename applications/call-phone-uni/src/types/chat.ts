@@ -30,6 +30,14 @@ export interface MessageOrigin {
   taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
 }
 
+export interface ChatAttachment {
+  id: string;
+  type: 'image' | 'file';
+  src: string;
+  name: string;
+  size: number;
+}
+
 export interface ChatMessage {
   id: string;
   type: ChatMessageType;
@@ -41,6 +49,7 @@ export interface ChatMessage {
   name?: string;
   size?: number;
   read?: boolean;
+  attachments?: ChatAttachment[];
   /** 助手回复的来源，仅助手消息携带 */
   origin?: MessageOrigin;
   question?: RemoteMessage;

@@ -23,6 +23,18 @@
         <text class="question-title">{{ questionTitle(message.question) }}</text>
         <view class="question-caption"><text>{{ questionSummary(message.question) }}</text><text>›</text></view>
       </view>
+      <view v-else-if="message.attachments?.length" class="message-parts">
+        <view v-if="message.text" class="bubble" :class="{ self: message.side === 'me' }">
+          <text class="text">{{ message.text }}</text>
+        </view>
+        <view v-for="attachment in message.attachments" :key="attachment.id" class="attachment-part">
+          <image v-if="attachment.type === 'image'" class="msg-image" :src="attachment.src" mode="widthFix" @tap="$emit('preview', attachment)" />
+          <view v-else class="file-card" @tap="$emit('open-file', attachment)">
+            <view class="file-copy"><text class="file-name">{{ attachment.name }}</text><text class="file-size">{{ fileSize(attachment.size) }}</text></view>
+            <view class="file-icon"><ChatIcon name="file" :size="24" color="#fff" /></view>
+          </view>
+        </view>
+      </view>
       <view v-else-if="message.type === 'text'" class="bubble" :class="{ self: message.side === 'me' }">
         <text class="text">{{ message.text }}</text>
       </view>
@@ -105,10 +117,10 @@ withDefaults(
 defineEmits<{
   (event: 'question', message: ChatMessage): void;
   (event: 'longpress', message: ChatMessage): void;
-  (event: 'preview', message: ChatMessage): void;
+  (event: 'preview', message: { src?: string }): void;
   (event: 'play-voice', message: ChatMessage): void;
   (event: 'play-video', message: ChatMessage): void;
-  (event: 'open-file', message: ChatMessage): void;
+  (event: 'open-file', message: { src?: string }): void;
 }>();
 
 function voiceWidth(duration: number): string {
@@ -117,6 +129,9 @@ function voiceWidth(duration: number): string {
 </script>
 
 <style scoped lang="scss">
+.message-parts { display: flex; flex-direction: column; gap: 8px; max-width: 100%; }
+.row.me .message-parts { align-items: flex-end; }
+.attachment-part { max-width: 100%; }
 .question-card {
   background: #fff; border-left: 3px solid #9daabd; border-radius: 4px 12px 12px 4px;
   padding: 11px 14px; min-width: 176px; max-width: 66vw;
