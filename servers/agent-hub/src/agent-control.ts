@@ -87,6 +87,7 @@ export function waitForReply(control: AgentControl, sessionId: string, baseline 
 // Resolve a pre-existing prompt before taking the baseline. A follow-up is never an implicit answer.
 async function waitForView(control: AgentControl, sessionId: string, baseline?: string, signal?: AbortSignal, onPrompt?: HandleAgentPrompt, timeoutMs = 30000, before?: SessionView): Promise<SessionView> {
   const existing = new Set(before?.tasks?.map(task => task.id));
+  // The native user row identifies the submitted request across automatic child turns.
   let waitingTurn: string | undefined;
   let owner: string | undefined;
   let followDeadline = 0;
@@ -149,10 +150,10 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
             owner = user;
             followDeadline = Date.now() + 30 * 60 * 1000;
           }
-          if ((owner && user && owner !== user) || Date.now() > followDeadline) {
+          if ((owner && owner !== user) || Date.now() > followDeadline) {
             throw new AgentControlError('后台任务的最终结果待核实，请查看原会话', 'OUTCOME_UNKNOWN');
           }
-          if (running || view.busy || view.answer.fingerprint === waitingTurn) {
+          if (!view.tasks || running || view.busy || view.answer.fingerprint === waitingTurn) {
             await delay(800, undefined, { signal });
             continue;
           }

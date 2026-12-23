@@ -214,6 +214,14 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         self.assertEqual(self.sessions.call.call_args.args[-1]['answers']['q']['answers'], ['A'])
 
+    def test_deepseek_child_status_has_no_job_contents(self):
+        self.sessions.call.side_effect = [
+            {'capabilities': {'tasks': True}, 'turns': [{'turnId': '2', 'status': 'completed'}]},
+            {'tasks': [{'id': 'child:1', 'status': 'running', 'title': 'private'}]}]
+        with self.call({'agentId': 'dsh', 'sessionId': 'bound', 'action': 'session.read'}) as response:
+            self.assertEqual(json.load(response)['tasks'], [{'id': 'child:1', 'status': 'running'}])
+        self.assertEqual(self.sessions.call.call_args.args, ('deepseek', 'tasks', 'bound', {}))
+
     def test_deepseek_question_roundtrip(self):
         detail = {'session': {'requests': [{'id': 'input', 'needsInput': True,
                   'input': {'questions': [{'id': 'q', 'question': 'Which option?'}]}}]}}

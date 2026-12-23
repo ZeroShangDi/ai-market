@@ -35,10 +35,10 @@ export class ChatService {
       history: this.mode === 'auto' ? this.recent.slice() : []
     };
   }
-  private remember(entry: import('./agents.js').AgentEntry, text: string, answer: string) {
+  private remember(entry: import('./agents.js').AgentEntry, text: string, answer: string, speaker = entry.name) {
     if (this.mode !== 'auto' || !entry.dialogue.request || this.lifetime.signal.aborted) return;
     this.recent.push({ role: 'user', content: text.slice(0, 1200) },
-      { role: 'assistant', content: '[' + entry.name + '] ' + answer.slice(0, 1600) });
+      { role: 'assistant', content: '[' + speaker + '] ' + answer.slice(0, 1600) });
     this.recent.splice(0, Math.max(0, this.recent.length - 12));
   }
   private link: AgentLinkClient | null = null;
@@ -80,7 +80,10 @@ export class ChatService {
     const entry = this.agents.get(agentId);
     const shared = this.context(entry);
     const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], ...shared,
-      history: callId && history.length ? history : shared.history };
+      history: callId && history.length
+        ? [...shared.history.filter(row => !history.some(item => item.role === row.role &&
+            (item.content === row.content || row.content.endsWith('] ' + item.content)))), ...history].slice(-12)
+        : shared.history };
     let pending = '', spoken = 0;
     const emit = async (value: string) => {
       const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
@@ -123,16 +126,17 @@ export class ChatService {
           });
         }
       });
-      const deliver = async (value: string) => {
+      const deliver = async (value: string, status: ReplySource['taskStatus']) => {
         await Promise.all([acknowledged && speak(value), this.reply(value, {
-          target: 'agent', backend: entry.agent!.name, reason: route.reason
+          target: 'agent', backend: entry.agent!.name, reason: route.reason,
+          taskId: turn.taskId, taskStatus: status
         }, entry.id)]);
       };
-      void work.then(result => { this.remember(entry, text, result.text); return deliver(result.text); }, error => {
+      void work.then(result => { this.remember(entry, text, result.text); return deliver(result.text, 'completed'); }, error => {
         const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
         const value = '这次任务没能正常返回结果。' + detail;
         acknowledge(value);
-        return deliver(value);
+        return deliver(value, error?.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed');
       }).catch(() => console.warn('task_delivery_failed'));
       return receipt;
     }
@@ -259,7 +263,7 @@ export class ChatService {
             taskId: message.id, taskStatus: 'processing' }, origin);
         }
       });
-      this.remember(entry, turn.text, result.text);
+      this.remember(entry, turn.text, result.text, result.target === 'direct' ? '总控' : entry.name);
       const source: ReplySource = { ...(result.target === 'agent' ? member : {}), target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
       if (handedOff || route?.reason === 'fc-call') Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, origin);
@@ -277,8 +281,9 @@ export class ChatService {
     } catch (error) {
       this.lifetime.signal.throwIfAborted();
       const detail = (error as Error).message.slice(0, 120);
+      const tracked = turn.tasks.has(message.id);
       await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`,
-        handedOff ? { ...member, target: 'agent', taskId: message.id, taskStatus: error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed' } : undefined, origin);
+        handedOff || tracked ? { ...member, target: 'agent', taskId: message.id, taskStatus: error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed' } : undefined, origin);
     }
   }
 

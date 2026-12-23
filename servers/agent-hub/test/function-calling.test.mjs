@@ -190,3 +190,15 @@ test('group dispatch binds one member, callback and approval to the originating 
   assert.ok(sent.some(row => row.source?.memberId === 'b' && row.source.taskStatus === 'completed'));
   assert.ok(sent.some(row => row.source?.target === 'direct' && !row.source.memberId));
 });
+
+test('a different native user turn cannot supply a previous asynchronous result', async () => {
+  const { waitForReply } = await import('../dist/agent-control.js');
+  let reads = 0;
+  const control = { readSession: async () => {
+    reads++;
+    return { messages:[{role:'user',id:String(reads)}], tasks:[{id:'child:1',status:reads===1?'running':'idle'}],
+      answer:{complete:true,fingerprint:String(reads),text:reads===1?'等待':'不相关回复'} };
+  }};
+  await assert.rejects(waitForReply(control,'s','',AbortSignal.timeout(4000)), e => e.code === 'OUTCOME_UNKNOWN');
+  assert.equal(reads,2);
+});

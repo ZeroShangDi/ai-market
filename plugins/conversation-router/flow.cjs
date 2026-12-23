@@ -211,9 +211,6 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       }, turn);
       return Promise.resolve(route.notification);
     };
-    const pending = notify && notice().then(value => {
-      if (value && !suppressNotice && !signal?.aborted) return notify(value);
-    }).catch(() => {});
     let raw;
     const task = { title: (route.delegation?.prompt || turn.text).slice(0, 180), status: '提交中' };
     if (route.reason === 'fc-call' && turn.tasks && turn.taskId) {
@@ -225,6 +222,9 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       }
       turn.tasks.set(turn.taskId, task);
     }
+    const pending = notify && notice().then(value => {
+      if (value && !suppressNotice && !signal?.aborted) return notify(value);
+    }).catch(() => {});
     try {
       const detail = route.delegation;
       const text = detail?.prompt?.trim() || detail?.context?.trim()
@@ -246,6 +246,12 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       task.finished = true;
       suppressNotice = true;
       throw error;
+    }
+    if (typeof raw !== 'string' || !raw.trim()) {
+      suppressNotice = true;
+      task.status = '结果待核实';
+      task.finished = true;
+      throw new Error('未收到可核实的执行结果');
     }
     task.status = '已完成';
     task.result = raw.slice(0, 3200);
