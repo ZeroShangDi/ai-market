@@ -182,3 +182,30 @@ for (const id of ['dsh', 'codex', 'codex-cli']) {
     assert.equal(get('[data-chat-send]').disabled, false);
   });
 }
+
+test('workgroup selector sends stable ID with unmodified text and resets for general chat', async t => {
+  const { window: w } = new JSDOM('<main></main>', { runScripts: 'outside-only' });
+  t.after(() => w.close());
+  const get = selector => w.document.querySelector(selector);
+  Object.defineProperty(w, 'crypto', { value: require('node:crypto').webcrypto });
+  const agents = ['a','b'].map(id => ({ id, name:'同名', state:'ready' }));
+  const sent = [];
+  w.workbench = { chatHistory:async () => ({messages:[]}), chatStatus:async () => ({workgroup:true, agents}),
+    chatSend:async input => sent.push(input) };
+  w.chatToast = text => assert.fail(text);
+  for (const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/' + name + '.js'),'utf8'));
+  w.DesktopChatView.mount(get('main'), { agents });
+  await flush();
+  get('[data-chat-agent="@workgroup"]').click();
+  const select = get('[data-group-target]');
+  assert.equal(select.hidden,false);
+  select.value = 'b';
+  select.dispatchEvent(new w.Event('change',{bubbles:true}));
+  get('.chat-input').value = '看下';
+  get('[data-chat-send]').click();
+  await flush();
+  assert.equal(sent[0].text,'看下');
+  assert.equal(sent[0].agent,'@workgroup');
+  assert.equal(sent[0].mentions[0],'b');
+  assert.equal(select.value,'');
+});

@@ -30,10 +30,10 @@ export class DesktopChat {
 
   async history() { return (await this.request('desktop/messages')).json(); }
   async status() { return (await this.request('desktop/link/status')).json(); }
-  async send(input: { agent: string; text?: string; clientId: string; type?: string; attachments?: unknown[]; duration?: number }) {
+  async send(input: { agent: string; mentions?: string[]; text?: string; clientId: string; type?: string; attachments?: unknown[]; duration?: number }) {
     if (!input || typeof input.clientId !== 'string' || input.clientId.length > 100) throw new Error('无效消息标识');
     if (input.text !== undefined && (typeof input.text !== 'string' || input.text.length > 12000)) throw new Error('消息过长');
-    return (await this.request('desktop/messages', 'POST', { agent: this.agent(input.agent), text: input.text || '', clientId: input.clientId,
+    return (await this.request('desktop/messages', 'POST', { agent: this.agent(input.agent), mentions: input.mentions, text: input.text || '', clientId: input.clientId,
       type: input.type, attachments: input.attachments, duration: input.duration })).json();
   }
   async prompt(input: { agent: string; id: string; kind: string; decision?: string; answers?: unknown[] }) {

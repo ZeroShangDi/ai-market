@@ -10,6 +10,7 @@ export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 export interface Turn {
   tasks?: Map<string, unknown>;
   taskId?: string;
+  unassigned?: boolean;
   binding?: { name: string; provider: string; workspace?: string; execute: boolean; read: boolean };
   history?: import('../dialogue.js').CallHistory;
   kind: TurnKind;

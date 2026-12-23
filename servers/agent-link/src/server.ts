@@ -14,11 +14,13 @@ import { PhoneControl } from './control.js';
 import { FileStore } from './files.js';
 import type { AgentDescriptor, ApprovalRequest, Attachment, PairingDecision, PhoneLink, PhoneLinkOptions, PromptAnswer, QuestionRequest, ReplySource, StoredMessage } from './types.js';
 
+const GROUP = '@workgroup';
+
 function normalizeAgents(input: AgentDescriptor[] | undefined, fallbackName = 'dsh', fallbackIcon = 'dsh'): AgentDescriptor[] {
   const rows: AgentDescriptor[] = [];
   for (const item of input || []) {
     const id = String(item?.id || '').trim().slice(0, 40);
-    if (!id || rows.some((row) => row.id === id)) continue;
+    if (!id || id === GROUP || rows.some((row) => row.id === id)) continue;
     rows.push({
       id,
       name: String(item.name || id).trim().slice(0, 40) || id,
@@ -255,7 +257,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
 
   function resolveAgent(raw: unknown): string {
     const id = String(raw || '').trim().slice(0, 40);
-    return agents.some((item) => item.id === id) ? id : defaultAgent();
+    return id === GROUP || agents.some((item) => item.id === id) ? id : defaultAgent();
   }
 
   function agentQuery(url: URL): string | undefined {
@@ -297,7 +299,8 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const taskStatus = value.taskStatus;
     const task = taskId && (taskStatus === 'processing' || taskStatus === 'completed' || taskStatus === 'failed' || taskStatus === 'interrupted')
       ? { taskId, taskStatus } as Pick<ReplySource, 'taskId' | 'taskStatus'> : {};
-    return { target, ...task, ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
+    const memberId = typeof value.memberId === 'string' ? value.memberId.slice(0, 40) : '';
+    return { target, ...task, ...(memberId ? { memberId } : {}), ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
   }
 
   function resolveAttachments(input: unknown): Attachment[] {
@@ -362,7 +365,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     owner: () => store.pairing()?.tokenHash,
     known: agent => agents.some(item => item.id === agent),
     online: agent => availableAgents().some(item => item.id === agent),
-    status: async () => ({ ...(await pairStatus()), ...linkAddresses(), agents: availableAgents(), cursor: cursor() }),
+    status: async () => ({ workgroup: true, ...(await pairStatus()), ...linkAddresses(), agents: availableAgents(), cursor: cursor() }),
     page: (owner, agent, after) => ({ messages: phoneMessages(after, agent, owner), cursor: cursor() }),
     files: resolveAttachments,
     prepare(input) {
@@ -713,6 +716,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
         ok: true,
         ...(await pairStatus()),
         ...linkAddresses(),
+        workgroup: true,
         agents: availableAgents(),
         device: { name: pairing.name, pairedAt: pairing.pairedAt },
         cursor: cursor()
@@ -762,9 +766,13 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (text.length > MAX_TEXT) return json(res, 413, { ok: false, error: 'TEXT_TOO_LONG' });
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const agent = body.agent ? String(body.agent).trim().slice(0, 40) : defaultAgent();
-      if (!availableAgents().some(item => item.id === agent)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
+      const group = agent === GROUP;
+      const mentions = body.mentions;
+      if (group ? !Array.isArray(mentions) || mentions.length > 1 ||
+          (mentions.length && !availableAgents().some(item => item.id === mentions[0]))
+        : mentions !== undefined || !availableAgents().some(item => item.id === agent)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
       const duplicate = body.clientId && store.data.messages.some(m => m.direction === 'in' && m.agent === agent && m.clientId === body.clientId);
-      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent, ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
+      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent, ...(group ? { mentions } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       log('info', `收到手机消息 #${message.seq}`);
       flushHostWaiters();
       json(res, 200, { ok: true, id: message.id, seq: message.seq });
@@ -892,7 +900,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const body = await readBody(req);
       const agent = String(body.agent || '');
-      if (!agents.some(item => item.id === agent)) return json(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+      if (agent !== GROUP && !agents.some(item => item.id === agent)) return json(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
       if (body.state !== 'thinking' && body.state !== 'idle') return json(res, 400, { ok: false, error: 'INVALID_STATE' });
       activityByAgent[agent] = { state: body.state, updatedAt: Date.now() };
       return json(res, 200, { ok: true });

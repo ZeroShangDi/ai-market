@@ -21,10 +21,12 @@ export interface IncomingMessage {
   at: number;
   source?: ReplySource;
   device?: string;
+  mentions?: string[];
   agent?: string;
 }
 
 export interface ReplySource {
+  memberId?: string;
   taskId?: string;
   taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';

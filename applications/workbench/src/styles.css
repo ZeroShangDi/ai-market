@@ -549,3 +549,8 @@ h1, h2, h3, p { margin: 0; }
 @media (prefers-reduced-transparency: reduce) {
   .diagbar { background: var(--panel); backdrop-filter: none; }
 }
+
+.desktop-chat [data-chat-call][hidden] { display: none; }
+.chat-mention { max-width: 145px; border: 1px solid #c9dbf7; border-radius: 8px; padding: 5px; background: #f1f6ff; color: #225eb4; }
+.chat-member { display: block; margin-bottom: 4px; font-weight: 600; opacity: .85; }
+.chat-toolbar:has(.chat-mention:not([hidden])) { flex-wrap: wrap; gap: 6px; }

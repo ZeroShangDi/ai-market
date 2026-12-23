@@ -182,11 +182,33 @@ export class ChatService {
 
   private async handleTurn(message: IncomingMessage, startActivity: () => Promise<void>): Promise<void> {
     if (message.direction !== 'in') return;
-    if (message.agent && !this.agents.has(message.agent)) {
+    const group = message.agent === '@workgroup';
+    const unassigned = group && Array.isArray(message.mentions) && message.mentions.length === 0;
+    let selected = message.agent;
+    if (group) {
+      const members = this.agents.list().filter(row => row.state === 'ready');
+      if (unassigned) {
+        selected = members.find(row => this.agents.get(row.id).dialogue.request)?.id;
+        if (!selected || this.mode === 'agent' || message.attachments?.length && message.type !== 'audio') {
+          await this.reply('请先 @ 一位可用的工作群成员。', undefined, message.agent);
+          return;
+        }
+      } else {
+        const choice = loadConversationPlugin().resolveGroupMention(message.mentions, members);
+        if ('error' in choice) {
+          await this.reply('请重新选择一位在线成员。', undefined, message.agent);
+          return;
+        }
+        selected = choice.agentId;
+      }
+    }
+    if (selected && !this.agents.has(selected)) {
       await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
       return;
     }
-    const entry = this.agents.get(message.agent);
+    const entry = this.agents.get(selected);
+    const origin = group ? '@workgroup' : entry.id;
+    const member = group && !unassigned ? { memberId: entry.id } : {};
     const type = message.type || 'text';
     const text = message.text.trim();
     let attachments: DialogueAttachment[] = [];
@@ -210,7 +232,8 @@ export class ChatService {
     attachments = media.attachments;
     if (!media.text && !attachments.length) return;
     const turn = {
-      ...this.context(entry, entry.id, message.id),
+      ...this.context(entry, origin, message.id),
+      unassigned,
       kind: (type === 'audio' ? 'voice' : type) as TurnKind,
       text: media.text,
       fromVoice: type === 'audio',
@@ -228,26 +251,26 @@ export class ChatService {
     try {
       const { result, route, started } = await runMessage(this.router, {
         turn: { ...turn, attachments }, checkTarget: () => this.checkTarget(entry), mode: this.mode,
-        direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
-        onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
+        direct: entry.dialogue, agent: unassigned ? null : entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
+        onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(origin, prompt, cancel)) : undefined,
         notify: (text) => {
           handedOff = true;
-          return this.reply(text, { target: 'agent', backend: 'router', reason: 'acknowledgement',
-            taskId: message.id, taskStatus: 'processing' }, entry.id);
+          return this.reply(text, { ...member, target: 'agent', backend: 'router', reason: 'acknowledgement',
+            taskId: message.id, taskStatus: 'processing' }, origin);
         }
       });
       this.remember(entry, turn.text, result.text);
-      const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
+      const source: ReplySource = { ...(result.target === 'agent' ? member : {}), target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
       if (handedOff || route?.reason === 'fc-call') Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
-      if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
-      else await this.reply(result.text, source, entry.id);
+      if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, origin);
+      else await this.reply(result.text, source, origin);
       if (result.target === 'agent' && route?.target !== 'read') {
         for (const output of collectOutputs(entry.workspace, result.text, started)) {
           try {
             const attachment = await this.link!.upload(output.buffer, output.name, output.mime);
-            await this.link!.send('', [attachment.id], source, entry.id);
+            await this.link!.send('', [attachment.id], source, origin);
           } catch {
-            await this.reply('有附件未能送达，请在原会话查看。', source, entry.id);
+            await this.reply('有附件未能送达，请在原会话查看。', source, origin);
           }
         }
       }
@@ -255,7 +278,7 @@ export class ChatService {
       this.lifetime.signal.throwIfAborted();
       const detail = (error as Error).message.slice(0, 120);
       await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`,
-        handedOff ? { target: 'agent', taskId: message.id, taskStatus: error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed' } : undefined, entry.id);
+        handedOff ? { ...member, target: 'agent', taskId: message.id, taskStatus: error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed' } : undefined, origin);
     }
   }
 

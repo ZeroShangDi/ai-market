@@ -51,6 +51,7 @@ export interface Attachment {
 
 /** 宿主回复经过的路由；仅助手消息携带，供手机区分直连 LLM 与桌面 Agent。 */
 export interface ReplySource {
+  memberId?: string;
   taskId?: string;
   taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';
@@ -81,6 +82,7 @@ export interface StoredMessage {
   source?: ReplySource;
   device?: string;
   /** 消息归属的 Agent；v2 起必填，旧数据迁移为默认 Agent */
+  mentions?: string[];
   agent?: string;
 }
 

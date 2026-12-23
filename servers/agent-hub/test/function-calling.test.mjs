@@ -168,3 +168,25 @@ test('native child receipt is not the final reply', async () => {
   assert.equal((await waitForReply(control,'s','',AbortSignal.timeout(4000))).answer.text,'真实结果');
   assert.equal(reads,3);
 });
+
+test('group dispatch binds one member, callback and approval to the originating group', async () => {
+  const sent = [], executed = [], prompts = [];
+  const chat = new ChatService(new AgentRegistry(['a','b'].map(id => ({
+    id, name:'同名', dialogue: { name:'llm', request: async (rows, tools) => tools ? { tool_calls:[execute] } : { content:'总控答复' } },
+    agent: { name:'cmb', reply: async (_, files, meta) => {
+      executed.push(id);
+      await meta.onPrompt({kind:'approval'}, new AbortController().signal);
+      return '完成';
+    } }
+  }))));
+  chat.attach({ send:async (text, files, source, origin) => sent.push({text,source,origin}),
+    requestPrompt:async origin => { prompts.push(origin); return {decision:'decline'}; } });
+  for (const [i, mentions] of [['b'], [], ['gone'], ['a','b']].entries()) {
+    await chat.handle({ agent:'@workgroup', mentions, direction:'in', id:String(i), text:'运行检查' });
+  }
+  assert.deepEqual(executed,['b']);
+  assert.deepEqual(prompts,['@workgroup']);
+  assert.ok(sent.every(row => row.origin === '@workgroup'));
+  assert.ok(sent.some(row => row.source?.memberId === 'b' && row.source.taskStatus === 'completed'));
+  assert.ok(sent.some(row => row.source?.target === 'direct' && !row.source.memberId));
+});
