@@ -8,6 +8,7 @@ export type ConversationMode = 'auto' | 'llm' | 'agent';
 export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 
 export interface Turn {
+  binding?: { name: string; provider: string; workspace?: string; execute: boolean; read: boolean };
   history?: import('../dialogue.js').CallHistory;
   kind: TurnKind;
   text: string;
@@ -29,6 +30,7 @@ export interface TextIntentRouter {
 
 export interface RouteDecision extends TextIntent {
   answer?: string;
+  delegation?: { prompt?: string; context?: string };
   report?: (raw: string, signal?: AbortSignal) => Promise<string>;
   notification?: string;
   reply: 'text' | 'voice';

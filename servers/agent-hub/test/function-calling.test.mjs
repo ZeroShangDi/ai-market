@@ -30,7 +30,7 @@ test('exact message, separate attachments and voice metadata, correlated report 
   let sent = 0;
   const { result } = await run('运行检查', async (rows, tools) => {
     if (tools) {
-      assert.deepEqual(Object.keys(tools[0].function.parameters.properties), ['message']);
+      assert.deepEqual(Object.keys(tools[0].function.parameters.properties), ['message', 'prompt', 'context']);
       return { tool_calls: [execute] };
     }
     assert.equal(rows.at(-2).tool_calls[0].id, 'c1');
@@ -118,4 +118,29 @@ test('execution failure propagates once without retry or summary', async () => {
     reply: async () => { sent++; throw new Error('unavailable'); }
   }), /unavailable/);
   assert.equal(sent, 1);
+});
+
+test('follow-up retains verbatim request and separates context from bound target', async () => {
+  const sent = [];
+  const chat = new ChatService(new AgentRegistry(['a','b'].map(id => ({
+    id, name: id, workspace: '/tmp/' + id,
+    dialogue: { name: 'llm', request: async (rows, tools) => {
+      if (!tools) return { content: '已查' };
+      if (id === 'a') return { content: '需要检查工作目录吗' };
+      assert.match(rows[0].content, /tmp\/b/);
+      assert.match(rows.at(-2).content, /工作目录/);
+      return { tool_calls: [call('call_agent', { message: '看下', prompt: '检查目录', context: '执行方自身环境' })] };
+    } },
+    agent: { name: 'cmb', reply: async text => { sent.push([id, JSON.parse(text.split('\n')[1])]); return '目录为空'; } }
+  }))));
+  chat.attach({ send: async () => {} });
+  await chat.handle({ id:'1', direction:'in', text:'你的工作环境', agent:'a' });
+  await chat.handle({ id:'2', direction:'in', text:'看下', agent:'b' });
+  assert.deepEqual(sent, [['b', { message:'看下', prompt:'检查目录', context:'执行方自身环境' }]]);
+});
+
+test('rejects non-text or oversized delegation details', async () => {
+  for (const extra of [{ prompt: {} }, { context: 'x'.repeat(1601) }, { workspace: '/tmp' }]) {
+    await assert.rejects(run('看下', async () => ({ tool_calls: [call('call_agent', { message: '看下', ...extra })] }), {}), /工具/);
+  }
 });

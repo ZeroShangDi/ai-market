@@ -20,6 +20,21 @@ interface ActivityLease {
 
 /** Chat envelope adapter. Media is downloaded and forwarded to the dialogue backend. */
 export class ChatService {
+  // One paired user's automatic conversations. Keep only bounded, completed exchanges in memory.
+  private readonly recent: CallHistory = [];
+  private context(entry: import('./agents.js').AgentEntry) {
+    return {
+      binding: { name: entry.name, provider: entry.controllerProvider || entry.agent?.name || '',
+        workspace: entry.workspace, execute: !!entry.agent, read: !!entry.agent?.read },
+      history: this.mode === 'auto' ? this.recent.slice() : []
+    };
+  }
+  private remember(entry: import('./agents.js').AgentEntry, text: string, answer: string) {
+    if (this.mode !== 'auto' || !entry.dialogue.request || this.lifetime.signal.aborted) return;
+    this.recent.push({ role: 'user', content: text.slice(0, 1200) },
+      { role: 'assistant', content: '[' + entry.name + '] ' + answer.slice(0, 1600) });
+    this.recent.splice(0, Math.max(0, this.recent.length - 12));
+  }
   private link: AgentLinkClient | null = null;
   private readonly lifetime = new AbortController();
   private readonly turns = new Map<string, { agent: string; signal: AbortSignal }>();
@@ -56,8 +71,10 @@ export class ChatService {
   }
 
   async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history: CallHistory = []): Promise<string> {
-    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], history: callId ? history : [] };
     const entry = this.agents.get(agentId);
+    const shared = this.context(entry);
+    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], binding: shared.binding,
+      history: callId && history.length ? history : shared.history };
     let pending = '', spoken = 0;
     const emit = async (value: string) => {
       const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
@@ -105,7 +122,7 @@ export class ChatService {
           target: 'agent', backend: entry.agent!.name, reason: route.reason
         }, entry.id)]);
       };
-      void work.then(result => deliver(result.text), error => {
+      void work.then(result => { this.remember(entry, text, result.text); return deliver(result.text); }, error => {
         const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
         const value = '这次任务没能正常返回结果。' + detail;
         acknowledge(value);
@@ -119,6 +136,7 @@ export class ChatService {
       onText: receive, signal
     });
     if (pending) await emit(pending);
+    this.remember(entry, text, result.text);
     return cleanForSpeech(result.text);
   }
 
@@ -186,6 +204,7 @@ export class ChatService {
     attachments = media.attachments;
     if (!media.text && !attachments.length) return;
     const turn = {
+      ...this.context(entry),
       kind: (type === 'audio' ? 'voice' : type) as TurnKind,
       text: media.text,
       fromVoice: type === 'audio',
@@ -211,6 +230,7 @@ export class ChatService {
             taskId: message.id, taskStatus: 'processing' }, entry.id);
         }
       });
+      this.remember(entry, turn.text, result.text);
       const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
       if (handedOff) Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
