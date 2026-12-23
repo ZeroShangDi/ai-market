@@ -28,10 +28,10 @@
 
         <view class="actions">
           <view v-if="runningTurn || queuedTurn" class="action" role="button" :aria-label="runningTurn ? '停止当前任务' : '取消首条排队消息'" @tap="stopTurn">■</view>
-          <view v-if="remote" class="action" role="button" aria-label="语音通话" @tap="startCall">
+          <view v-if="remote && !isGroup" class="action" role="button" aria-label="语音通话" @tap="startCall">
             <ChatIcon name="phone" :size="20" color="#1a1f2e" />
           </view>
-          <view class="action" role="button" aria-label="更多" @tap="openMenu">
+          <view v-if="!isGroup" class="action" role="button" aria-label="更多" @tap="openMenu">
             <ChatIcon name="more" :size="20" color="#1a1f2e" />
           </view>
         </view>
@@ -55,6 +55,9 @@
       @scrolltolower="onScrollToLower"
     >
       <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
+        <view v-if="isGroup && message.side" class="member-label" :class="{ mine: message.side === 'me' }">
+          {{ message.side === 'me' ? '@ ' : '' }}{{ memberName(message.memberId) }}
+        </view>
         <ChatMessage
           :message="message"
           :peer="peer"
@@ -76,6 +79,10 @@
         <text class="draft-name">{{ attachmentDraft.name }}</text>
         <view class="draft-remove" role="button" aria-label="移除附件" :aria-disabled="sending" @tap="removeAttachment">×</view>
       </view>
+      <picker v-if="isGroup" mode="selector" :range="memberLabels" :value="memberIndex"
+        :disabled="sending || voiceMode" @change="selectMember">
+        <view class="mention-picker">@ {{ memberName(mention) }}</view>
+      </picker>
       <view class="input-bar">
         <view class="bar-btn" role="button" :aria-label="voiceMode ? '切换键盘' : '切换语音'" @tap="toggleVoice">
           <ChatIcon :name="voiceMode ? 'keyboard' : 'mic'" :size="24" color="#1a1f2e" />
@@ -188,6 +195,20 @@ const peer = ref({
 });
 
 const remote = ref<AgentLinkBinding | null>(null);
+const isGroup = computed(() => remote.value?.agentId === '@workgroup');
+const members = ref<Array<{ id: string; name: string }>>([]);
+const mention = ref('');
+function memberName(id?: string) {
+  if (!id) return '总控';
+  const row = members.value.find(item => item.id === id);
+  if (!row) return id;
+  return members.value.some(item => item.id !== id && item.name === row.name) ? row.name + ' · ' + id : row.name;
+}
+const memberLabels = computed(() => ['总控', ...members.value.map(item => memberName(item.id))]);
+const memberIndex = computed(() => members.value.findIndex(item => item.id === mention.value) + 1);
+function selectMember(event: { detail: { value: string | number } }) {
+  mention.value = members.value[Number(event.detail.value) - 1]?.id || '';
+}
 const messages = ref<ChatMessageItem[]>([]);
 const draft = ref('');
 const attachmentDraft = shallowRef<DraftAttachment>();
@@ -329,7 +350,7 @@ onLoad((options = {}) => {
       id: binding.agentId,
       name: binding.name,
       color: binding.icon === 'dsh' ? '#e8eeff' : '#294fdb',
-      typeLabel: '本地 Agent',
+      typeLabel: isGroup.value ? '工作群' : '本地 Agent',
       status: 'checking',
       avatar: agentAvatar(binding, false),
       fallbackAvatar: agentAvatar(binding, false)
@@ -396,7 +417,8 @@ async function refreshStatus() {
     queuedTurn.value = status.channel?.queuedId || '';
     if (!remoteReady) void loadRemote();
     const agent = status.agents?.find(item => item.id === binding.agentId);
-    const available = !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
+    if (isGroup.value && !sending.value) members.value = (status.agents || []).filter(item => !item.state || item.state === 'ready');
+    const available = isGroup.value ? !!status.workgroup && !!members.value.length : !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
     peer.value.status = available ? bindingConnection(binding) : 'offline';
     if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
       const page = await fetchMessages(binding, 0);
@@ -613,23 +635,29 @@ async function sendText() {
     panel.value = '';
     return;
   }
+  const mentions = mention.value ? [mention.value] : [];
+  if (isGroup.value && ((selected && !mentions.length) || (mentions.length && !memberIndex.value))) {
+    uni.showToast({ title: '请选择在线成员', icon: 'none' });
+    return;
+  }
   sending.value = true;
   panel.value = '';
   try {
-    const sent = await delivery.send(`${binding.baseUrl}#${binding.agentId}`, text, selected,
+    const sent = await delivery.send(JSON.stringify([binding.baseUrl, binding.agentId, mentions]), text, selected,
       () => uploadAttachment(binding, selected!.path, selected!.name, selected!.mime),
       (body, clientId, attachment) => sendMessage(binding, body, clientId, {
-        type: selected?.type || 'text', attachments: attachment ? [attachment] : []
+        mentions, type: selected?.type || 'text', attachments: attachment ? [attachment] : []
       }));
     if (!sent) return;
     const { result, uploaded } = sent;
     if (!disposed) {
       const known = messages.value.find(item => item.id === result.id);
       if (!known) messages.value.push(...chatHistory([{
-        id: result.id, seq: result.seq, direction: 'in', at: Date.now(), text, read: false,
+        id: result.id, seq: result.seq, mentions, direction: 'in', at: Date.now(), text, read: false,
         type: selected?.type || 'text', attachments: uploaded ? [uploaded] : []
       }], id => fileUrl(binding, id)));
       draft.value = '';
+      mention.value = '';
       clearAttachment();
       activityTimer = setTimeout(() => void refreshStatus(), 400);
       peer.value.status = bindingConnection(binding);
@@ -932,14 +960,16 @@ async function pickFile() {
 }
 
 async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
-  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false });
+  const destination = mention.value;
+  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false, memberId: destination });
   const binding = remote.value;
   if (!binding) return;
   try {
     const attachment = await uploadAttachment(binding, path, mime === 'audio/webm' ? 'voice.webm' : 'voice.mp3', mime);
     local.src = fileUrl(binding, attachment.id);
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio', duration });
+    const result = await sendMessage(binding, '', clientId, { mentions: destination ? [destination] : [], attachments: [attachment], type: 'audio', duration });
+    if (mention.value === destination) mention.value = '';
     local.id = result.id;
     activityTimer = setTimeout(() => void refreshStatus(), 400);
     updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
@@ -1179,6 +1209,9 @@ function back() {
   border-top: 1px solid #e9edf4;
   padding-bottom: env(safe-area-inset-bottom);
 }
+.member-label { font-size: 12px; margin: 8px 48px 0; color: #506483; }
+.member-label.mine { text-align: right; }
+.mention-picker { display: inline-block; max-width: 80%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin: 4px 12px; padding: 5px 10px; background: #edf3ff; color: #2957ac; border-radius: 12px; font-size: 13px; }
 .input-bar {
   display: flex;
   align-items: flex-end;

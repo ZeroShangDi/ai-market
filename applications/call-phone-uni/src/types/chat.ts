@@ -39,6 +39,7 @@ export interface ChatAttachment {
 }
 
 export interface ChatMessage {
+  memberId?: string;
   id: string;
   type: ChatMessageType;
   side?: 'me' | 'other';

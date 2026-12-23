@@ -72,6 +72,7 @@ export interface AgentAttachment {
 }
 
 export interface RemoteMessage {
+  mentions?: string[];
   clientId?: string;
   id: string;
   seq: number;
@@ -90,7 +91,7 @@ export interface RemoteMessage {
   answers?: PromptAnswer[];
   attachments?: AgentAttachment[];
   /** 宿主回复的路由来源，旧服务端没有该字段 */
-  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted' };
+  source?: { memberId?: string; target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted' };
 }
 
 interface MessagePage {
@@ -475,7 +476,8 @@ function chatPacket(path: string, data: any): Record<string, unknown> | undefine
 
 async function chatRequest<T>(binding: AgentLinkBinding, base: string, path: string,
   options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number }): Promise<T> {
-  const packet = chatPacket(path, options.data);
+  // Group addressing is carried by the paired HTTP API, not the per-agent WS queue.
+  const packet = binding.agentId === '@workgroup' ? undefined : chatPacket(path, options.data);
   if (packet && typeof uni.connectSocket === 'function') {
     try {
       const pipe = socketFor(binding, base);
@@ -549,6 +551,7 @@ async function bindingRequest<T>(
 }
 
 export interface LinkStatus {
+  workgroup?: boolean;
   channel?: { queuedId?: string; online: boolean; pending: number; running: string | null };
   agents?: PairAgent[];
   altBaseUrl?: string;
@@ -600,16 +603,17 @@ export async function sendMessage(
   binding: AgentLinkBinding,
   text: string,
   clientId: string,
-  options: { attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
+  options: { mentions?: string[]; attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
 ): Promise<{ id: string; seq: number }> {
   const data = {
     agent: binding.agentId, text, clientId,
+    ...(binding.agentId === '@workgroup' ? { mentions: options.mentions || [] } : {}),
     type: options.type || (options.attachments?.length ? 'file' : 'text'),
     attachments: options.attachments || [],
     ...(options.duration ? { duration: options.duration } : {})
   };
   const current = currentChat(binding);
-  if (!current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
+  if (binding.agentId === '@workgroup' || !current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
   // Never switch a potentially delivered write to a legacy transport. Repeat only with the original ID.
   const pending = current.pending || [];
   if (pending.length >= 100) throw new AgentLinkError('QUEUE_FULL');

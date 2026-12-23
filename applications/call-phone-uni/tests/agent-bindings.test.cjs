@@ -107,3 +107,19 @@ test('切网时所有已知地址暂时离线仍保留配对，同一工作台�
   assert.equal(await api.probeBinding(binding), 'invalid');
   assert.equal(api.loadBindings().length, 0);
 });
+
+test('工作群按配对桌面选择成员，私聊不携带群指派', async () => {
+  const {api, requests} = client();
+  const group = { ...first, agentId:'@workgroup', name:'工作群' };
+  api.upsertBinding(first);
+  api.upsertBinding(group);
+  await api.sendMessage(group, '看下', 'one', { mentions:['codex'] });
+  await api.sendMessage(group, '你好', 'two');
+  await api.sendMessage(first, '私聊', 'three');
+  assert.equal(requests[0].data.agent,'@workgroup');
+  assert.equal(requests[0].data.mentions[0],'codex');
+  assert.equal(requests[0].data.text,'看下');
+  assert.equal(requests[1].data.mentions.length,0);
+  assert.equal('mentions' in requests[2].data,false);
+  assert.equal(api.findBinding('codex',first.baseUrl).name,first.name);
+});
