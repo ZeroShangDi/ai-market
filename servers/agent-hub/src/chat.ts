@@ -22,8 +22,14 @@ interface ActivityLease {
 export class ChatService {
   // One paired user's automatic conversations. Keep only bounded, completed exchanges in memory.
   private readonly recent: CallHistory = [];
-  private context(entry: import('./agents.js').AgentEntry) {
+  private readonly ledgers = new WeakMap<import('./agents.js').AgentEntry, Map<string, Map<string, unknown>>>();
+  private context(entry: import('./agents.js').AgentEntry, origin = entry.id, taskId: string = randomUUID()) {
+    let windows = this.ledgers.get(entry);
+    if (!windows) this.ledgers.set(entry, windows = new Map());
+    let tasks = windows.get(origin);
+    if (!tasks) windows.set(origin, tasks = new Map());
     return {
+      tasks, taskId,
       binding: { name: entry.name, provider: entry.controllerProvider || entry.agent?.name || '',
         workspace: entry.workspace, execute: !!entry.agent, read: !!entry.agent?.read },
       history: this.mode === 'auto' ? this.recent.slice() : []
@@ -73,7 +79,7 @@ export class ChatService {
   async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history: CallHistory = []): Promise<string> {
     const entry = this.agents.get(agentId);
     const shared = this.context(entry);
-    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], binding: shared.binding,
+    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], ...shared,
       history: callId && history.length ? history : shared.history };
     let pending = '', spoken = 0;
     const emit = async (value: string) => {
@@ -204,7 +210,7 @@ export class ChatService {
     attachments = media.attachments;
     if (!media.text && !attachments.length) return;
     const turn = {
-      ...this.context(entry),
+      ...this.context(entry, entry.id, message.id),
       kind: (type === 'audio' ? 'voice' : type) as TurnKind,
       text: media.text,
       fromVoice: type === 'audio',
@@ -232,7 +238,7 @@ export class ChatService {
       });
       this.remember(entry, turn.text, result.text);
       const source: ReplySource = { target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
-      if (handedOff) Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
+      if (handedOff || route?.reason === 'fc-call') Object.assign(source, { taskId: message.id, taskStatus: 'completed' });
       if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, entry.id);
       else await this.reply(result.text, source, entry.id);
       if (result.target === 'agent' && route?.target !== 'read') {
@@ -249,7 +255,7 @@ export class ChatService {
       this.lifetime.signal.throwIfAborted();
       const detail = (error as Error).message.slice(0, 120);
       await this.reply(error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT' ? detail : `我这边暂时没接上：${detail}`,
-        handedOff ? { target: 'agent', taskId: message.id, taskStatus: 'failed' } : undefined, entry.id);
+        handedOff ? { target: 'agent', taskId: message.id, taskStatus: error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed' } : undefined, entry.id);
     }
   }
 

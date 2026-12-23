@@ -526,6 +526,15 @@ def create_server(desktop, token):
                     if not identifier: raise ValueError('CMB 未返回会话标识')
                     result = {'id': str(identifier), 'initialMessageSent': result.get('initialMessageSent') is True}
                 elif unified and action == 'detail':
+                    tasks = None
+                    if provider == 'deepseek' and (result.get('capabilities') or {}).get('tasks'):
+                        try:
+                            tasks = [{'id': row['id'], 'status': row.get('status')}
+                                     for row in sessions.call(provider, 'tasks', request['sid'], {}).get('tasks', [])
+                                     if row.get('id', '').startswith(('child:', 'job:'))]
+                        except Exception:
+                            # Older native bridges may not expose background jobs.
+                            tasks = None
                     turns = result.get('turns') or []
                     native_messages = result.get('messages') or [message for turn in turns for message in turn.get('messages', [])]
                     turn = turns[-1] if turns else {}
@@ -553,6 +562,7 @@ def create_server(desktop, token):
                         elif any(row.get('tool') == 'Bash' for row in pending):
                             input_reason = 'Claude Code 正在等待你确认 Bash 命令的执行权限'
                     result = {'id': request.get('sid'), 'messages': messages, 'ready': result.get('status') != 'notLoaded' and not result.get('connecting') and not result.get('loadingHistory'), 'readinessReason': result.get('connectionError') or '会话仍在加载，请在原客户端检查会话连接',
+                              **({'tasks': tasks} if tasks is not None else {}),
                               'answer': {'text': assistant.get('text', ''), 'fingerprint': fingerprint,
                                          'complete': turn.get('status') == 'completed', 'failed': turn.get('status') in ('failed', 'error', 'interrupted', 'aborted', 'cancelled')},
                               'waitingForInput': bool(pending),

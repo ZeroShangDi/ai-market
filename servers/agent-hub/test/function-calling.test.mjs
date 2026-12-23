@@ -144,3 +144,27 @@ test('rejects non-text or oversized delegation details', async () => {
     await assert.rejects(run('看下', async () => ({ tool_calls: [call('call_agent', { message: '看下', ...extra })] }), {}), /工具/);
   }
 });
+
+test('task reads are scoped and ambiguous references never fall back to latest', async () => {
+  const tasks = new Map();
+  const agent = { name: 'dsh', reply: async text => text + '结果' };
+  for (const text of ['天气', '环境']) {
+    await run(text, async (_, tools) => tools ? { tool_calls:[call('call_agent', { message:text })] } : { content:'汇报' }, agent, { tasks, taskId:text });
+  }
+  const ask = args => run('查询进度', async () => ({ tool_calls:[call('query_agent', { query:'status', ...args })] }), agent, { tasks });
+  assert.match((await ask({taskId:'天气'})).result.text, /天气结果/);
+  assert.match((await ask({})).result.text, /多个任务/);
+  await assert.rejects(ask({taskId:'跨窗口'}), /未知任务/);
+});
+
+test('native child receipt is not the final reply', async () => {
+  const { waitForReply } = await import('../dist/agent-control.js');
+  let reads = 0;
+  const control = { readSession: async () => {
+    reads++;
+    return { messages:[{role:'user',id:'u'}], tasks:[{id:'child:1',status:reads===1?'running':'idle'}],
+      answer:{complete:true,fingerprint:reads<3?'1':'2',text:reads<3?'请稍等':'真实结果'} };
+  }};
+  assert.equal((await waitForReply(control,'s','',AbortSignal.timeout(4000))).answer.text,'真实结果');
+  assert.equal(reads,3);
+});

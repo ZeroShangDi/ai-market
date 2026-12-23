@@ -44,7 +44,7 @@ export class ControllerDialogue implements DialogueBackend {
       fs.writeFileSync(this.config.sessionFile, JSON.stringify({ id: this.sessionId, workspace: this.config.workspace }), { mode: 0o600 });
     }
     if (!initialMessageSent) await this.control.prepareSession(this.sessionId);
-    const baseline = initialMessageSent ? '' : (await waitForSession(this.control, this.sessionId, 30000, meta.signal, meta.onPrompt)).answer.fingerprint;
+    const before = initialMessageSent ? undefined : await waitForSession(this.control, this.sessionId, 30000, meta.signal, meta.onPrompt);
     const ids = [];
     for (const attachment of attachments) ids.push(await this.control.upload(this.sessionId, attachment));
     if (!initialMessageSent) {
@@ -53,7 +53,7 @@ export class ControllerDialogue implements DialogueBackend {
       await meta.onAccepted?.();
     }
     this.current = meta.signal;
-    try { return (await waitForReply(this.control, this.sessionId, baseline, meta.signal, meta.onPrompt)).answer.text; }
+    try { return (await waitForReply(this.control, this.sessionId, before?.answer.fingerprint, meta.signal, meta.onPrompt, before)).answer.text; }
     finally { this.current = undefined; }
   }
 }

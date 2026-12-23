@@ -13,6 +13,7 @@ export type AgentPrompt = { id: string; kind: 'approval'; title: string; reason:
 export type AgentPromptResponse = { decision: 'accept' | 'decline' } | { answers: Record<string, string[]>; confirm?: (delivered: boolean) => Promise<void> };
 export type HandleAgentPrompt = (prompt: AgentPrompt, signal: AbortSignal) => Promise<AgentPromptResponse>;
 export interface SessionView {
+  tasks?: Array<{ id: string; status: string }>;
   id: string; busy?: boolean; ready?: boolean; readinessReason?: string; messages: Array<{ id?: string; role: string; text: string }>;
   answer: { text: string; fingerprint: string; complete: boolean; failed: boolean };
   waitingForInput: boolean;
@@ -79,12 +80,16 @@ export function waitForSession(control: AgentControl, sessionId: string, timeout
   return waitForView(control, sessionId, undefined, signal, onPrompt, timeoutMs);
 }
 
-export function waitForReply(control: AgentControl, sessionId: string, baseline = '', signal?: AbortSignal, onPrompt?: HandleAgentPrompt) {
-  return waitForView(control, sessionId, baseline, signal, onPrompt);
+export function waitForReply(control: AgentControl, sessionId: string, baseline = '', signal?: AbortSignal, onPrompt?: HandleAgentPrompt, before?: SessionView) {
+  return waitForView(control, sessionId, baseline, signal, onPrompt, 30000, before);
 }
 
 // Resolve a pre-existing prompt before taking the baseline. A follow-up is never an implicit answer.
-async function waitForView(control: AgentControl, sessionId: string, baseline?: string, signal?: AbortSignal, onPrompt?: HandleAgentPrompt, timeoutMs = 30000): Promise<SessionView> {
+async function waitForView(control: AgentControl, sessionId: string, baseline?: string, signal?: AbortSignal, onPrompt?: HandleAgentPrompt, timeoutMs = 30000, before?: SessionView): Promise<SessionView> {
+  const existing = new Set(before?.tasks?.map(task => task.id));
+  let waitingTurn: string | undefined;
+  let owner: string | undefined;
+  let followDeadline = 0;
   let deadline = Date.now() + timeoutMs;
   let failedReads = 0;
   let pending: { id: string; cancel: AbortController; error?: unknown } | undefined;
@@ -136,6 +141,22 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
         if (Date.now() >= deadline) throw new AgentControlError('会话仍在加载，尚未提交消息', 'SESSION_NOT_READY');
       } else if (view.answer.fingerprint !== baseline) {
         if (view.answer.failed) throw new AgentControlError('Agent 本轮执行未完成');
+        const running = view.tasks?.some(task => !existing.has(task.id) && task.status === 'running');
+        if (running || waitingTurn !== undefined) {
+          const user = view.messages.filter(row => row.role === 'user').at(-1)?.id;
+          if (waitingTurn === undefined) {
+            waitingTurn = view.answer.fingerprint;
+            owner = user;
+            followDeadline = Date.now() + 30 * 60 * 1000;
+          }
+          if ((owner && user && owner !== user) || Date.now() > followDeadline) {
+            throw new AgentControlError('后台任务的最终结果待核实，请查看原会话', 'OUTCOME_UNKNOWN');
+          }
+          if (running || view.busy || view.answer.fingerprint === waitingTurn) {
+            await delay(800, undefined, { signal });
+            continue;
+          }
+        }
         if (view.answer.complete) {
           if (!view.answer.text) throw new AgentControlError('Agent 已结束这一轮，没有返回可转发的回复');
           return view;
