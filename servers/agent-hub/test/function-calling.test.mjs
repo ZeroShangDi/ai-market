@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { runMessage } from '../dist/routing/index.js';
+import { ChatService } from '../dist/chat.js';
+import { AgentRegistry } from '../dist/agents.js';
+import { LlmClient } from '../dist/llm.js';
+
+const call = (name, args) => ({ id: 'c1', type: 'function', function: { name, arguments: JSON.stringify(args) } });
+const execute = call('call_agent', { message: '运行检查' });
+function run(text, request, agent, extras = {}) {
+  const turn = { text, fromVoice: false, attachments: [], kind: 'text', ...extras };
+  return runMessage({ route: () => assert.fail('unexpected classifier') }, { turn, agent, direct: { name: 'llm', request } });
+}
+
+test('ordinary messages and discussion take one completion', async () => {
+  for (const text of ['你好', '只讨论，先别执行']) {
+    let requests = 0;
+    const { result } = await run(text, async (_, tools) => {
+      requests++;
+      assert.equal(tools?.length, text === '你好' ? 2 : undefined);
+      return { content: '好' };
+    });
+    assert.equal(result.text, '好');
+    assert.equal(requests, 1);
+  }
+});
+
+test('exact message, separate attachments and voice metadata, correlated report without tools', async () => {
+  const attachments = [{ name: 'x', buffer: Buffer.from('private') }];
+  let sent = 0;
+  const { result } = await run('运行检查', async (rows, tools) => {
+    if (tools) {
+      assert.deepEqual(Object.keys(tools[0].function.parameters.properties), ['message']);
+      return { tool_calls: [execute] };
+    }
+    assert.equal(rows.at(-2).tool_calls[0].id, 'c1');
+    assert.deepEqual(rows.at(-1), { role: 'tool', tool_call_id: 'c1', content: '原结果' });
+    return { content: '汇报' };
+  }, { name: 'cmb', reply: async (text, files, meta) => {
+    sent++;
+    assert.equal(text, '运行检查');
+    assert.equal(files, attachments);
+    assert.equal(meta.fromVoice, true);
+    return '原结果';
+  } }, { attachments, fromVoice: true });
+  assert.equal(sent, 1);
+  assert.deepEqual(result, { text: '汇报', backend: 'cmb', target: 'agent' });
+});
+
+test('queries stay passive, unbound and unsupported sessions never start work', async () => {
+  for (const query of ['status', 'history']) {
+    const request = async () => ({ tool_calls: [call('query_agent', { query })] });
+    const agent = { name: 'cmb', read: async key => {
+      assert.equal(key, query);
+      return { kind: 'unbound' };
+    } };
+    assert.match((await run('查询进度', request, agent)).result.text, /还没有绑定/);
+    await assert.rejects(run('查询进度', request, {}), /不支持只读/);
+  }
+});
+
+test('bad tool calls and forbidden execution fail closed', async () => {
+  let sent = 0;
+  const agent = { reply: async () => { sent++; } };
+  for (const calls of [[execute, execute], [call('other', {})], [call('query_agent', { query: 'send' })],
+    [call('call_agent', { message: '运行检查', agent: 'b' })], [call('call_agent', { message: '改写' })]]) {
+    await assert.rejects(run('运行检查', async () => ({ tool_calls: calls }), agent), /工具/);
+  }
+  for (const text of ['查询进度', '只讨论，先别执行']) {
+    await assert.rejects(run(text, async () => ({ tool_calls: [call('call_agent', { message: text })] }), agent), /不允许/);
+  }
+  assert.equal(sent, 0);
+});
+
+test('failed reporting preserves each original window and never replays work', async () => {
+  const sent = [], executed = [];
+  const registry = new AgentRegistry(['a', 'b'].map(id => ({ id, workspace: '/tmp/' + id,
+    dialogue: { name: 'llm', request: async (_, tools) => {
+      if (!tools) throw new Error('offline');
+      return { tool_calls: [execute] };
+    } },
+    agent: { name: 'cmb', reply: async () => { executed.push(id); return '结果' + id; } }
+  })));
+  const chat = new ChatService(registry);
+  chat.attach({ send: async (text, _, source, id) => { if (source?.backend === 'cmb') sent.push([id, text]); } });
+  await Promise.all(['a', 'b'].map(agent => chat.handle({ agent, id: agent, direction: 'in', text: '运行检查' })));
+  assert.deepEqual(executed.sort(), ['a', 'b']);
+  assert.deepEqual(sent.sort(), [['a', '结果a'], ['b', '结果b']]);
+});
+
+test('streamed arguments are assembled only after tool completion', async t => {
+  const client = new LlmClient({ model: 'test', url: 'https://example.org', apiKey: 'test' });
+  const parts = [{ ...execute, index: 0, function: { name: 'call_agent', arguments: '{"message":' } },
+    { index: 0, function: { arguments: '"运行检查"}' } }];
+  const data = parts.map(part => 'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [part] } }] }) + '\n').join('');
+  let end = 'data: [DONE]\n';
+  t.mock.method(globalThis, 'fetch', async () => new Response(data + end));
+  await assert.rejects(client.streamRequest([], [{}], assert.fail), /incomplete/);
+  end = 'data: {"choices":[{"finish_reason":"tool_calls"}]}\n';
+  assert.deepEqual((await client.streamRequest([], [{}], assert.fail)).tool_calls, [execute]);
+});
+
+test('replacing the target during model selection blocks dispatch to both entries', async () => {
+  let sent = 0;
+  const agent = { name: 'cmb', reply: async () => { sent++; } };
+  const registry = new AgentRegistry([{ id: 'a', agent, dialogue: { name: 'llm', request: async () => {
+    registry.replace([{ id: 'a', agent }]);
+    return { tool_calls: [execute] };
+  } } }]);
+  const chat = new ChatService(registry);
+  await assert.rejects(chat.voiceTurn('运行检查', 'a'), /已变更/);
+  assert.equal(sent, 0);
+});
+
+test('execution failure propagates once without retry or summary', async () => {
+  let sent = 0;
+  await assert.rejects(run('运行检查', async () => ({ tool_calls: [execute] }), {
+    reply: async () => { sent++; throw new Error('unavailable'); }
+  }), /unavailable/);
+  assert.equal(sent, 1);
+});

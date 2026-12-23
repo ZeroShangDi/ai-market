@@ -49,11 +49,31 @@ export class ChatService {
     return this.router ? this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
   }
 
+  private checkTarget(entry: import('./agents.js').AgentEntry) {
+    if (this.agents.get(entry.id) !== entry || (entry.state && entry.state !== 'ready')) {
+      throw new Error('当前 Agent 已变更或不可用，请刷新后重试');
+    }
+  }
+
   async voiceTurn(text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history: CallHistory = []): Promise<string> {
     const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], history: callId ? history : [] };
     const entry = this.agents.get(agentId);
-    const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
+    let pending = '', spoken = 0;
+    const emit = async (value: string) => {
+      const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
+      if (clean) { spoken += clean.length; await onText?.(clean); }
+    };
+    const receive = onText ? async (chunk: string) => {
+      pending += chunk;
+      // Keep incomplete Markdown constructs together before applying the speech guard.
+      if ((pending.match(/```/g)?.length || 0) % 2 || /\[[^\]]*$|\]\([^)]*$/.test(pending)) return;
+      const stop = Math.max(pending.lastIndexOf('。'), pending.lastIndexOf('！'), pending.lastIndexOf('？'), pending.lastIndexOf('\n'));
+      if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
+    } : undefined;
+    const route = await loadConversationPlugin().plan(turn, entry.dialogue, this.mode, signal, receive)
+      ?? (this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null);
     signal?.throwIfAborted();
+    if (route?.report) this.checkTarget(entry);
     if (route?.target === 'agent' && this.link && entry.agent && typeof callId === 'string' && callId) {
       const plugin = loadConversationPlugin();
       const speak = async (value: string, noticeId = randomUUID()) => {
@@ -93,18 +113,6 @@ export class ChatService {
       }).catch(() => console.warn('task_delivery_failed'));
       return receipt;
     }
-    let pending = '', spoken = 0;
-    const emit = async (value: string) => {
-      const clean = cleanForSpeech(value).slice(0, Math.max(0, 1200 - spoken));
-      if (clean) { spoken += clean.length; await onText?.(clean); }
-    };
-    const receive = onText ? async (chunk: string) => {
-      pending += chunk;
-      // Keep incomplete Markdown constructs together before applying the speech guard.
-      if ((pending.match(/```/g)?.length || 0) % 2 || /\[[^\]]*$|\]\([^)]*$/.test(pending)) return;
-      const stop = Math.max(pending.lastIndexOf('。'), pending.lastIndexOf('！'), pending.lastIndexOf('？'), pending.lastIndexOf('\n'));
-      if (stop >= 0) { const sentence = pending.slice(0, stop + 1); pending = pending.slice(stop + 1); await emit(sentence); }
-    } : undefined;
     const result = await loadConversationPlugin().run({
       turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
       onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
@@ -154,6 +162,7 @@ export class ChatService {
       await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
       return;
     }
+    const entry = this.agents.get(message.agent);
     const type = message.type || 'text';
     const text = message.text.trim();
     let attachments: DialogueAttachment[] = [];
@@ -182,7 +191,6 @@ export class ChatService {
       fromVoice: type === 'audio',
       attachments: attachments.length ? message.attachments || [] : []
     };
-    const entry = this.agents.get(message.agent);
     let handedOff = false;
     let markedRead = false;
     const onAccepted = async () => {
@@ -194,7 +202,7 @@ export class ChatService {
     };
     try {
       const { result, route, started } = await runMessage(this.router, {
-        turn: { ...turn, attachments }, mode: this.mode,
+        turn: { ...turn, attachments }, checkTarget: () => this.checkTarget(entry), mode: this.mode,
         direct: entry.dialogue, agent: entry.agent, onAccepted, signal: this.turns.get(message.id)!.signal,
         onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(entry.id, prompt, cancel)) : undefined,
         notify: (text) => {

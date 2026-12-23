@@ -16,6 +16,7 @@ interface ConversationPlugin {
   notification(model: unknown, turn: Turn): Promise<string | undefined>;
   ruleRoute(text: string): TextIntent;
   validateIntent(value: unknown): TextIntent;
+  plan(turn: Turn, direct: DialogueBackend, mode: ConversationMode, signal?: AbortSignal, onText?: (text: string) => Promise<void>): Promise<RouteDecision | null>;
   routeMode(mode: ConversationMode, turn: Turn, hasLlm: boolean, automatic: () => Promise<RouteDecision>): Promise<RouteDecision>;
   run(input: {
     liveCall?: boolean;

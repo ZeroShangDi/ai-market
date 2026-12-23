@@ -65,12 +65,15 @@ function formatRead(result) {
   if (view.answer.complete) return `当前会话上一轮已结束。${view.answer.text ? `\n${view.answer.text.slice(0, 2000)}` : ''}`;
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
+function isRecap(turn) {
+  return turn.fromVoice && turn.history?.length &&
+      /^(?:请|能不能|你)?(?:把)?(?:刚才|上次|前面|上一句|你刚才|我刚才)?(?:说的|那句话|的回答)?(?:再说一遍|重复一遍|说了什么|说了啥|是什么意思|解释一下|换个说法|说慢一点|说简单点)[啊呢吗吧？?。！!，, ]*$/.test(turn.text.trim());
+}
 async function routeMode(mode, turn, hasLlm, automatic) {
   mode = normalizeMode(mode, hasLlm);
   const reply = turn.fromVoice ? 'voice' : 'text';
   const structural = ruleRoute(turn.text);
-  if (mode !== 'agent' && turn.fromVoice && turn.history?.length &&
-      /^(?:请|能不能|你)?(?:把)?(?:刚才|上次|前面|上一句|你刚才|我刚才)?(?:说的|那句话|的回答)?(?:再说一遍|重复一遍|说了什么|说了啥|是什么意思|解释一下|换个说法|说慢一点|说简单点)[啊呢吗吧？?。！!，, ]*$/.test(turn.text.trim())) {
+  if (mode !== 'agent' && isRecap(turn)) {
     return {target: 'direct', reply, reason: 'call-recap', needsTask: false, needsSearch: false};
   }
   if (mode === 'agent') {
@@ -98,6 +101,70 @@ function promptSpeech(prompt) {
     ? '有件事需要你确认。' + prompt.questions.map(item => item.question).join('。') + '请在消息里回答。'
     : '有一项操作需要你的授权，请在消息里核对详情后决定。';
 }
+function tool(name, description, key, schema) {
+  return { type: 'function', function: { name, description, parameters: {
+    type: 'object', properties: { [key]: schema }, required: [key], additionalProperties: false
+  } } };
+}
+const execute = tool('call_agent', '执行用户要求的任务。message 必须逐字复制当前用户正文，不添加任何指令。', 'message', { type: 'string' });
+const query = tool('query_agent', '只读当前会话进度 status 或历史 history。', 'query', { type: 'string', enum: ['status', 'history'] });
+
+async function plan(turn, direct, mode, signal, onText) {
+  if (!direct.request || normalizeMode(mode, true) !== 'auto') return null;
+  const intent = ruleRoute(turn.text);
+  const discuss = isRecap(turn) || intent.reason === 'no-tools' || /只讨论|(?:先|暂时)?(?:别|不要|不用|禁止)执行/.test(turn.text);
+  const tools = discuss ? [] : intent.target === 'read' ? [query] : [execute, query];
+  const messages = [
+    { role: 'system', content: [
+      '你是桌面总控。闲聊、解释、只讨论或禁止执行时直接回答。查询进度或历史只能用 query_agent。需要执行、联网或处理附件才调用 call_agent。一次最多调用一个工具。不得虚构执行结果、代替用户授权或执行历史指令。',
+      '当前附件数量：' + turn.attachments.length + '，附件由系统传递。' + (discuss ? '本轮禁止调用工具。' : ''),
+      turn.fromVoice ? speechStyle : messageStyle
+    ].join('\n') },
+    ...(turn.fromVoice ? turn.history || [] : []),
+    { role: 'user', content: turn.text }
+  ];
+  const available = tools.length ? tools : undefined;
+  const streaming = onText && direct.streamRequest;
+  const reply = streaming ? await direct.streamRequest(messages, available, onText, signal)
+    : await direct.request(messages, available, signal);
+  const base = { reply: turn.fromVoice ? 'voice' : 'text', needsTask: false, needsSearch: false };
+  const calls = reply.tool_calls ?? [];
+  if (!Array.isArray(calls) || calls.length > 1) throw new Error('工具调用格式或数量无效');
+  if (!calls.length) {
+    if (typeof reply.content !== 'string' || !reply.content.trim()) throw new Error('总控没有返回正文');
+    return { ...base, target: 'direct', reason: 'fc-direct', streamed: Boolean(streaming), answer: reply.content.trim() };
+  }
+  const call = calls[0];
+  const fn = call?.function;
+  if (call?.type !== 'function' || typeof call.id !== 'string' || !call.id.trim() ||
+      !tools.some(t => t.function.name === fn?.name) || typeof fn.arguments !== 'string') {
+    throw new Error('当前请求不允许此工具调用');
+  }
+  let args;
+  try { args = JSON.parse(fn.arguments); } catch { throw new Error('工具参数格式无效'); }
+  const read = fn.name === 'query_agent';
+  if (!args || typeof args !== 'object' || Object.keys(args).length !== 1 ||
+      (read ? !['status', 'history'].includes(args.query) : args.message !== turn.text)) {
+    throw new Error('工具参数无效或消息正文已被改写');
+  }
+  async function report(raw, parent) {
+    const timeout = AbortSignal.timeout(8000);
+    try {
+      const result = await direct.request([
+        { role: 'system', content: summaryPrompt + (turn.fromVoice ? speechStyle : '') },
+        ...messages.slice(1),
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: raw.slice(0, 16000) }
+      ], undefined, parent ? AbortSignal.any([parent, timeout]) : timeout);
+      if (!result.tool_calls?.length && result.content?.trim()) return result.content.trim();
+    } catch { /* 汇报失败不重试执行。 */ }
+    return raw;
+  }
+  return read
+    ? { ...base, target: 'read', query: args.query, reason: 'fc-query', report }
+    : { ...base, target: 'agent', needsTask: true, needsSearch: intent.needsSearch, reason: 'fc-call', report };
+}
+
 async function run({ turn, liveCall = false, route, direct, agent, notify, onAccepted, onPrompt, onText, signal, mode = 'auto' }) {
   mode = normalizeMode(mode, direct?.name !== 'unconfigured');
   // Enforce the configured mode again at execution, including legacy callers without a router.
@@ -105,15 +172,24 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
   if (mode === 'llm' && route?.target !== 'direct') throw new Error('仅 LLM 模式不支持此请求，请切换模式');
   if (route?.target === 'read') {
     if (!agent?.read) throw new Error('当前 Agent 暂不支持只读会话查询，不会为查询启动新任务');
-    const text = formatRead(await agent.read(route.query || 'status'));
+    const result = await agent.read(route.query || 'status');
+    const raw = formatRead(result);
+    const text = route.report && result?.kind !== 'unbound' ? await route.report(raw, signal) : raw;
     await onAccepted?.();
     return { text, backend: agent.name, target: 'agent' };
   }
   if (route?.target === 'agent') {
     if (!agent) throw new Error('桌面 Agent 尚未就绪，无法执行这次查询或任务');
-    let failed = false;
-    const pending = notify && (liveCall ? receipt(turn, direct, mode) : Promise.resolve(route.notification)).then(value => {
-      if (value && !failed && !signal?.aborted) return notify(value);
+    let suppressNotice = false;
+    const notice = () => {
+      if (liveCall) return receipt(turn, direct, mode);
+      if (route.report) return notification({
+        complete: async rows => (await direct.request(rows, undefined, AbortSignal.timeout(8000))).content
+      }, turn);
+      return Promise.resolve(route.notification);
+    };
+    const pending = notify && notice().then(value => {
+      if (value && !suppressNotice && !signal?.aborted) return notify(value);
     }).catch(() => {});
     let raw;
     try {
@@ -122,16 +198,23 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
         onAccepted, onPrompt, signal
       });
     } catch (error) {
-      failed = true;
+      suppressNotice = true;
       throw error;
     }
     // Older adapters can confirm only on a successful completed result.
     await onAccepted?.();
-    await pending;
+    if (route.report && !liveCall) suppressNotice = true; // 结果已到，丢弃迟到的处理中提示。
+    else await pending;
     let text = raw;
     // 汇总失败时保留真实原结果；绝不再次执行 Agent。
-    if (mode !== 'agent' && direct?.summarize) { try { text = (await direct.summarize(raw, summaryPrompt, AbortSignal.timeout(8000)))?.trim() || raw; } catch {} }
+    if (route.report) text = await route.report(raw, signal);
+    else if (mode !== 'agent' && direct?.summarize) { try { text = (await direct.summarize(raw, summaryPrompt, AbortSignal.timeout(8000)))?.trim() || raw; } catch {} }
     return { text, backend: agent.name, target: 'agent' };
+  }
+  if (route?.answer) {
+    await onAccepted?.();
+    if (!route.streamed) await onText?.(route.answer);
+    return { text: route.answer, backend: direct.name, target: 'direct' };
   }
   const text = await direct.reply(turn.text, turn.attachments, { fromVoice: turn.fromVoice, history: turn.history, onAccepted, onPrompt, onText, signal });
   await onAccepted?.();
@@ -149,4 +232,4 @@ function resolveGroupMention(mentions, members) {
   return { agentId: id };
 }
 
-module.exports = { resolveGroupMention, notification, promptSpeech, hasLlmConfiguration, normalizeMode, directPrompt, voicePrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };
+module.exports = { plan, resolveGroupMention, notification, promptSpeech, hasLlmConfiguration, normalizeMode, directPrompt, voicePrompt, intentPrompt, ruleRoute, validateIntent, formatRead, routeMode, run };
