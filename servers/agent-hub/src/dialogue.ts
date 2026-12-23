@@ -24,6 +24,8 @@ export interface DialogueMeta {
 
 export interface DialogueBackend {
   readonly name: string;
+  streamRequest?: LlmClient['streamRequest'];
+  request?: LlmClient['request'];
   stopTurn?(signal: AbortSignal): Promise<boolean>;
   reply(text: string, attachments?: DialogueAttachment[], meta?: DialogueMeta): Promise<string>;
   read?(query: 'status' | 'history'): Promise<unknown>;
@@ -46,7 +48,12 @@ export class UnconfiguredDialogue implements DialogueBackend {
 
 export class LlmDialogue implements DialogueBackend {
   readonly name = 'llm';
-  constructor(private readonly llm: LlmClient) {}
+  readonly request?: LlmClient['request'];
+  readonly streamRequest?: LlmClient['streamRequest'];
+  constructor(private readonly llm: LlmClient) {
+    this.request = llm.request?.bind(llm);
+    this.streamRequest = llm.streamRequest?.bind(llm);
+  }
   async reply(text: string, _attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
     const plugin = loadConversationPlugin();
     const messages = [{ role: 'system' as const, content: meta.fromVoice ? plugin.voicePrompt : plugin.directPrompt }, ...(meta.fromVoice ? meta.history || [] : []), { role: 'user' as const, content: text }];

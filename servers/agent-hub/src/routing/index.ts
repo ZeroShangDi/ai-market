@@ -28,6 +28,8 @@ export interface TextIntentRouter {
 }
 
 export interface RouteDecision extends TextIntent {
+  answer?: string;
+  report?: (raw: string, signal?: AbortSignal) => Promise<string>;
   notification?: string;
   reply: 'text' | 'voice';
 }
@@ -120,14 +122,17 @@ export function configuredDialogue(model: Model) {
 }
 
 type MessageInput = Omit<Parameters<ReturnType<typeof loadConversationPlugin>['run']>[0], 'route' | 'turn'> & {
+  checkTarget?: () => void;
   turn: Turn & { attachments: import('../dialogue.js').DialogueAttachment[] };
 };
 
 // Both transports enter here after Agent Link has serialized their conversation.
 export async function runMessage(router: TurnRouter | null, input: MessageInput) {
   const { turn, mode = 'auto', direct } = input;
-  const route = router ? await (router.forMessage || router.route).call(router, turn, mode, direct.name !== 'unconfigured') : null;
+  const route = await loadConversationPlugin().plan(turn, direct, mode, input.signal)
+    ?? (router ? await (router.forMessage || router.route).call(router, turn, mode, direct.name !== 'unconfigured') : null);
   input.signal?.throwIfAborted();
+  if (route?.report) input.checkTarget?.();
   const started = Date.now();
   const result = await loadConversationPlugin().run({ ...input, route });
   return { result, route, started };

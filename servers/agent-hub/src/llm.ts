@@ -10,7 +10,9 @@ export interface ChatTurn {
   content: string;
 }
 
-/** Minimal OpenAI-compatible chat client. No tools, no search, no task routing yet. */
+export type ModelMessage = ChatTurn | { role: 'tool'; content: string; tool_call_id: string }
+  | { role: 'assistant'; content: string | null; tool_calls: unknown[] };
+export interface ModelReply { content?: string | null; tool_calls?: unknown[] }
 export class LlmClient {
   private readonly url: string;
   private readonly apiKey: string;
@@ -30,11 +32,16 @@ export class LlmClient {
   }
 
   async stream(messages: ChatTurn[], onText: (text: string) => Promise<void>, signal?: AbortSignal): Promise<string> {
+    return (await this.streamRequest(messages, undefined, onText, signal)).content!;
+  }
+
+  async streamRequest(messages: ChatTurn[], tools: unknown[] | undefined, onText: (text: string) => Promise<void>, signal?: AbortSignal): Promise<ModelReply> {
+    const calls = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>();
     const requestSignal = AbortSignal.any([AbortSignal.timeout(this.timeoutMs), ...(signal ? [signal] : [])]);
     const response = await fetch(`${this.url}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: this.model, messages, max_tokens: 800, stream: true, ...this.providerOptions() }),
+      body: JSON.stringify({ model: this.model, messages, tools, max_tokens: 800, stream: true, ...this.providerOptions() }),
       signal: requestSignal
     });
     if (!response.ok || !response.body) throw new Error(`llm ${response.status}`);
@@ -51,19 +58,30 @@ export class LlmClient {
         for (const line of lines) {
           if (!line.startsWith('data:')) continue;
           const data = line.slice(5).trim();
-          if (data === '[DONE]') { finished = true; break; }
+          if (data === '[DONE]') { finished = !calls.size; break; }
           if (!data) continue;
           const event = JSON.parse(data);
           if (event.error) throw new Error('llm stream failed');
           const choice = event.choices?.[0];
+          for (const part of choice?.delta?.tool_calls ?? []) {
+            if (!Number.isInteger(part.index)) throw new Error('Invalid tool index');
+            const call = calls.get(part.index) ?? { id: '', type: '', function: { name: '', arguments: '' } };
+            call.id += part.id ?? '';
+            call.type += part.type ?? '';
+            call.function.name += part.function?.name ?? '';
+            call.function.arguments += part.function?.arguments ?? '';
+            calls.set(part.index, call);
+          }
+          if (calls.size && choice?.finish_reason && choice.finish_reason !== 'tool_calls') throw new Error('llm stream incomplete');
           const text = choice?.delta?.content;
           if (typeof text === 'string' && text) { answer += text; await onText(text); }
-          if (choice?.finish_reason) finished = true;
+          if (choice?.finish_reason) { finished = true; break; }
         }
         if (done) break;
       }
+      if (finished && tools && calls.size) return { content: answer, tool_calls: [...calls.values()] };
       if (!finished || !answer.trim()) throw new Error('llm stream incomplete');
-      return answer;
+      return { content: answer };
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();
@@ -71,6 +89,13 @@ export class LlmClient {
   }
 
   async complete(messages: ChatTurn[], onAccepted?: () => Promise<void>, signal?: AbortSignal): Promise<string> {
+    const message = await this.request(messages, undefined, signal, onAccepted);
+    const text = message.content?.trim();
+    if (!text) throw new Error('llm returned empty text');
+    return text;
+  }
+
+  async request(messages: ModelMessage[], tools?: unknown[], signal?: AbortSignal, onAccepted?: () => Promise<void>): Promise<ModelReply> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -80,16 +105,16 @@ export class LlmClient {
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ model: this.model, messages, max_tokens: 800, stream: false, ...this.providerOptions() }),
+        body: JSON.stringify({ model: this.model, messages, tools, max_tokens: 800, stream: false, ...this.providerOptions() }),
         signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
       });
       if (!response.ok) throw new Error(`llm ${response.status}: ${(await response.text()).slice(0, 300)}`);
       // A successful backend response confirms acceptance; routing/classification never supplies this hook.
       try { await onAccepted?.(); } catch { /* Delivery receipt failures cannot replay a model request. */ }
-      const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-      const text = body.choices?.[0]?.message?.content?.trim();
-      if (!text) throw new Error('llm returned empty text');
-      return text;
+      const body = await response.json() as { choices?: { finish_reason?: string; message?: ModelReply }[] };
+      const choice = body.choices?.[0];
+      if (!choice?.message || (tools && choice.finish_reason === 'length')) throw new Error('模型返回不完整');
+      return choice.message;
     } finally {
       clearTimeout(timer);
     }
