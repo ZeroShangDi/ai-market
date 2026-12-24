@@ -172,7 +172,7 @@ test('native child receipt is not the final reply', async () => {
 test('group dispatch binds one member, callback and approval to the originating group', async () => {
   const sent = [], executed = [], prompts = [];
   const chat = new ChatService(new AgentRegistry(['a','b'].map(id => ({
-    id, name:'同名', dialogue: { name:'llm', request: async (rows, tools) => tools ? { tool_calls:[execute] } : { content:'总控答复' } },
+    id, name:'同名', dialogue: { name:'llm', request: async (rows, tools) => tools && !tools[0].function.parameters.properties.agentId ? { tool_calls:[execute] } : { content:'总控答复' } },
     agent: { name:'cmb', reply: async (_, files, meta) => {
       executed.push(id);
       await meta.onPrompt({kind:'approval'}, new AbortController().signal);
@@ -201,4 +201,74 @@ test('a different native user turn cannot supply a previous asynchronous result'
   }};
   await assert.rejects(waitForReply(control,'s','',AbortSignal.timeout(4000)), e => e.code === 'OUTCOME_UNKNOWN');
   assert.equal(reads,2);
+});
+
+test('short confirmation uses original text with concrete delegation and passes clarification through', async () => {
+  let sends = 0;
+  const { result } = await run('需要。', async (_, tools) => {
+    assert.ok(tools);
+    return { tool_calls:[call('call_agent',{prompt:'查找项目的最新会话',context:'项目名已给出'})] };
+  }, { name:'cmb', reply:async text => {
+    sends++;
+    assert.equal(JSON.parse(text.split('\n')[1]).message,'需要。');
+    assert.match(text,/无需重复询问/);
+    return '请提供项目名？';
+  }});
+  assert.equal(sends,1);
+  assert.equal(result.waiting,true);
+  assert.equal(result.text,'请提供项目名？');
+});
+
+test('direct response and summary cannot promise an unsent follow-up', async () => {
+  const direct = await run('你催了吗',async()=>({content:'[总控] [总控] 我现在就让执行方去查。'}));
+  assert.match(direct.result.text,/没有调用委派工具/);
+  const report = await run('运行检查',async(_,tools)=>tools?{tool_calls:[execute]}:{content:'我继续催它实际执行。'},
+    {name:'cmb',reply:async()=> '未执行'});
+  assert.equal(report.result.text,'未执行');
+});
+
+test('broadcast isolates failure and offline members without adding newly online agents', async () => {
+  const sent = [], calls = [];
+  const registry = new AgentRegistry(['a','b','new'].map(id => ({ id, name:id,
+    dialogue:{name:'llm'}, agent:{name:'cmb',reply:async () => {
+      calls.push(id);
+      if(id==='b') throw new Error('failed b');
+      return 'ok';
+    }}
+  })));
+  const chat = new ChatService(registry);
+  chat.attach({send:async (text,files,source,agent)=>sent.push({text,source,agent})});
+  await chat.handle({agent:'@workgroup',id:'group',direction:'in',mentions:['@all'],recipients:['a','a','b','old'],text:'各自检查'});
+  assert.deepEqual(calls.sort(),['a','b']);
+  assert.ok(sent.every(row=>row.agent==='@workgroup'));
+  assert.deepEqual(sent.map(row=>[row.source.memberId,row.source.taskStatus]).sort(),
+    [['a','completed'],['b','failed'],['old','failed']]);
+});
+
+test('coordinator selects a live target, queries it and cannot borrow a private binding', async () => {
+  const sent = [], calls = [];
+  let args = {agentId:'dsh'}, tool = 'call_agent';
+  const entries = ['codex','dsh','offline'].map(id => ({
+    id, name:id, state:id === 'offline' ? 'stopped' : 'ready',
+    dialogue:{name:'llm',request:async (rows,tools) => {
+      if (!tools) return {content:'已汇报'};
+      return {tool_calls:[call(tool,args)]};
+    }},
+    agent:{name:id,reply:async text=>{calls.push([id,text]);return '测试结果';},read:async()=>{throw Error('不应读取其他任务');}}
+  }));
+  const chat = new ChatService(new AgentRegistry(entries));
+  chat.attach({send:async (text,files,source,origin)=>sent.push({text,source,origin})});
+  const send = (id,text,agent='@workgroup')=>chat.handle({agent,mentions:agent==='@workgroup'?['@coordinator']:undefined,id,text,direction:'in'});
+  await send('one','让 DSH 检查目录');
+  assert.equal(sent.at(-1).source.memberId,'dsh');
+  assert.equal(sent.at(-1).origin,'@workgroup');
+  tool='query_agent';args={agentId:'dsh',query:'status',taskId:'one'};
+  await send('two','刚才的任务进度');
+  assert.match(sent.at(-1).text,/测试结果/);
+  tool='call_agent';args={agentId:'offline'};
+  await send('three','让离线成员执行');
+  assert.match(sent.at(-1).text,/离线/);
+  args={agentId:'dsh'};
+  await send('four','检查目录','codex');
+  assert.deepEqual(calls,[['dsh','让 DSH 检查目录']]);
 });

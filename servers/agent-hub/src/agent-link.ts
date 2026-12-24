@@ -22,13 +22,14 @@ export interface IncomingMessage {
   source?: ReplySource;
   device?: string;
   mentions?: string[];
+  recipients?: string[];
   agent?: string;
 }
 
 export interface ReplySource {
   memberId?: string;
   taskId?: string;
-  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
+  taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';
   backend?: string;
   reason?: string;

@@ -91,7 +91,7 @@ export interface RemoteMessage {
   answers?: PromptAnswer[];
   attachments?: AgentAttachment[];
   /** 宿主回复的路由来源，旧服务端没有该字段 */
-  source?: { memberId?: string; target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted' };
+  source?: { memberId?: string; target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted' };
 }
 
 interface MessagePage {
@@ -607,7 +607,7 @@ export async function sendMessage(
 ): Promise<{ id: string; seq: number }> {
   const data = {
     agent: binding.agentId, text, clientId,
-    ...(binding.agentId === '@workgroup' ? { mentions: options.mentions || [] } : {}),
+    ...(binding.agentId === '@workgroup' ? { mentions: options.mentions?.length ? options.mentions : ['@coordinator'] } : {}),
     type: options.type || (options.attachments?.length ? 'file' : 'text'),
     attachments: options.attachments || [],
     ...(options.duration ? { duration: options.duration } : {})

@@ -199,15 +199,21 @@ const isGroup = computed(() => remote.value?.agentId === '@workgroup');
 const members = ref<Array<{ id: string; name: string }>>([]);
 const mention = ref('');
 function memberName(id?: string) {
-  if (!id) return '总控';
+  if (!id || id === '@coordinator') return '总控';
+  if (id === '@all') return '全体';
   const row = members.value.find(item => item.id === id);
   if (!row) return id;
   return members.value.some(item => item.id !== id && item.name === row.name) ? row.name + ' · ' + id : row.name;
 }
-const memberLabels = computed(() => ['总控', ...members.value.map(item => memberName(item.id))]);
-const memberIndex = computed(() => members.value.findIndex(item => item.id === mention.value) + 1);
+const memberLabels = computed(() => ['总控', '全体', ...members.value.map(item => memberName(item.id))]);
+const memberIndex = computed(() => {
+  if (mention.value === '@all') return 1;
+  const index = members.value.findIndex(item => item.id === mention.value);
+  return index < 0 ? 0 : index + 2;
+});
 function selectMember(event: { detail: { value: string | number } }) {
-  mention.value = members.value[Number(event.detail.value) - 1]?.id || '';
+  const index = Number(event.detail.value);
+  mention.value = index === 1 ? '@all' : members.value[index - 2]?.id || '';
 }
 const messages = ref<ChatMessageItem[]>([]);
 const draft = ref('');
@@ -636,7 +642,7 @@ async function sendText() {
     return;
   }
   const mentions = mention.value ? [mention.value] : [];
-  if (isGroup.value && ((selected && !mentions.length) || (mentions.length && !memberIndex.value))) {
+  if (isGroup.value && mentions.length && !memberIndex.value) {
     uni.showToast({ title: '请选择在线成员', icon: 'none' });
     return;
   }

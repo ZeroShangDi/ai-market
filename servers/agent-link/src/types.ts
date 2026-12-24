@@ -53,7 +53,7 @@ export interface Attachment {
 export interface ReplySource {
   memberId?: string;
   taskId?: string;
-  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
+  taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted';
   target: 'direct' | 'agent';
   backend?: string;
   reason?: string;
@@ -83,6 +83,7 @@ export interface StoredMessage {
   device?: string;
   /** 消息归属的 Agent；v2 起必填，旧数据迁移为默认 Agent */
   mentions?: string[];
+  recipients?: string[];
   agent?: string;
 }
 

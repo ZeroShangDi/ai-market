@@ -19,8 +19,8 @@
   const agents = () => [...(info?.agents || []), ...(status.workgroup ? [{ id: GROUP, name: '工作群' }] : [])];
   function targets(target) {
     if (target !== GROUP) return {};
-    if (mention && !status.agents?.some(row => row.id === mention)) throw new Error('成员已离线，请重新选择');
-    return { mentions: mention ? [mention] : [] };
+    if (mention && mention !== '@all' && !status.agents?.some(row => row.id === mention)) throw new Error('成员已离线，请重新选择');
+    return { mentions: [mention || '@coordinator'] };
   }
   function renderMembers() {
     const select = root.querySelector('[data-group-target]');
@@ -28,11 +28,11 @@
     select.hidden = selected !== GROUP;
     if (select.hidden) return;
     const choices = status.agents || [];
-    const html = '<option value="">@ 总控</option>' + choices.map(row => {
+    const html = '<option value="">@ 总控</option><option value="@all">@ 全体</option>' + choices.map(row => {
       const name = row.name || row.id;
       const label = choices.some(other => other.id !== row.id && other.name === name) ? name + ' · ' + row.id : name;
       return '<option value="' + escape(row.id) + '">@ ' + escape(label) + '</option>';
-    }).join('') + (mention && !choices.some(row => row.id === mention) ? '<option disabled value="' + escape(mention) + '">成员已离线</option>' : '');
+    }).join('') + (mention && mention !== '@all' && !choices.some(row => row.id === mention) ? '<option disabled value="' + escape(mention) + '">成员已离线</option>' : '');
     if (select.dataset.options !== html) { select.innerHTML = html; select.dataset.options = html; }
     select.value = mention;
     select.disabled = sending.has(GROUP) || !!recorder;
@@ -204,7 +204,7 @@
     const memberId = mine ? row.mentions?.[0] : row.source?.memberId;
     const a = agents().find(a => a.id === (memberId || row.agent));
     if (row.agent === GROUP) {
-      const name = memberId ? a?.name || memberId : '总控';
+      const name = memberId === '@coordinator' ? '总控' : memberId === '@all' ? '全体' : memberId ? a?.name || memberId : '总控';
       body = '<small class="chat-member">' + (mine ? '@ ' : '') + escape(name) + '</small>' + body;
     }
     return `<article class="chat-message ${mine ? 'mine' : row.source?.backend === 'router' && row.type === 'text' ? 'receipt' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble-wrap"><div class="chat-bubble">${body}</div><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}" aria-label="复制" title="复制">${icon('copy')}</button></div></div><div class="chat-meta"><small title="${escape(source)}">${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : row.source?.target === 'llm' ? '快速回复' : ''}</small></div></div></article>`;
@@ -329,7 +329,6 @@
     try {
       requireSend(target);
       const routing = targets(target);
-      if (target === GROUP && !mention && items.length) throw new Error('发送附件前请选择成员');
       sending.add(target);
       renderQueue(); renderStatus();
       const attachments = [];
@@ -362,6 +361,7 @@
     const attachment = await uploadFile(file);
     requireSend(target);
     await api.chatSend({ agent: target, ...routing, text: '', type: 'audio', clientId: crypto.randomUUID(), attachments: [attachment], duration });
+    if (target === GROUP && routing.mentions?.[0] === mention) mention = '';
     await tick();
   }
   async function startRecording() {

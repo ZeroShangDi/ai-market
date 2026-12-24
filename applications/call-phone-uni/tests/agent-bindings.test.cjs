@@ -119,7 +119,9 @@ test('工作群按配对桌面选择成员，私聊不携带群指派', async ()
   assert.equal(requests[0].data.agent,'@workgroup');
   assert.equal(requests[0].data.mentions[0],'codex');
   assert.equal(requests[0].data.text,'看下');
-  assert.equal(requests[1].data.mentions.length,0);
+  assert.deepEqual([...requests[1].data.mentions],['@coordinator']);
   assert.equal('mentions' in requests[2].data,false);
+  await api.sendMessage(group, '各自检查', 'four', { mentions:['@all'] });
+  assert.equal(requests[3].data.mentions[0],'@all');
   assert.equal(api.findBinding('codex',first.baseUrl).name,first.name);
 });

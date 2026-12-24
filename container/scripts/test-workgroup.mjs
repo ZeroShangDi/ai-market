@@ -19,7 +19,7 @@ test('paired phone and desktop share the workgroup, route once and keep private 
       const last = rows.at(-1);
       if (last.role === 'tool') return { content: last.content };
       contexts.push(rows);
-      if (last.content === '查目录' && tools) return { tool_calls: [{
+      if (last.content === '查目录' && tools && !tools[0].function.parameters.properties.agentId) return { tool_calls: [{
         id:'c', type:'function', function:{ name:'call_agent', arguments: JSON.stringify({ message:last.content }) }
       }] };
       return { content:'总控回答' };
@@ -60,6 +60,16 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     const phonePage = await request('messages?agent=%40workgroup',undefined,token);
     assert.ok(phonePage.messages.some(m=>m.text==='总控回答' && m.source.target==='direct'));
     assert.equal(calls.length,1);
+    const all = { ...group, mentions:['@all'], clientId:'fixture-3', recipients:['forged'], text:'各自检查' };
+    await request('desktop/messages', all);
+    await request('desktop/messages', all);
+    for (let i=0;i<100 && server.messagesAfter(0).filter(m=>m.source?.reason==='group-all').length<2;i++) await delay(25);
+    const broadcast = (await request('messages?agent=%40workgroup',undefined,token)).messages;
+    const answers = broadcast.filter(m=>m.source?.reason==='group-all');
+    assert.deepEqual(answers.map(m=>m.source.memberId).sort(), ['a','b']);
+    assert.equal(new Set(answers.map(m=>m.source.taskId)).size,2);
+    assert.deepEqual(calls.slice(1).sort(),[['a','各自检查'],['b','各自检查']]);
+    assert.equal(broadcast.filter(m=>m.text==='各自检查').length,1);
   } finally {
     chat.stop();
     await client.stop();

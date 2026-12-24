@@ -10,7 +10,10 @@ export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 export interface Turn {
   tasks?: Map<string, unknown>;
   taskId?: string;
-  unassigned?: boolean;
+  broadcast?: boolean;
+  coordinator?: boolean;
+  directory?: Array<{ id: string; name: string; ready: boolean; execute: boolean; read: boolean }>;
+  index?: Array<{ id: string; agentId: string; origin: string; title: string; status: string }>;
   binding?: { name: string; provider: string; workspace?: string; execute: boolean; read: boolean };
   history?: import('../dialogue.js').CallHistory;
   kind: TurnKind;
@@ -32,6 +35,7 @@ export interface TextIntentRouter {
 }
 
 export interface RouteDecision extends TextIntent {
+  agentId?: string;
   taskId?: string;
   answer?: string;
   delegation?: { prompt?: string; context?: string };
@@ -129,6 +133,7 @@ export function configuredDialogue(model: Model) {
 
 type MessageInput = Omit<Parameters<ReturnType<typeof loadConversationPlugin>['run']>[0], 'route' | 'turn'> & {
   checkTarget?: () => void;
+  selectAgent?: (agentId: string, taskId?: string) => { agent: import('../dialogue.js').DialogueBackend; tasks: Map<string, unknown> };
   turn: Turn & { attachments: import('../dialogue.js').DialogueAttachment[] };
 };
 
@@ -138,7 +143,12 @@ export async function runMessage(router: TurnRouter | null, input: MessageInput)
   const route = await loadConversationPlugin().plan(turn, direct, mode, input.signal)
     ?? (router ? await (router.forMessage || router.route).call(router, turn, mode, direct.name !== 'unconfigured') : null);
   input.signal?.throwIfAborted();
-  if (route?.report) input.checkTarget?.();
+  if (route?.agentId) {
+    if (!turn.coordinator || !input.selectAgent) throw new Error('当前窗口不能更换执行成员');
+    const selected = input.selectAgent(route.agentId, route.taskId);
+    input = { ...input, agent: selected.agent, turn: { ...turn, tasks: selected.tasks } };
+  }
+  if (route?.report || turn.broadcast) input.checkTarget?.();
   const started = Date.now();
   const result = await loadConversationPlugin().run({ ...input, route });
   return { result, route, started };

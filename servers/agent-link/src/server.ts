@@ -20,7 +20,7 @@ function normalizeAgents(input: AgentDescriptor[] | undefined, fallbackName = 'd
   const rows: AgentDescriptor[] = [];
   for (const item of input || []) {
     const id = String(item?.id || '').trim().slice(0, 40);
-    if (!id || id === GROUP || rows.some((row) => row.id === id)) continue;
+    if (!id || id === GROUP || id === '@all' || id === '@coordinator' || rows.some((row) => row.id === id)) continue;
     rows.push({
       id,
       name: String(item.name || id).trim().slice(0, 40) || id,
@@ -297,7 +297,7 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
     const reason = typeof value.reason === 'string' ? value.reason.slice(0, 80) : '';
     const taskId = typeof value.taskId === 'string' ? value.taskId.slice(0, 128) : '';
     const taskStatus = value.taskStatus;
-    const task = taskId && (taskStatus === 'processing' || taskStatus === 'completed' || taskStatus === 'failed' || taskStatus === 'interrupted')
+    const task = taskId && (taskStatus === 'processing' || taskStatus === 'waiting' || taskStatus === 'completed' || taskStatus === 'failed' || taskStatus === 'interrupted')
       ? { taskId, taskStatus } as Pick<ReplySource, 'taskId' | 'taskStatus'> : {};
     const memberId = typeof value.memberId === 'string' ? value.memberId.slice(0, 40) : '';
     return { target, ...task, ...(memberId ? { memberId } : {}), ...(backend ? { backend } : {}), ...(reason ? { reason } : {}) };
@@ -767,12 +767,15 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const agent = body.agent ? String(body.agent).trim().slice(0, 40) : defaultAgent();
       const group = agent === GROUP;
-      const mentions = body.mentions;
+      const mentions = group && Array.isArray(body.mentions) && !body.mentions.length ? ['@coordinator'] : body.mentions;
+      // Snapshot online IDs at acceptance. Never trust client-supplied recipient lists.
+      const broadcast = group && Array.isArray(mentions) && mentions.length === 1 && mentions[0] === '@all';
+      const recipients = broadcast ? availableAgents().map(item => item.id) : undefined;
       if (group ? !Array.isArray(mentions) || mentions.length > 1 ||
-          (mentions.length && !availableAgents().some(item => item.id === mentions[0]))
+          (broadcast ? !recipients?.length : mentions.length && mentions[0] !== '@coordinator' && !availableAgents().some(item => item.id === mentions[0]))
         : mentions !== undefined || !availableAgents().some(item => item.id === agent)) return json(res, 409, { ok: false, error: 'AGENT_UNAVAILABLE' });
       const duplicate = body.clientId && store.data.messages.some(m => m.direction === 'in' && m.agent === agent && m.clientId === body.clientId);
-      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent, ...(group ? { mentions } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
+      const message = store.append({ direction: 'in', text: text.slice(0, MAX_TEXT), clientId: body.clientId || null, type, attachments, agent, ...(group ? { mentions, ...(recipients ? { recipients } : {}) } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       log('info', `收到手机消息 #${message.seq}`);
       flushHostWaiters();
       json(res, 200, { ok: true, id: message.id, seq: message.seq });

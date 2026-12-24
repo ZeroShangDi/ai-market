@@ -208,4 +208,15 @@ test('workgroup selector sends stable ID with unmodified text and resets for gen
   assert.equal(sent[0].agent,'@workgroup');
   assert.equal(sent[0].mentions[0],'b');
   assert.equal(select.value,'');
+  select.value = '@all';
+  select.dispatchEvent(new w.Event('change',{bubbles:true}));
+  get('.chat-input').value = '各自检查';
+  get('[data-chat-send]').click();
+  await flush();
+  assert.equal(sent[1].mentions[0],'@all');
+  get('.chat-input').value = '交给 DSH';
+  get('[data-chat-send]').click();
+  await flush();
+  assert.equal(sent[2].mentions[0],'@coordinator');
+  assert.equal(select.value,'');
 });
