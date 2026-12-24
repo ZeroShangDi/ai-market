@@ -833,6 +833,16 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       return json(res, 200, { ...(await pairStatus()), cursor: cursor() });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/host/chat-records') {
+      if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+      const messages = store.after(0).filter(m => m.type === 'text' || m.type === 'audio')
+        .map(({ id, seq, at, direction, agent, text, mentions, source }) =>
+          // The UI mirrors task state onto earlier notices. History must preserve their original meaning.
+          ({ id, seq, at, direction, agent, text, mentions,
+            source: source?.reason === 'acknowledgement' && source.taskId
+              ? { ...source, taskStatus: 'processing' } : source }));
+      return json(res, 200, { messages });
+    }
     if (req.method === 'GET' && url.pathname === '/api/host/inbox') {
       if (!hostAuth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       const after = Number(url.searchParams.get('after') || 0);
@@ -939,6 +949,18 @@ export function createPhoneServer(options: PhoneLinkOptions): PhoneLink {
       const type = body.type === 'image' || body.type === 'audio' || body.type === 'file' ? body.type : (attachments[0] ? fileType(attachments[0].mime) : 'text');
       const source = replySource(body.source);
       const agent = String(body.agent || '').trim().slice(0, 40) || defaultAgent();
+      // A notification already in transit can arrive after the final reply. Check before broadcasting.
+      if (source?.reason === 'acknowledgement' && source.taskStatus === 'processing' &&
+          source.taskId && !attachments.length) {
+        const rows = store.data.messages;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const prev = rows[i];
+          if (prev.direction === 'out' && prev.agent === agent && prev.source?.taskId === source.taskId &&
+              prev.source.memberId === source.memberId && prev.source.taskStatus) {
+            return json(res, 200, { ok: true, id: prev.id, seq: prev.seq, suppressed: true });
+          }
+        }
+      }
       if (source?.reason === 'acknowledgement') chatSocket.notify(agent, text);
       const message = store.append({ direction: 'out', text: text.slice(0, MAX_TEXT), type, attachments, agent, ...(source ? { source } : {}), ...(type === 'audio' && typeof body.duration === 'number' && Number.isFinite(body.duration) && body.duration > 0 && body.duration <= 86400 ? { duration: Math.ceil(body.duration) } : {}) });
       flushWaiters();

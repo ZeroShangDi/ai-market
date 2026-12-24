@@ -98,6 +98,14 @@ export class AgentLinkClient {
     fs.renameSync(temporary, this.cursorFile);
   }
 
+  async chatRecords(): Promise<IncomingMessage[]> {
+    const response = await fetch(this.baseUrl + '/api/host/chat-records', {
+      headers: { Authorization: 'Bearer ' + this.hostToken }, signal: AbortSignal.timeout(2000)
+    });
+    if (!response.ok) throw new Error('CHAT_RECORDS_UNAVAILABLE');
+    return (await response.json() as { messages: IncomingMessage[] }).messages;
+  }
+
   private dispatch(message: IncomingMessage): void {
     // Checkpoint acceptance before any side effect. A crash must never replay an uncertain write.
     const previous = this.cursor;

@@ -30,6 +30,7 @@ test('exact message, separate attachments and voice metadata, correlated report 
   let sent = 0;
   const { result } = await run('运行检查', async (rows, tools) => {
     if (tools) {
+      assert.deepEqual(tools[0].function.parameters.properties.message.enum, ['运行检查']);
       assert.deepEqual(Object.keys(tools[0].function.parameters.properties), ['message', 'prompt', 'context']);
       return { tool_calls: [execute] };
     }
@@ -271,4 +272,164 @@ test('coordinator selects a live target, queries it and cannot borrow a private 
   args={agentId:'dsh'};
   await send('four','检查目录','codex');
   assert.deepEqual(calls,[['dsh','让 DSH 检查目录']]);
+});
+
+test('read_chat retrieves stored text without dispatching an agent', async () => {
+  const { result } = await run('找聊天记录里的编号', async rows => {
+    if (rows.at(-1).role === 'tool') return { content: rows.at(-1).content };
+    return { tool_calls: [call('read_chat', { keyword: '编号', window: '@workgroup' })] };
+  }, undefined, { searchChat: (key, window) => key + window + '9527' });
+  assert.equal(result.text, '编号@workgroup9527');
+});
+
+test('chat lookup returns the matching passage, without metadata or other windows creating hits', async () => {
+  const chat = new ChatService(new AgentRegistry([]));
+  const row = { at: Date.now(), direction: 'in', agent: 'alpha', text: '前'.repeat(3500) + '编号9527' };
+  chat.attach({ chatRecords: async () => [row, { ...row, agent: 'beta', text: '编号1234' }] });
+  const { searchChat } = await chat.transcript();
+  assert.match(searchChat('编号', 'alpha'), /编号9527/);
+  assert.doesNotMatch(searchChat('编号', 'alpha'), /1234/);
+  assert.match(searchChat('sender'), /未找到/);
+});
+
+test('coordinator resolves one private task and disambiguates across windows before reading', async () => {
+  const sent = [], calls = [];
+  let query = false;
+  const chat = new ChatService(new AgentRegistry([{ id:'dev', name:'dev', state:'ready',
+    dialogue:{ name:'llm', request:async (_, tools) => !tools ? {content:'收到'} : {
+      tool_calls:[query ? call('query_agent',{agentId:'dev',query:'status'}) :
+        call('call_agent',calls.length ? {agentId:'dev'} : {})]
+    }},
+    agent:{name:'dev', reply:async text => {calls.push(text);return '结果-' + calls.length;},
+      read:async()=>{throw Error('unexpected native read');}}
+  }]));
+  chat.attach({send:async text=>sent.push(text)});
+  const send = (id,text,agent='@workgroup')=>chat.handle({id,text,agent,direction:'in',
+    mentions:agent==='@workgroup'?['@coordinator']:undefined});
+  await send('a','检查目录','dev');
+  query = true;
+  await send('b','任务进度');
+  assert.match(sent.at(-1),/结果-1/);
+  query = false;
+  await send('c','检查版本');
+  query = true;
+  await send('d','任务进度');
+  assert.match(sent.at(-1),/检查目录/);
+  assert.match(sent.at(-1),/检查版本/);
+  assert.doesNotMatch(sent.at(-1),/结果-/);
+  assert.equal(calls.length,2);
+});
+
+test('optional offers after results do not block, but missing facts survive length and punctuation', async () => {
+  for (const [raw, waiting] of [
+    ['测试已通过。还需要我另外整理报告吗？', false],
+    ['请提供项目名。', true],
+    ['检查中。'.repeat(900) + '请问要查哪个工作区？', true],
+    ['已完成第一步。请确认是否允许发布？', true],
+    ['检查已完成。', false]
+  ]) {
+    const tasks = new Map();
+    const { result } = await run('运行检查', async (_, tools) => tools
+      ? { tool_calls:[execute] } : { content:'已汇报' },
+    {name:'dev',reply:async()=>raw}, { tasks, taskId:'check' });
+    assert.equal(!!result.waiting, waiting, raw.slice(-30));
+    assert.equal(tasks.get('check').status, waiting ? '等待用户补充' : '已返回结果');
+    if (waiting) {
+      assert.equal(result.text,raw);
+      assert.ok(tasks.get('check').result.endsWith(raw.slice(-20)));
+    }
+  }
+});
+
+test('historical receipts are scoped, never execute, and acknowledgement alone is inconclusive', async () => {
+  const input = { id:'old', seq:1, agent:'dev', direction:'in', text:'检查旧版本' };
+  const receipt = (seq, taskStatus, text) => ({seq, direction:'out', agent:'dev', text,
+    source:{target:'agent', taskId:'old', taskStatus}});
+  const chatRecords = [input,receipt(2,'processing','正在检查')];
+  const ask = (extras={}) => run('进度如何',async () => ({
+    tool_calls:[call('query_agent', {query:'status',taskId:'old',agentId:'dev'})]
+  }),undefined,{coordinator:true,directory:[{id:'dev',ready:false}],chatRecords,...extras});
+  assert.match((await ask()).result.text,/当前进度未知/);
+  assert.doesNotMatch((await ask()).result.text,/正在检查/);
+  chatRecords.push(receipt(3,'completed','测试通过'),receipt(4,'processing','延迟受理'));
+  assert.match((await ask()).result.text,/测试通过/);
+  await assert.rejects(ask({directory:[{id:'other',ready:true,read:true}]}));
+  await assert.rejects(ask({chatRecords:[input,{...chatRecords[2],agent:'other'}]}));
+});
+
+test('named coordinator delegation cannot silently substitute an online member', async () => {
+  const directory = [{id:'codex',name:'Codex',ready:true,execute:true},
+    {id:'dsh',name:'DeepSeek Harness',ready:false,execute:true}];
+  const ask = text => run(text, async () => ({
+    tool_calls:[call('call_agent',{agentId:'codex',prompt:'转交给 DSH'})]
+  }),undefined,{coordinator:true,directory});
+  assert.match((await ask('请让 DSH 只读清点用例')).result.text,/离线/);
+  directory[1].ready = true;
+  assert.match((await ask('安排 DeepSeek Harness 检查 Codex 的输出')).result.text,/未派发/);
+  assert.match((await ask('不要让 Codex 执行')).result.text,/未派发/);
+});
+
+test('coordinator respects negation, distinct CLI names and the object of a review', async () => {
+  const directory = [['codex','Codex'],['codex-cli','Codex CLI'],['dsh','DeepSeek Harness']]
+    .map(([id,name]) => ({ id,name,ready:true,execute:true,read:true }));
+  const check = async (text, expected) => {
+    let ids;
+    await run(text, async (_, tools) => {
+      ids = tools?.find(tool => tool.function.name === 'call_agent')?.function.parameters.properties.agentId.enum || [];
+      return {content:'收到'};
+    },undefined,{coordinator:true,directory});
+    assert.deepEqual(ids,expected,text);
+  };
+  await check('让 Codex 检查 DSH 的输出',['codex']);
+  await check('请交给 Codex CLI 复核 Codex 的修改',['codex-cli']);
+  await check('不要让 Codex 做，改让 DSH 看一下',['dsh']);
+  await check('不要 让 Codex 执行',[]);
+  await check('请不要再 安排给 Codex CLI',[]);
+  await check('禁止把任务交给 Codex',[]);
+  await check('把任务安排给 Codex CLI',['codex-cli']);
+  await check('不要让 Codex 代为执行，交给 Codex CLI',['codex-cli']);
+  await check('安排 Ｃｏｄｅｘ   CLI 检查',['codex-cli']);
+  const multi = await run('请让 Codex 和 DSH 一起清点用例。', async () => assert.fail('should explain the dispatch limit locally'),
+    undefined,{coordinator:true,directory});
+  assert.match(multi.result.text,/一次只能委派一位/);
+  await check('让 Codex 和 DSH 一起执行可以吗？',[]);
+});
+
+test('long tool results keep the final conclusion for both reporting and task lookup', async () => {
+  const tasks = new Map();
+  const raw = '开始核对。' + '📁'.repeat(10000) + '最终失败，缺少配置。';
+  let reported;
+  const { result } = await run('运行检查', async (rows, tools) => {
+    if (tools) return { tool_calls:[execute] };
+    reported = rows.at(-1).content;
+    return {content:'缺少配置，检查失败。'};
+  }, { name:'dev',reply:async()=>raw }, { tasks,taskId:'long' });
+  assert.match(result.text,/失败/);
+  for (const [value,limit] of [[reported,16000],[tasks.get('long').result,3200]]) {
+    assert.ok(value.length <= limit && value.isWellFormed());
+    assert.ok(value.startsWith('开始核对。') && value.endsWith('最终失败，缺少配置。'));
+    assert.match(value,/中间内容已省略/);
+  }
+});
+
+test('history search includes nearby corrections in order without crossing windows or later topics', async () => {
+  const chat = new ChatService(new AgentRegistry([]));
+  const at = Date.now() - 3600000;
+  const records = ['晨会编号原值','收到','其他窗口的编号','更正，以新值为准','后续无关话题'].map((text,i) =>
+    ({ text, at:at+(i===4?3500000:i*1000), seq:i+1, id:String(i), direction:i===1?'out':'in',agent:i===2?'beta':'alpha' }));
+  chat.attach({chatRecords:async()=>records});
+  const {searchChat} = await chat.transcript();
+  const result = searchChat('晨会编号','alpha');
+  assert.match(result,/晨会编号原值[\s\S]*以新值为准/);
+  assert.doesNotMatch(result,/其他窗口|无关话题/);
+  assert.match(searchChat('晨会编号','beta'),/未找到/);
+});
+
+test('failed history summarization never posts raw neighboring records to the chat', async () => {
+  const { result } = await run('回查编号', async (_,tools) => {
+    if (tools) return {tool_calls:[call('read_chat',{keyword:'编号'})]};
+    throw Error('offline');
+  }, undefined, {searchChat:()=> '编号1234，邻近话题不应回传'});
+  assert.match(result.text,/未能整理/);
+  assert.doesNotMatch(result.text,/1234|邻近/);
 });

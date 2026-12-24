@@ -55,3 +55,48 @@ it('desktop identity works without pairing, persists shared messages, scopes ret
     expect((await request('desktop/voice/session', { agent: 'codex' })).status).toBe(503);
   } finally { await link.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+it('ignores duplicate or late processing notices only for the same window, task and member', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-order-'));
+  const options = { dataDir, port:0, host:'127.0.0.1' };
+  let link = createPhoneLink(options);
+  try {
+    let {baseUrl,hostToken} = await link.start();
+    const send = async (taskId: string, taskStatus: string, memberId='a', agent='@workgroup') => {
+      const response = await fetch(baseUrl + '/api/host/send', {
+        method:'POST', headers:{Authorization:'Bearer ' + hostToken,'Content-Type':'application/json'},
+        body:JSON.stringify({agent,text:taskStatus,source:{target:'agent',taskId,memberId,taskStatus,
+          reason:taskStatus === 'processing' ? 'acknowledgement' : 'fc-call'}})
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    for (const status of ['completed','failed','interrupted','waiting']) {
+      const result = await send(status,status);
+      const late = await send(status,'processing');
+      expect(late.id).toBe(result.id);
+    }
+    const first = await send('new','processing');
+    expect((await send('new','processing')).id).toBe(first.id);
+    const completed = await send('new','completed');
+    await link.stop();
+    link = createPhoneLink(options);
+    ({baseUrl,hostToken} = await link.start());
+    expect((await send('new','processing')).id).toBe(completed.id);
+    await send('new','processing','b');
+    await send('new','processing','a','a');
+    const history = await (await fetch(baseUrl + '/api/host/chat-records', {
+      headers:{Authorization:'Bearer ' + hostToken}
+    })).json();
+    expect(history.messages.slice(-4).map((m: any)=>m.source.taskStatus))
+      .toEqual(['processing','completed','processing','processing']);
+    expect(link.messagesAfter(0).slice(-4).map(m=>m.source?.taskStatus))
+      .toEqual(['completed','completed','processing','processing']);
+    expect(link.messagesAfter(0).map(m=>m.text)).toEqual([
+      'completed','failed','interrupted','waiting','processing','completed','processing','processing'
+    ]);
+  } finally {
+    await link.stop();
+    fs.rmSync(dataDir,{recursive:true,force:true});
+  }
+});

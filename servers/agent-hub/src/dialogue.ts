@@ -61,7 +61,7 @@ export class LlmDialogue implements DialogueBackend {
     return this.llm.complete(messages, meta.onAccepted, meta.signal);
   }
   async summarize(text: string, prompt: string, signal?: AbortSignal): Promise<string> {
-    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: text.slice(0, 16000) }], undefined, signal);
+    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: loadConversationPlugin().excerpt(text, 16000) }], undefined, signal);
   }
 }
 

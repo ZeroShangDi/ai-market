@@ -12,14 +12,28 @@ import { AgentLinkClient } from '../../servers/agent-hub/dist/agent-link.js';
 test('paired phone and desktop share the workgroup, route once and keep private history separate', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workgroup-'));
   const calls = [], contexts = [];
+  let archivedId, archivedAgent = 'a';
   const entries = ['a','b'].map(id => ({
     id, name: '同名', icon: '', state: 'ready',
-    agent: { name: 'cmb', reply: async text => { calls.push([id,text]); return '目录为空'; } },
+    agent: { name: 'cmb', reply: async text => { calls.push([id,text]);
+      if (text === '查目录') {
+        for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.source?.reason==='acknowledgement');i++) await delay(10);
+      }
+      if (text === '查长报告') return '开头' + '📁'.repeat(2600) + '。请提供项目名？';
+      return '目录为空'; } },
     dialogue: { name: 'llm', request: async (rows, tools) => {
       const last = rows.at(-1);
+      if (rows[0].content.includes('"notify"') && last.content.includes('查目录'))
+        return {content:JSON.stringify({notify:true,text:'正在查目录'})};
       if (last.role === 'tool') return { content: last.content };
       contexts.push(rows);
-      if (last.content === '查目录' && tools && !tools[0].function.parameters.properties.agentId) return { tool_calls: [{
+      if (last.content === '回查群发任务') {
+        const ids = tools?.find(t => t.function.name === 'query_agent')?.function.parameters.properties.taskId?.enum;
+        if (!ids?.includes(archivedId)) return { content:'缺少任务索引' };
+        return { tool_calls:[{ id:'find', type:'function', function:{name:'query_agent',
+          arguments:JSON.stringify({agentId:archivedAgent,taskId:archivedId,query:'status'})} }] };
+      }
+      if (['查目录','查长报告'].includes(last.content) && tools && !tools[0].function.parameters.properties.agentId) return { tool_calls: [{
         id:'c', type:'function', function:{ name:'call_agent', arguments: JSON.stringify({ message:last.content }) }
       }] };
       return { content:'总控回答' };
@@ -70,6 +84,39 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     assert.equal(new Set(answers.map(m=>m.source.taskId)).size,2);
     assert.deepEqual(calls.slice(1).sort(),[['a','各自检查'],['b','各自检查']]);
     assert.equal(broadcast.filter(m=>m.text==='各自检查').length,1);
+    const fresh = new ChatService(registry);
+    fresh.attach(client);
+    await fresh.voiceTurn('上一轮谁回答了','a');
+    const rows = contexts.at(-1);
+    assert.equal(rows.filter(row => row.role === 'user' && row.content.includes('各自检查')).length, 1);
+    for (const answer of answers) assert.ok(rows.some(row => row.content.includes(answer.source.taskId)));
+    archivedId = answers.find(m => m.source.memberId === 'a').source.taskId;
+    await fresh.handle({ id:'lookup', seq:broadcast.at(-1).seq + 1, agent:'@workgroup', direction:'in',
+      mentions:['@coordinator'], text:'回查群发任务', type:'text', at:Date.now() });
+    const lastReply = server.messagesAfter(0).at(-1);
+    assert.match(lastReply.text,/历史回执/);
+    assert.match(lastReply.text,/目录为空/);
+    assert.equal(calls.length,3);
+    assert.ok(page.messages.some(m=>m.text==='正在查目录' && m.source.taskStatus==='completed'));
+    archivedId = replies[0].source.taskId;
+    archivedAgent = 'b';
+    await fresh.handle({ id:'lookup-b', seq:lastReply.seq + 1, agent:'@workgroup', direction:'in',
+      mentions:['@coordinator'], text:'回查群发任务', type:'text', at:Date.now() });
+    const archived = server.messagesAfter(0).at(-1);
+    assert.match(archived.text,/目录为空/);
+    assert.doesNotMatch(archived.text,/正在查目录/);
+    assert.equal(calls.length,3);
+    await request('desktop/messages',{...group,text:'查长报告',clientId:'fixture-long'});
+    for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.source?.taskStatus==='waiting');i++) await delay(25);
+    for (const page of [await request('desktop/messages'),await request('messages?agent=%40workgroup',undefined,token)]) {
+      const waiting = page.messages.find(m=>m.source?.taskStatus==='waiting');
+      assert.ok(waiting.text.startsWith('开头') && waiting.text.endsWith('请提供项目名？'));
+      assert.ok(waiting.text.length <= 4000 && waiting.text.isWellFormed());
+    }
+    await fresh.voiceTurn('最后问了什么','a');
+    const record = contexts.at(-1).find(row => row.role==='assistant' && row.content.includes('开头'));
+    assert.ok(JSON.parse(record.content).text.endsWith('请提供项目名？'));
+    fresh.stop();
   } finally {
     chat.stop();
     await client.stop();

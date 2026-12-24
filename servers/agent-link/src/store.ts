@@ -3,8 +3,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AgentDescriptor, MessageDirection, StoredMessage, StoreData } from './types.js';
 
-const MAX_MESSAGES = 500;
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const BASE_MESSAGES = 500;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DAY_MESSAGES = 2500;
+const DAY_TEXT_UNITS = 2_000_000;
+const RETENTION_MS = 7 * DAY_MS;
 
 export interface AppendInput {
   direction: MessageDirection;
@@ -44,11 +47,23 @@ export class PhoneStore {
   }
 
   prune(): void {
-    const cutoff = Date.now() - RETENTION_MS;
+    const now = Date.now();
+    const cutoff = now - RETENTION_MS;
     const active = (row: StoredMessage) => row.type === 'question' && row.pairingId && row.pairingId === this.data.pairing?.id
       && (row.status === 'pending' || row.status === 'submitted');
     const rows = this.data.messages || [];
-    this.data.messages = rows.filter((row, i) => active(row) || (row.at >= cutoff && i >= rows.length - MAX_MESSAGES));
+    // Expand only the recent suffix. Keep the existing seven-day baseline and active prompts.
+    let first = Math.max(0, rows.length - BASE_MESSAGES);
+    if (first > 0) {
+      let remaining = DAY_TEXT_UNITS;
+      for (let i = rows.length - 1; i >= Math.max(0, rows.length - DAY_MESSAGES); i--) {
+        if (rows[i].at < now - DAY_MS) break;
+        remaining -= rows[i].text?.length ?? 0;
+        if (remaining < 0) break;
+        if (i < first) first = i;
+      }
+    }
+    this.data.messages = rows.filter((row, i) => active(row) || (row.at >= cutoff && i >= first));
   }
 
   pairing(): StoreData['pairing'] {
@@ -87,6 +102,7 @@ export class PhoneStore {
     const source = message.source;
     if (source?.taskId && source.taskStatus) {
       const related = this.data.messages.find(row => row.agent === message.agent && row.source?.taskId === source.taskId
+        && row.source.memberId === source.memberId
         && (row.source?.taskStatus === 'processing') !== (source.taskStatus === 'processing'));
       if (related?.source) {
         if (source.taskStatus === 'processing') source.taskStatus = related.source.taskStatus;

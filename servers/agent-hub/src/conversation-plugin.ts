@@ -4,6 +4,8 @@ import type { ConversationMode, Turn, RouteDecision, TextIntent } from './routin
 import type { HandleAgentPrompt } from './agent-control.js';
 
 interface ConversationPlugin {
+  searchHistory(records: Array<{at:number; window?:string; text:string; content:string}>, keyword:string, window?:string): string;
+  excerpt(text: string, limit: number): string;
   resolveGroupMention(mentions: unknown, members: readonly { id: string }[]):
     | { agentId: string }
     | { error: 'INVALID_MENTIONS' | 'MENTION_REQUIRED' | 'MULTIPLE_MENTIONS' | 'UNKNOWN_MEMBER' };
