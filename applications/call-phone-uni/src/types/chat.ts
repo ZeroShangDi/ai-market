@@ -69,7 +69,7 @@ export function originText(origin?: MessageOrigin): string {
   if (!origin) return '';
   if (origin.reason === 'acknowledgement') {
     if (!origin.taskStatus) return '已交接';
-    return { processing: '处理中', waiting: '待补充', completed: '已完成', failed: '处理失败', interrupted: '已中断' }[origin.taskStatus];
+    return { processing: '处理中', waiting: '待补充', completed: '已返回结果', failed: '处理失败', interrupted: '已中断' }[origin.taskStatus];
   }
   if (origin.target === 'agent') return '桌面 Agent';
   return '直连 LLM';

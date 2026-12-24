@@ -77,6 +77,9 @@ function formatRead(result) {
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
 function isRecap(turn) {
+  if (turn.history?.length && !turn.attachments?.length &&
+      /刚才|前面|上述|这几项|这两件/.test(turn.text) &&
+      /(?:只|仅)(?:需|要)?(?:总结|汇总|概括)/.test(turn.text)) return true;
   return turn.fromVoice && turn.history?.length &&
       /^(?:请|能不能|你)?(?:把)?(?:刚才|上次|前面|上一句|你刚才|我刚才)?(?:说的|那句话|的回答)?(?:再说一遍|重复一遍|说了什么|说了啥|是什么意思|解释一下|换个说法|说慢一点|说简单点)[啊呢吗吧？?。！!，, ]*$/.test(turn.text.trim());
 }
@@ -207,12 +210,16 @@ function historicalTasks(turn, live, directory) {
 }
 
 // Resolve explicit delegation phrases against the current directory, preferring longer names.
+const normalizeName = value => value.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
+function memberNames(directory) {
+  return directory.flatMap(item => [item.id, item.name].filter(Boolean)
+    .map(name => ({ item, name: normalizeName(name) })).filter(alias => alias.name));
+}
+
 function delegationLimit(text, directory) {
-  const normalize = value => value.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
-  const aliases = directory.flatMap(item => [item.id, item.name].filter(Boolean)
-    .map(name => ({ item, name: normalize(name) })).filter(alias => alias.name));
+  const aliases = memberNames(directory);
   const requested = new Set(), excluded = new Set();
-  const input = normalize(text);
+  const input = normalizeName(text);
   const verbs = /(不要|不用|别|禁止|不能|不必|不许|不得)?\s*(?:再|直接|去)?\s*(?:把(?:这个|这项|该)?任务\s*)?(?:让|安排给?|交给|委派给?|派给|调用|指派给?|请)\s*@?\s*/gu;
   for (const match of input.matchAll(verbs)) {
     let rest = input.slice(match.index + match[0].length);
@@ -241,7 +248,31 @@ function delegationLimit(text, directory) {
   return { allowed, reason, unavailable: requested.size > 1 || (requested.size === 1 && !target.ready) };
 }
 
+// A chat reply is neither a decision on a bound prompt nor a request to replay the operation.
+function pendingInteraction(turn) {
+  if (!turn.interactions?.size || turn.attachments?.length) return;
+  const text = normalizeName(turn.text).replace(/[。!,. ]+$/u, '');
+  const brief = /^(?:继续(?:执行|吧)?|同意|允许|确认|批准|拒绝|不同意|不允许|好的?|可以|是的?|行|否|取消|ok)$/u;
+  let pending = [...turn.interactions.values()].filter(item => turn.coordinator || item.agentId === turn.boundId);
+  if (!brief.test(text)) {
+    // Only consume a bare confirmation after the full name. A concrete new task remains independent.
+    const rest = text.replace(/^(?:请)?(?:让|安排|同意|允许|批准|拒绝)?\s*@?\s*/u, '');
+    const directory = turn.directory || [{id:turn.boundId, name:turn.binding?.name}];
+    const names = memberNames(directory).filter(({name})=> rest.startsWith(name));
+    const longest = Math.max(...names.map(row=>row.name.length));
+    const matches = names.filter(({name})=>name.length === longest &&
+      brief.test(rest.slice(name.length).replace(/^[ ,:]+/u, '')));
+    pending = pending.filter(row=>matches.some(({item})=>item.id === row.agentId));
+  }
+  if (!pending.length) return;
+  const place = pending.length > 1 ? '对应会话' : pending[0].origin === '@workgroup' ? '工作群' : '原私聊';
+  return { target:'direct', reason:'bound-prompt', reply:turn.fromVoice ? 'voice' : 'text',
+    needsTask:false, needsSearch:false, answer:'请在' + place + '的待办中答复。原任务仍在等待，未重复派发。' };
+}
+
 async function plan(turn, direct, mode, signal, onText) {
+  const reminder = pendingInteraction(turn);
+  if (reminder) return reminder;
   if (turn.broadcast && mode !== 'llm') {
     // Explicit @all targets every selected backend, even for greetings. Preserve read-only queries.
     const route = await routeMode('agent', turn, false);
@@ -294,7 +325,8 @@ async function plan(turn, direct, mode, signal, onText) {
       coordinatorSkill,
       restricted ? '仅 LLM 模式仅支持对话。被要求调度成员时说明需要切换到自动模式。' : '',
       '当前窗口与能力：' + JSON.stringify(turn.coordinator ? { name: '工作群 @总控', directory } : turn.binding || null),
-      '可查任务：' + JSON.stringify(index),
+      '可查任务共 ' + index.length + ' 项（包括已派发但未成功的任务，不含回查）。核对数量时只按对应任务算一次，不按回复条数计算：' + JSON.stringify(index),
+      index.length === 1 ? '当前范围只能核实一项任务。若用户询问两次执行或要求比较，先说明仅有一项记录；不能将历史查询或同一回执算作第二次。' : '',
       '当前附件数量：' + turn.attachments.length + '，附件由系统传递。' + (discuss ? '本轮禁止调用工具。' : ''),
       turn.fromVoice ? speechStyle : messageStyle
     ].join('\n') },
@@ -306,6 +338,8 @@ async function plan(turn, direct, mode, signal, onText) {
   const reply = streaming ? await direct.streamRequest(messages, available, onText, signal)
     : await direct.request(messages, available, signal);
   const base = { reply: turn.fromVoice ? 'voice' : 'text', needsTask: false, needsSearch: false };
+  const pendingAfterPlan = pendingInteraction(turn);
+  if (pendingAfterPlan) return pendingAfterPlan;
   const calls = reply.tool_calls ?? [];
   if (!Array.isArray(calls) || calls.length > 1) throw new Error('工具调用格式或数量无效');
   if (!calls.length) {
@@ -371,7 +405,7 @@ async function plan(turn, direct, mode, signal, onText) {
   }
   if (read && archived.has(args.taskId)) {
     const task = archived.get(args.taskId);
-    const answer = ['历史回执 · ' + task.status, task.title];
+    const answer = ['历史回执 · ' + task.status];
     if (task.state !== 'processing') answer.push(task.result);
     return { reply: base.reply, needsSearch:false, needsTask:false, target:'direct',
       reason:'fc-archive', answer:answer.join('\n') };
@@ -379,13 +413,17 @@ async function plan(turn, direct, mode, signal, onText) {
   if (read && turn.coordinator && !directory.find(item => item.id === args.agentId)?.ready)
     throw new Error('成员已离线，只能查看已有历史回执');
   async function report(raw, parent) {
+    // The delegation prompt and context can contain old results. Keep them out of the report.
+    const evidenceCall = fn.name === 'call_agent'
+      ? { ...call, function: { ...fn, arguments: JSON.stringify({ agentId:base.agentId }) } } : call;
     const fallback = fn.name === 'read_chat' ? '聊天记录未能整理，请稍后重试。' : raw;
     const timeout = AbortSignal.timeout(8000);
     try {
       const result = await direct.request([
         { role: 'system', content: summaryPrompt + (base.agentId ? '\n本次实际调用成员 ID 为 ' + base.agentId + '。不得虚构中转或其他执行方。' : '') + (turn.fromVoice ? speechStyle : '') },
-        ...messages.slice(1),
-        { role: 'assistant', content: null, tool_calls: [call] },
+        // Shared history resolves intent during planning. The selected tool supplies the evidence.
+        messages.at(-1),
+        { role: 'assistant', content: null, tool_calls: [evidenceCall] },
         { role: 'tool', tool_call_id: call.id, content: excerpt(raw, 16000) }
       ], undefined, parent ? AbortSignal.any([parent, timeout]) : timeout);
       if (!result.tool_calls?.length && result.content?.trim()) return cleanAnswer(result.content, fallback);
@@ -400,6 +438,10 @@ async function plan(turn, direct, mode, signal, onText) {
 async function run({ turn, liveCall = false, route, direct, agent, notify, onAccepted, onPrompt, onText, signal, mode = 'auto' }) {
   mode = normalizeMode(mode, direct?.name !== 'unconfigured');
   // Enforce the configured mode again at execution, including legacy callers without a router.
+  if (route?.reason === 'bound-prompt') {
+    await onAccepted?.();
+    return { text:route.answer, target:'direct', backend:'router' };
+  }
   if (mode === 'agent') route = { ...await routeMode(mode, turn, false), notification: route?.notification };
   if (mode === 'llm' && route?.target !== 'direct') throw new Error('仅 LLM 模式不支持此请求，请切换模式');
   if (route?.target === 'read') {
@@ -407,7 +449,8 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       const task = route.taskId ? turn.tasks.get(route.taskId)
         : turn.tasks.size === 1 ? turn.tasks.values().next().value : null;
       await onAccepted?.();
-      const text = task ? [task.title, task.status, task.result].filter(Boolean).join('\n')
+      // The task title can contain a private delegation prompt. Only expose the requested outcome.
+      const text = task ? task.result || task.status
         : route.taskId ? '这项任务已不在当前列表中，请回查聊天记录。' : '有多个任务，请说明要查询哪一项。';
       return { text, backend: agent?.name || 'router', target: 'agent' };
     }
@@ -429,7 +472,7 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       return Promise.resolve(route.notification);
     };
     let raw;
-    const task = { title: (route.delegation?.prompt || turn.text).slice(0, 180), status: '提交中' };
+    const task = { title: (turn.text || '附件任务').slice(0, 180), status: '提交中' };
     if ((route.reason === 'fc-call' || turn.broadcast) && turn.tasks && turn.taskId) {
       if (turn.tasks.has(turn.taskId)) throw new Error('任务已提交，请查询原任务');
       if (turn.tasks.size >= 16) {
@@ -453,9 +496,15 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
         onAccepted: async () => { task.status = '已受理，等待结果'; await onAccepted?.(); },
         onPrompt: onPrompt && (async (...args) => {
           task.status = '等待人工确认';
-          const answer = await onPrompt(...args);
-          task.status = '等待结果';
-          return answer;
+          const member = route.agentId || turn.boundId;
+          if (turn.taskId && member) turn.interactions?.set(turn.taskId, { agentId:member, origin:turn.origin });
+          try {
+            const answer = await onPrompt(...args);
+            task.status = '等待结果';
+            return answer;
+          } finally {
+            if (turn.taskId && member) turn.interactions?.delete(turn.taskId);
+          }
         }), signal
       });
     } catch (error) {

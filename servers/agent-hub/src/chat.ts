@@ -33,7 +33,7 @@ export class ChatService {
         text: m.text, at: m.at, window: m.agent, role: m.direction === 'in' ? 'user' as const : 'assistant' as const,
         content: JSON.stringify({ at: m.at, window: m.agent, mentions: m.mentions,
           sender: m.direction === 'in' ? '用户' : m.source?.memberId || (m.source?.target === 'agent' ? m.agent : '总控'),
-          task: m.source?.taskId, status: m.source?.taskStatus, text: m.text })
+          reason: m.source?.reason, task: m.source?.taskId, status: m.source?.taskStatus, text: m.text })
       }));
     const rows = [...(records || []), ...this.recent.filter(m => !records || m.voice)]
       .filter(m => m.at >= cutoff).sort((a,b) => a.at - b.at);
@@ -48,6 +48,7 @@ export class ChatService {
     return { history, chatRecords: prior, searchChat: records && ((keyword: string, window?: string) =>
       loadConversationPlugin().searchHistory(records, keyword, window)) };
   }
+  private readonly interactions = new Map<string, { agentId: string; origin: string }>();
   private readonly ledgers = new WeakMap<import('./agents.js').AgentEntry, Map<string, Map<string, unknown>>>();
   private taskIndex() {
     const index = [];
@@ -67,7 +68,7 @@ export class ChatService {
     let tasks = windows.get(origin);
     if (!tasks) windows.set(origin, tasks = new Map());
     return {
-      tasks, taskId, origin, boundId: entry.id,
+      tasks, taskId, origin, boundId: entry.id, interactions: this.interactions,
       binding: { name: entry.name, provider: entry.controllerProvider || entry.agent?.name || '',
         workspace: entry.workspace, execute: !!entry.agent, read: !!entry.agent?.read },
       history: [] as CallHistory
@@ -337,7 +338,7 @@ export class ChatService {
         });
         this.remember(entry, turn.text, result.text, message.id);
         const source: ReplySource = { ...(result.target === 'agent' ? member : {}), target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
-        if (broadcast || handedOff || route?.reason === 'fc-call') Object.assign(source, { taskId, taskStatus: result.waiting ? 'waiting' : 'completed' });
+        if ((broadcast && result.target === 'agent') || handedOff || route?.reason === 'fc-call') Object.assign(source, { taskId, taskStatus: result.waiting ? 'waiting' : 'completed' });
         if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, origin);
         else await this.reply(result.text, source, origin);
         if (result.target === 'agent' && route?.target !== 'read') {

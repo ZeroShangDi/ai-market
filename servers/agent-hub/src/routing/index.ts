@@ -9,6 +9,9 @@ export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 
 export interface Turn {
   tasks?: Map<string, unknown>;
+  interactions?: Map<string, { agentId: string; origin: string }>;
+  boundId?: string;
+  origin?: string;
   taskId?: string;
   broadcast?: boolean;
   coordinator?: boolean;

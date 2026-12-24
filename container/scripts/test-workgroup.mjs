@@ -15,7 +15,11 @@ test('paired phone and desktop share the workgroup, route once and keep private 
   let archivedId, archivedAgent = 'a';
   const entries = ['a','b'].map(id => ({
     id, name: '同名', icon: '', state: 'ready',
-    agent: { name: 'cmb', reply: async text => { calls.push([id,text]);
+    agent: { name: 'cmb', reply: async (text, files, meta) => { calls.push([id,text]);
+      if (text === '测试审批') {
+        const answer = await meta.onPrompt({ kind:'approval',id:'fixture',title:'无操作确认',reason:'仅供测试' },meta.signal);
+        return answer.decision === 'decline' ? '已拒绝，未执行' : '异常允许';
+      }
       if (text === '查目录') {
         for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.source?.reason==='acknowledgement');i++) await delay(10);
       }
@@ -33,7 +37,7 @@ test('paired phone and desktop share the workgroup, route once and keep private 
         return { tool_calls:[{ id:'find', type:'function', function:{name:'query_agent',
           arguments:JSON.stringify({agentId:archivedAgent,taskId:archivedId,query:'status'})} }] };
       }
-      if (['查目录','查长报告'].includes(last.content) && tools && !tools[0].function.parameters.properties.agentId) return { tool_calls: [{
+      if (['查目录','查长报告','测试审批'].includes(last.content) && tools && !tools[0].function.parameters.properties.agentId) return { tool_calls: [{
         id:'c', type:'function', function:{ name:'call_agent', arguments: JSON.stringify({ message:last.content }) }
       }] };
       return { content:'总控回答' };
@@ -117,6 +121,21 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     const record = contexts.at(-1).find(row => row.role==='assistant' && row.content.includes('开头'));
     assert.ok(JSON.parse(record.content).text.endsWith('请提供项目名？'));
     fresh.stop();
+    await request('desktop/messages',{...group,text:'测试审批',clientId:'fixture-prompt'});
+    for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.type==='approval');i++) await delay(25);
+    const approval = server.messagesAfter(0).find(m=>m.type==='approval');
+    assert.equal(approval.agent,'@workgroup');
+    await request('messages',{...group,mentions:['@coordinator'],text:'继续',clientId:'fixture-continue'},token);
+    for (let i=0;i<100 && !server.messagesAfter(approval.seq).some(m=>m.source?.reason==='bound-prompt');i++) await delay(25);
+    assert.ok(server.messagesAfter(approval.seq).some(m=>m.source?.reason==='bound-prompt'));
+    await request('desktop/messages',{...group,mentions:['@coordinator'],text:'让 b 继续',clientId:'fixture-named'});
+    for (let i=0;i<100 && server.messagesAfter(approval.seq).filter(m=>m.source?.reason==='bound-prompt').length<2;i++) await delay(25);
+    assert.equal(server.messagesAfter(approval.seq).filter(m=>m.source?.reason==='bound-prompt').length,2);
+    assert.equal(approval.status,'pending');
+    await request('desktop/approvals/decision',{agent:'@workgroup',id:approval.approvalId,decision:'deny'});
+    for (let i=0;i<100 && !server.messagesAfter(approval.seq).some(m=>m.text==='已拒绝，未执行');i++) await delay(25);
+    assert.ok(server.messagesAfter(approval.seq).some(m=>m.text==='已拒绝，未执行' && m.source.memberId==='b'));
+    assert.equal(calls.length,5);
   } finally {
     chat.stop();
     await client.stop();

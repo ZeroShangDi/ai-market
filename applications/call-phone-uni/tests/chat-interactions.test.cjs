@@ -19,7 +19,7 @@ const { reconcileInteractions, questionSummary, questionTitle } = load('modules/
 test('新旧回执和并发任务不串状态', () => {
   const messages = ['a', 'b', 'c'].map(taskId => ({ origin: { taskId, reason: 'acknowledgement', taskStatus: 'processing' } }));
   reconcileInteractions(messages, [{ source: { taskId: 'b', taskStatus: 'failed' } }, { source: { taskId: 'a', taskStatus: 'completed' } }]);
-  assert.deepEqual(messages.map(m => originText(m.origin)), ['已完成', '处理失败', '处理中']);
+  assert.deepEqual(messages.map(m => originText(m.origin)), ['已返回结果', '处理失败', '处理中']);
   assert.equal(originText({ reason: 'acknowledgement' }), '已交接');
 });
 

@@ -433,3 +433,169 @@ test('failed history summarization never posts raw neighboring records to the ch
   assert.match(result.text,/未能整理/);
   assert.doesNotMatch(result.text,/1234|邻近/);
 });
+
+test('planner uses shared context but a single execution report cannot borrow unrelated results', async () => {
+  const history = [{role:'assistant',content:'上次清点共17份，文件未修改'}];
+  let report;
+  const {result} = await run('运行检查',async (rows,tools) => {
+    if (tools) {
+      assert.ok(rows.some(row=>row.content===history[0].content));
+      return {tool_calls:[call('call_agent',{prompt:'按此前清点17份的背景运行检查',context:history[0].content})]};
+    }
+    report = rows;
+    return {content:'缺少配置，检查未运行。'};
+  },{name:'dev',reply:async()=> '缺少配置，检查未运行。'}, {history});
+  assert.equal(result.text,'缺少配置，检查未运行。');
+  assert.deepEqual(report.map(row=>row.role),['system','user','assistant','tool']);
+  assert.equal(report[1].content,'运行检查');
+  assert.doesNotMatch(JSON.stringify(report),/17份|文件未修改/);
+  assert.equal(report.at(-1).content,'缺少配置，检查未运行。');
+});
+
+test('summary-only follow-up uses both recent results without calling a member again', async () => {
+  const history = ['清点结束，缺两份','回归未执行，缺配置'].map(content=>({role:'assistant',content}));
+  const {result} = await run('刚才这两件事都办好了吗？只总结。', async (rows,tools) => {
+    assert.equal(tools,undefined);
+    assert.deepEqual(rows.slice(1,-1),history);
+    return {content:'清点已完成，回归未执行。'};
+  },undefined,{history});
+  assert.equal(result.target,'direct');
+});
+
+test('group status remains available during broadcast without echoing prompts or dispatching again', {timeout:5000}, async () => {
+  const sent = [], calls = [], release = Promise.withResolvers(), accepted = Promise.withResolvers();
+  const chat = new ChatService(new AgentRegistry(['fast','slow'].map(id => ({
+    id, name:id, state:'ready',
+    dialogue:{name:'llm',request:async rows=>({tool_calls:[call('query_agent',{
+      agentId:rows.at(-1).content,query:'status',taskId:'batch:'+rows.at(-1).content
+    })]})},
+    agent:{name:id,reply:async (_,files,meta)=>{
+      calls.push(id);
+      await meta.onAccepted();
+      if (id==='slow') { accepted.resolve(); await release.promise; }
+      return id+' 已核对';
+    }}
+  }))));
+  const first = Promise.withResolvers();
+  chat.attach({send:async (text,files,source)=>{
+    sent.push({text,source});
+    if (source.memberId==='fast' && source.taskStatus==='completed') first.resolve();
+  }});
+  const group = {agent:'@workgroup',direction:'in'};
+  const pending = chat.handle({...group,id:'batch',mentions:['@all'],recipients:['fast','slow'],text:'逐项核对详细清单'});
+  const query = id=>chat.handle({...group,id:'q-'+id,mentions:['@coordinator'],text:id});
+  try {
+    await Promise.all([first.promise,accepted.promise]);
+    await query('slow');
+    assert.equal(sent.at(-1).text,'已受理，等待结果');
+    assert.equal(sent.at(-1).source.memberId,'slow');
+    await query('fast');
+    assert.equal(sent.at(-1).text,'fast 已核对');
+  } finally {
+    release.resolve();
+    await pending;
+    chat.stop();
+  }
+  assert.deepEqual(calls.sort(),['fast','slow']);
+  assert.equal(sent.at(-1).text,'slow 已核对');
+  assert.equal(sent.at(-1).source.taskId,'batch:slow');
+});
+
+test('coordinator can distinguish one execution from multiple reads of its result', async () => {
+  const chat = new ChatService(new AgentRegistry([]));
+  const records = ['acknowledgement','fc-call','fc-query','fc-archive','fc-chat'].map((reason,i)=>({
+    id:String(i),seq:i+1,at:Date.now(),direction:'out',text:'清点共37份',agent:'@workgroup',
+    source:{reason,target:'agent',memberId:'codex',taskId:i<2?'one':undefined}
+  }));
+  chat.attach({chatRecords:async()=>records});
+  const {history,searchChat} = await chat.transcript();
+  const rows = history.map(row=>JSON.parse(row.content));
+  assert.deepEqual(rows.map(row=>row.reason),records.map(row=>row.source.reason));
+  assert.equal(rows.filter(row=>row.reason==='fc-call').length,1);
+  assert.match(searchChat('清点'),/fc-query/);
+  assert.match(searchChat('fc-query'),/未找到/);
+});
+
+test('brief replies during a native group prompt never dispatch or substitute for its bound decision', async () => {
+  for (const kind of ['approval','question']) {
+    const open = Promise.withResolvers(), decision = Promise.withResolvers();
+    const sent = [], calls = [], answers = [];
+    const chat = new ChatService(new AgentRegistry([{id:'dev', name:'Dev', state:'ready',
+      dialogue:{name:'llm',request:async (_,tools)=>tools
+        ? {tool_calls:[call('call_agent',{agentId:'dev',prompt:'继续上一项检查'})]} : {content:'检查结束'}},
+      agent:{name:'dev',reply:async (text,files,meta)=>{
+        calls.push(text);
+        if (calls.length === 1) answers.push(await meta.onPrompt({kind,title:'测试',id:'p'},new AbortController().signal));
+        return '检查结束';
+      }}
+    }]));
+    chat.attach({send:async (text,files,source)=>sent.push({text,source}),
+      requestPrompt:async()=>{open.resolve();return decision.promise;}});
+    let seq=0;
+    const send = text=>chat.handle({agent:'@workgroup',id:String(++seq),direction:'in',mentions:['@coordinator'],text});
+    const pending = send('安排 Dev 运行检查');
+    try {
+      await open.promise;
+      for (const text of ['继续','同意','好的。','拒绝']) {
+        await send(text);
+        assert.equal(calls.length,1);
+        assert.match(sent.at(-1).text,/待办/);
+        assert.equal(sent.at(-1).source.target,'direct');
+        assert.equal(answers.length,0);
+      }
+      await send('安排 Dev 进行独立的只读检查');
+      assert.equal(calls.length,2);
+      assert.equal(answers.length,0);
+    } finally {
+      decision.resolve(kind==='approval'?{decision:'decline'}:{answers:{q:['否']}});
+      await pending;
+    }
+    assert.deepEqual(answers,[kind==='approval'?{decision:'decline'}:{answers:{q:['否']}}]);
+    if (kind === 'question') {
+      await send('继续');
+      assert.equal(calls.length,3);
+    }
+    chat.stop();
+  }
+});
+
+test('named follow-up respects the member with an open prompt and leaves other members available', async () => {
+  const open = Promise.withResolvers(), answer = Promise.withResolvers();
+  const calls = [], sent = [];
+  const chat = new ChatService(new AgentRegistry(['codex','codex-cli'].map(id=>({
+    id, name:id==='codex'?'Codex':'Codex CLI', state:'ready',
+    dialogue:{name:'llm',request:async (rows,tools)=>{
+      if (!tools) return {content:'检查结束'};
+      const text = rows.at(-1).content;
+      const agentId = text.includes('CLI')?'codex-cli':'codex';
+      return {tool_calls:[text.includes('进度')?call('query_agent',{query:'status',agentId}):
+        call('call_agent',{agentId,prompt:'按已明确的要求检查'})]};
+    }},
+    agent:{name:id,reply:async (text,files,meta)=>{
+      calls.push(id);
+      if (calls.length===1) await meta.onPrompt({id:'p',kind:'approval',title:'检查'},new AbortController().signal);
+      return '结束';
+    }}
+  }))));
+  chat.attach({send:async (text,files,source)=>sent.push({text,source}),
+    requestPrompt:async()=>{open.resolve();return answer.promise;}});
+  let seq = 0;
+  const ask = text=>chat.handle({id:String(++seq),text,agent:'@workgroup',mentions:['@coordinator'],direction:'in'});
+  const work = ask('让 Codex 检查目录');
+  try {
+    await open.promise;
+    await ask('Codex 进度');
+    assert.match(sent.at(-1).text,/等待人工确认/);
+    await ask('让 Codex CLI 继续');
+    assert.deepEqual(calls,['codex','codex-cli']);
+    for (const text of ['让 Codex 继续','请让 Codex 继续执行。','Codex，继续吧','同意 Codex 继续']) {
+      await ask(text);
+      assert.deepEqual(calls,['codex','codex-cli']);
+      assert.match(sent.at(-1).text,/待办/);
+    }
+  } finally {
+    answer.resolve({decision:'decline'});
+    await work;
+    chat.stop();
+  }
+});
