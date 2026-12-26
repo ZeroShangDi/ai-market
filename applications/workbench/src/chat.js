@@ -341,7 +341,6 @@
       const signature = JSON.stringify([text, routing, items.map(item => item.id)]);
       if (retries.get(target)?.signature !== signature) retries.set(target, { signature, clientId: crypto.randomUUID() });
       await api.chatSend({ agent: target, ...routing, text, type, clientId: retries.get(target).clientId, ...(items.length ? { attachments } : {}) });
-      if (target === GROUP) mention = '';
       discard(target);
       if (drafts.get(target) === draft) drafts.delete(target);
       const current = root?.querySelector('.chat-input');
@@ -361,7 +360,6 @@
     const attachment = await uploadFile(file);
     requireSend(target);
     await api.chatSend({ agent: target, ...routing, text: '', type: 'audio', clientId: crypto.randomUUID(), attachments: [attachment], duration });
-    if (target === GROUP && routing.mentions?.[0] === mention) mention = '';
     await tick();
   }
   async function startRecording() {

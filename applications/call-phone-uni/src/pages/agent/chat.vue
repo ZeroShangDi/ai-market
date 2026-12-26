@@ -663,7 +663,6 @@ async function sendText() {
         type: selected?.type || 'text', attachments: uploaded ? [uploaded] : []
       }], id => fileUrl(binding, id)));
       draft.value = '';
-      mention.value = '';
       clearAttachment();
       activityTimer = setTimeout(() => void refreshStatus(), 400);
       peer.value.status = bindingConnection(binding);
@@ -975,7 +974,6 @@ async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
     local.src = fileUrl(binding, attachment.id);
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const result = await sendMessage(binding, '', clientId, { mentions: destination ? [destination] : [], attachments: [attachment], type: 'audio', duration });
-    if (mention.value === destination) mention.value = '';
     local.id = result.id;
     activityTimer = setTimeout(() => void refreshStatus(), 400);
     updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
