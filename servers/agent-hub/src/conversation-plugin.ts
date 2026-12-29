@@ -22,7 +22,7 @@ interface ConversationPlugin {
   routeMode(mode: ConversationMode, turn: Turn, hasLlm: boolean, automatic: () => Promise<RouteDecision>): Promise<RouteDecision>;
   run(input: {
     liveCall?: boolean;
-    turn: { history?: import('./dialogue.js').CallHistory; text: string; fromVoice: boolean; attachments: DialogueAttachment[] };
+    turn: { availableFiles?: Turn['availableFiles']; collectOutputs?: Turn['collectOutputs']; history?: import('./dialogue.js').CallHistory; text: string; fromVoice: boolean; attachments: DialogueAttachment[] };
     route: RouteDecision | null;
     mode?: ConversationMode;
     direct: DialogueBackend;
@@ -31,8 +31,8 @@ interface ConversationPlugin {
     signal?: AbortSignal;
     onAccepted?: () => Promise<void>;
     onPrompt?: HandleAgentPrompt;
-    notify?: (text: string) => Promise<void>;
-  }): Promise<{ waiting?: boolean; text: string; backend: string; target: 'direct' | 'agent' }>;
+    notify?: (text: string, reason?: string) => Promise<void>;
+  }): Promise<{ failed?: boolean; waiting?: boolean; text: string; backend: string; target: 'direct' | 'agent' }>;
 }
 
 /** Load the managed policy package without adding capability-specific branches to transports. */

@@ -51,7 +51,8 @@ test('explicit backend failures never execute the other backend or replay the tu
     const s = setup(mode, true, true); await s.send('你好');
     assert.equal(s.calls.direct, mode === 'llm' ? 1 : 0);
     assert.equal(s.calls.agent, mode === 'agent' ? 1 : 0);
-    assert.match(s.sent.at(-1).text, /unavailable/);
+    assert.match(s.sent.at(-1).text, /没能接通|无法确认执行结果/);
+    assert.doesNotMatch(s.sent.at(-1).text, /unavailable/);
   }
 });
 

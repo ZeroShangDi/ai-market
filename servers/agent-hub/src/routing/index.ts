@@ -7,7 +7,21 @@ export type ConversationMode = 'auto' | 'llm' | 'agent';
 
 export type TurnKind = 'text' | 'image' | 'video' | 'file' | 'voice';
 
+export interface Environment {
+  id: string;
+  name: string;
+  provider: string;
+  workspace?: string;
+  ready: boolean;
+  execute: boolean;
+  read: boolean;
+  stop: boolean;
+  taskSessions: boolean;
+}
+
 export interface Turn {
+  availableFiles?: (raw: string) => string[];
+  collectOutputs?: (raw: string) => void;
   tasks?: Map<string, unknown>;
   interactions?: Map<string, { agentId: string; origin: string }>;
   boundId?: string;
@@ -15,9 +29,10 @@ export interface Turn {
   taskId?: string;
   broadcast?: boolean;
   coordinator?: boolean;
-  directory?: Array<{ id: string; name: string; ready: boolean; execute: boolean; read: boolean }>;
+  directory?: Environment[];
+  refreshIndex?: () => Turn["index"];
   index?: Array<{ id: string; agentId: string; origin: string; title: string; status: string }>;
-  binding?: { name: string; provider: string; workspace?: string; execute: boolean; read: boolean };
+  binding?: Environment;
   history?: import('../dialogue.js').CallHistory;
   kind: TurnKind;
   text: string;
@@ -40,6 +55,8 @@ export interface TextIntentRouter {
 export interface RouteDecision extends TextIntent {
   agentId?: string;
   taskId?: string;
+  sessionMode?: 'new' | 'continue';
+  parentTask?: string;
   answer?: string;
   delegation?: { prompt?: string; context?: string };
   report?: (raw: string, signal?: AbortSignal) => Promise<string>;

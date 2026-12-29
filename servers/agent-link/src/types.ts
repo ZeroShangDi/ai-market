@@ -51,6 +51,7 @@ export interface Attachment {
 
 /** 宿主回复经过的路由；仅助手消息携带，供手机区分直连 LLM 与桌面 Agent。 */
 export interface ReplySource {
+  taskTitle?: string;
   memberId?: string;
   taskId?: string;
   taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted';

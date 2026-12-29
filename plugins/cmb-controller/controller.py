@@ -502,13 +502,18 @@ def create_server(desktop, token):
                             raise ValueError('此会话不属于所选 Claude 入口')
                         if action == 'send' and body.get('attachments'):
                             identifiers = body.pop('attachments')
-                            if provider == 'deepseek':
-                                # DS supports native images only. Resolve ordinary files in this session's private upload storage.
-                                rows = uploads.store.resolve(uploads.scope(provider, request['sid']), identifiers)
+                            if provider == 'deepseek' or (provider == 'claude' and surface == 'cli'):
+                                # These local sessions receive images natively. Keep document locations
+                                # scoped to the verified session and out of JSON chat envelopes.
+                                scope = uploads.scope(provider, request['sid'])
+                                rows = uploads.store.resolve(scope, identifiers)
                                 identifiers = [row['id'] for row in rows if row.get('image')]
-                                references = [{'name': row['name'], 'path': row['localPath']} for row in rows if not row.get('image')]
-                                if references:
-                                    body['text'] = body.get('text', '') + '\n附件（本次会话本地文件）：' + json.dumps(references, ensure_ascii=False)
+                                documents = [row for row in rows if not row.get('image')]
+                                if documents:
+                                    paths = [str(Path(row['localPath'])) for row in documents]
+                                    if any('\n' in value or '\r' in value for value in paths):
+                                        raise ValueError('附件路径无效')
+                                    body['text'] = body.get('text', '') + '\n\n附件：\n' + '\n'.join(paths)
                             images, files = uploads.resolve(provider, request['sid'], identifiers) if identifiers else ([], [])
                             body['resolvedImages'] = images
                             if files:

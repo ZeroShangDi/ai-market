@@ -13,6 +13,12 @@ export interface ChatTurn {
 export type ModelMessage = ChatTurn | { role: 'tool'; content: string; tool_call_id: string }
   | { role: 'assistant'; content: string | null; tool_calls: unknown[] };
 export interface ModelReply { content?: string | null; tool_calls?: unknown[] }
+export class ModelRequestError extends Error {
+  constructor(readonly status: number) {
+    super(`llm ${status}`);
+  }
+}
+
 export class LlmClient {
   private readonly url: string;
   private readonly apiKey: string;
@@ -44,7 +50,7 @@ export class LlmClient {
       body: JSON.stringify({ model: this.model, messages, tools, max_tokens: 800, stream: true, ...this.providerOptions() }),
       signal: requestSignal
     });
-    if (!response.ok || !response.body) throw new Error(`llm ${response.status}`);
+    if (!response.ok || !response.body) throw new ModelRequestError(response.status);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let pending = '', answer = '', finished = false;
@@ -108,7 +114,10 @@ export class LlmClient {
         body: JSON.stringify({ model: this.model, messages, tools, max_tokens: 800, stream: false, ...this.providerOptions() }),
         signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
       });
-      if (!response.ok) throw new Error(`llm ${response.status}: ${(await response.text()).slice(0, 300)}`);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new ModelRequestError(response.status);
+      }
       // A successful backend response confirms acceptance; routing/classification never supplies this hook.
       try { await onAccepted?.(); } catch { /* Delivery receipt failures cannot replay a model request. */ }
       const body = await response.json() as { choices?: { finish_reason?: string; message?: ModelReply }[] };

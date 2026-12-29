@@ -338,7 +338,16 @@ function createTray() {
   tray.on('double-click', createWindow);
 }
 
+// One owner per Electron profile, including its tray, controller and service ports.
+const ownsProfile = app.requestSingleInstanceLock();
+if (!ownsProfile) app.quit();
+app.on('second-instance', () => {
+  if (window?.isMinimized()) window.restore();
+  if (app.isReady()) createWindow();
+});
+
 app.whenReady().then(async () => {
+  if (!ownsProfile) return;
   // Electron caches the macOS keychain service on first use. Initialize it
   // under the original package identity before changing the display name.
   if (process.platform === 'darwin') safeStorage.isEncryptionAvailable();
@@ -562,7 +571,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  if (ownsProfile && BrowserWindow.getAllWindows().length === 0) createWindow();
 });
 
 app.on('window-all-closed', () => {

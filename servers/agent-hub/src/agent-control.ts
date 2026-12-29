@@ -88,11 +88,13 @@ export function waitForReply(control: AgentControl, sessionId: string, baseline 
 async function waitForView(control: AgentControl, sessionId: string, baseline?: string, signal?: AbortSignal, onPrompt?: HandleAgentPrompt, timeoutMs = 30000, before?: SessionView): Promise<SessionView> {
   const existing = new Set(before?.tasks?.map(task => task.id));
   // The native user row identifies the submitted request across automatic child turns.
-  let waitingTurn: string | undefined;
+  let waitingForChild = false;
+  let provisionalReply: string | undefined;
   let owner: string | undefined;
   let followDeadline = 0;
   let deadline = Date.now() + timeoutMs;
   let failedReads = 0;
+  let failedTurn: string | undefined;
   let pending: { id: string; cancel: AbortController; error?: unknown } | undefined;
   try {
     for (;;) {
@@ -141,19 +143,31 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
         if (view.busy) deadline = Date.now() + timeoutMs;
         if (Date.now() >= deadline) throw new AgentControlError('会话仍在加载，尚未提交消息', 'SESSION_NOT_READY');
       } else if (view.answer.fingerprint !== baseline) {
-        if (view.answer.failed) throw new AgentControlError('Agent 本轮执行未完成');
+        // The bridge can briefly report interruption before the final snapshot arrives.
+        // Re-read only the same turn. Never resend or accept a later turn as its result.
+        if (failedTurn !== undefined && failedTurn !== view.answer.fingerprint)
+          throw new AgentControlError('原执行回合结果待核实', 'OUTCOME_UNKNOWN');
+        if (view.answer.failed) {
+          if (failedTurn !== undefined) throw new AgentControlError('Agent 本轮执行未完成');
+          failedTurn = view.answer.fingerprint;
+          await delay(800, undefined, { signal });
+          continue;
+        }
         const running = view.tasks?.some(task => !existing.has(task.id) && task.status === 'running');
-        if (running || waitingTurn !== undefined) {
+        if (running || waitingForChild) {
           const user = view.messages.filter(row => row.role === 'user').at(-1)?.id;
-          if (waitingTurn === undefined) {
-            waitingTurn = view.answer.fingerprint;
+          if (!waitingForChild) {
+            waitingForChild = true;
             owner = user;
             followDeadline = Date.now() + 30 * 60 * 1000;
           }
           if ((owner && owner !== user) || Date.now() > followDeadline) {
             throw new AgentControlError('后台任务的最终结果待核实，请查看原会话', 'OUTCOME_UNKNOWN');
           }
-          if (!view.tasks || running || view.busy || view.answer.fingerprint === waitingTurn) {
+          // A running tool may finish inside the same native turn. Only a completed
+          // interim reply requires a different follow-up fingerprint.
+          if (running && view.answer.complete) provisionalReply = view.answer.fingerprint;
+          if (!view.tasks || running || view.busy || view.answer.fingerprint === provisionalReply) {
             await delay(800, undefined, { signal });
             continue;
           }

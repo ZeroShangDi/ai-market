@@ -102,7 +102,7 @@ export class PhoneStore {
     const source = message.source;
     if (source?.taskId && source.taskStatus) {
       const related = this.data.messages.find(row => row.agent === message.agent && row.source?.taskId === source.taskId
-        && row.source.memberId === source.memberId
+        && row.source.taskStatus !== undefined && row.source.memberId === source.memberId
         && (row.source?.taskStatus === 'processing') !== (source.taskStatus === 'processing'));
       if (related?.source) {
         if (source.taskStatus === 'processing') source.taskStatus = related.source.taskStatus;

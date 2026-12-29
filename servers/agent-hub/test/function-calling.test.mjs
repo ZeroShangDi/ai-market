@@ -132,12 +132,12 @@ test('follow-up retains verbatim request and separates context from bound target
       assert.match(rows.at(-2).content, /工作目录/);
       return { tool_calls: [call('call_agent', { message: '看下', prompt: '检查目录', context: '执行方自身环境' })] };
     } },
-    agent: { name: 'cmb', reply: async text => { sent.push([id, JSON.parse(text.split('\n')[1])]); return '目录为空'; } }
+    agent: { name: 'cmb', reply: async text => { sent.push([id, text]); return '目录为空'; } }
   }))));
   chat.attach({ send: async () => {} });
   await chat.handle({ id:'1', direction:'in', text:'你的工作环境', agent:'a' });
   await chat.handle({ id:'2', direction:'in', text:'看下', agent:'b' });
-  assert.deepEqual(sent, [['b', { message:'看下', prompt:'检查目录', context:'执行方自身环境' }]]);
+  assert.deepEqual(sent, [['b', '检查目录\n\n执行方自身环境']]);
 });
 
 test('rejects non-text or oversized delegation details', async () => {
@@ -204,15 +204,14 @@ test('a different native user turn cannot supply a previous asynchronous result'
   assert.equal(reads,2);
 });
 
-test('short confirmation uses original text with concrete delegation and passes clarification through', async () => {
+test('short confirmation sends a self-contained plain-text delegation and passes clarification through', async () => {
   let sends = 0;
   const { result } = await run('需要。', async (_, tools) => {
     assert.ok(tools);
     return { tool_calls:[call('call_agent',{prompt:'查找项目的最新会话',context:'项目名已给出'})] };
   }, { name:'cmb', reply:async text => {
     sends++;
-    assert.equal(JSON.parse(text.split('\n')[1]).message,'需要。');
-    assert.match(text,/无需重复询问/);
+    assert.equal(text,'查找项目的最新会话\n\n项目名已给出');
     return '请提供项目名？';
   }});
   assert.equal(sends,1);
@@ -487,7 +486,7 @@ test('group status remains available during broadcast without echoing prompts or
   try {
     await Promise.all([first.promise,accepted.promise]);
     await query('slow');
-    assert.equal(sent.at(-1).text,'已受理，等待结果');
+    assert.equal(sent.at(-1).text,'对方已经接手，还没发回结果。');
     assert.equal(sent.at(-1).source.memberId,'slow');
     await query('fast');
     assert.equal(sent.at(-1).text,'fast 已核对');
@@ -598,4 +597,664 @@ test('named follow-up respects the member with an open prompt and leaves other m
     await work;
     chat.stop();
   }
+});
+
+test('auto uses one shared assistant with mutually exclusive scope instructions', async () => {
+  for (const coordinator of [true, false]) {
+    for (const fromVoice of [true, false]) {
+      let system;
+      await run('你好', async messages => {
+        system = messages[0].content;
+        return { content: '你好' };
+      }, undefined, { coordinator, fromVoice });
+      assert.match(system, /统一助理/);
+      assert.equal(system.includes('## 总控选环境'), coordinator);
+      assert.equal(system.includes('## 分控绑定'), !coordinator);
+    }
+  }
+});
+
+test('work overview counts distinct workers and limits task evidence to the selected scope', async () => {
+  const directory = ['a','b','c'].map(id=>({id,name:id,ready:id!=='c',execute:true}));
+  const index = ['a','a','b','outside'].map((agentId,i)=>({id:String(i),agentId,finished:i===2,result:'detail'+i}));
+  let evidence;
+  const inspect = (args,extra={}) => run('查询工作情况',async(rows,tools)=>{
+    if (tools) return {tool_calls:[call('inspect_work',args)]};
+    evidence=JSON.parse(rows.at(-1).content);
+    return {content:'查询完成'};
+  },null,{coordinator:true,directory,index,...extra});
+  await inspect({});
+  assert.deepEqual([evidence.online,evidence.busy,evidence.activeTasks,evidence.retainedTasks],[2,1,2,3]);
+  assert.equal(evidence.recent.at(-1).summary,'detail2');
+  assert.deepEqual([evidence.idle, evidence.offline], [1, 1]);
+  assert.deepEqual(evidence.members.filter(m => m.busy).map(m => m.id), ['a']);
+  await inspect({ taskId: '2' });
+  assert.deepEqual([evidence.busy, evidence.idle, evidence.activeTasks], [1, 1, 0]);
+  await assert.rejects(inspect({taskId:'3'}),/未找到/);
+  await assert.rejects(inspect({agentId:'b'},{coordinator:false,binding:directory[0],boundId:'a'}),/范围/);
+  await assert.rejects(inspect({agentId:'a',taskId:'2'}),/未找到/);
+});
+
+test('FC stops only the live bound task and rejects a forged continuation', async () => {
+  let stops = 0;
+  const tasks = new Map([['live',{status:'执行中',stop:async()=>++stops}],['done',{finished:true}]]);
+  const options = {tasks,boundId:'a',binding:{id:'a',ready:true,stop:true,taskSessions:true}};
+  const stop = taskId => run('停止任务',async()=>({tool_calls:[call('stop_task',{taskId})]}),{},options);
+  assert.match((await stop('live')).result.text,/送达/);
+  await assert.rejects(stop('done'),/不可停止/);
+  await assert.rejects(run('补充一个要求',async()=>({tool_calls:[call('call_agent',{continueTask:'other'})]}),{},options),/续聊绑定/);
+  assert.equal(stops,1);
+});
+
+test('acceptance is emitted once after native confirmation while another message can complete', async () => {
+  const gate = Promise.withResolvers(), accepted = Promise.withResolvers(), sent = [];
+  const chat = new ChatService(new AgentRegistry([{id:'a',name:'A',dialogue:{name:'llm',
+    request:async (rows,tools)=>tools && rows.at(-1).content==='运行检查'?{tool_calls:[call('call_agent',{acknowledgement:'已经安排检查了。'})]}:{content:'回复'}},
+    agent:{name:'cmb',reply:async(_,files,meta)=>{
+      assert.deepEqual(sent,[]);
+      await meta.onAccepted();
+      await meta.onAccepted();
+      accepted.resolve();
+      return gate.promise;
+    }}}]));
+  chat.attach({send:async(text,files,source)=>{
+    if(source.reason==='acknowledgement') assert.equal(text,'已经安排检查了。');
+    sent.push(source.reason);
+  }});
+  const send = (id,text)=>chat.handle({direction:'in',agent:'a',id,text});
+  const work = send('1','运行检查');
+  await accepted.promise;
+  await send('2','你好');
+  assert.deepEqual(sent,['acknowledgement','fc-direct']);
+  gate.resolve('已完成');
+  await work;
+  assert.deepEqual(sent,['acknowledgement','fc-direct','fc-call']);
+});
+
+test('coordinator validates the complete plan before dispatch, runs independent jobs and gates dependencies', async () => {
+  const events = [], sent = [];
+  const steps = [{agentId:'a',prompt:'分析'}, {agentId:'b',prompt:'独立检查'}, {agentId:'c',prompt:'复核',after:['a']}];
+  let accept = true;
+  const request = async (rows,tools) => {
+    if (tools) return {tool_calls:[call('plan_work',{steps})]};
+    if (rows.length===2) {
+      const evidence = JSON.parse(rows[1].content);
+      assert.equal(evidence.nextStep, '复核');
+      assert.equal(evidence.request, '协作检查');
+      assert.equal(evidence.inputs[0].result, '证据a');
+      return {content:JSON.stringify({accepted:accept})};
+    }
+    return {content:'已汇总'};
+  };
+  const chat = new ChatService(new AgentRegistry(['a','b','c'].map(id=>({
+    id,name:id,dialogue:{name:'llm',request,summarize:async()=> '展示摘要不含证据'},
+    agent:{name:id,reply:async text=>{
+      events.push(id);
+      await new Promise(resolve=>setImmediate(resolve));
+      if(id==='c') assert.match(text,/证据a/);
+      events.push('done'+id);
+      return '证据'+id;
+    }}
+  }))));
+  chat.attach({send:async text=>sent.push(text)});
+  const send = id=>chat.handle({direction:'in',id,agent:'@workgroup',mentions:[],text:'协作检查'});
+  await send('1');
+  assert.deepEqual(events,['a','b','donea','c','doneb','donec']);
+  assert.equal(sent.at(-1),'已汇总');
+  accept=false;
+  events.length=0;
+  await send('2');
+  assert.deepEqual(events,['a','b','donea','doneb']);
+  steps[0].after=['c'];
+  events.length=0;
+  await send('3');
+  assert.deepEqual(events,[]);
+  assert.match(sent.at(-1),/依赖无效/);
+});
+
+test('ordinary question may use a quoted fact once, with exact trace and no approval substitution', async () => {
+  for(const answer of ['蓝色','不存在']) {
+    const trace=[],sent=[];
+    const result = await run('按蓝色制作',async(rows,tools)=>{
+      if(tools) return {tool_calls:[call('call_agent',{})]};
+      if(rows.length===2) return {content:JSON.stringify({kind:'fact',answer})};
+      return {content:'结果'};
+    },{name:'controller',taskSessions:true,reply:async(text,files,meta)=>{
+      sent.push(meta.task);
+      return sent.length===1?'请提供颜色？':'还需要什么？';
+    }},{taskId:'one',trace:async(...args)=>trace.push(args)});
+    assert.equal(result.result.waiting,true);
+    if(answer==='蓝色') {
+      assert.equal(sent.length,2);
+      assert.equal(sent[1].parent,'one');
+      assert.equal(trace[1][1],'请提供颜色？');
+      assert.match(trace[2][1],/蓝色/);
+    } else assert.equal(sent.length,1);
+  }
+});
+
+test('standalone coordinator routes text and calls to selected environment, keeps its own origin', async () => {
+  const sent=[], calls=[];
+  const request=async(rows,tools)=>tools?{tool_calls:[call('call_agent',{agentId:'b'})]}:{content:'汇报'};
+  const chat=new ChatService(new AgentRegistry(['a','b'].map(id=>({id,name:id,dialogue:{name:'llm',request},
+    agent:{name:id,reply:async()=>{calls.push(id);return '完成'}}}))));
+  chat.attach({send:async(text,files,source,origin)=>sent.push({source,origin})});
+  await chat.handle({direction:'in',agent:'@coordinator',text:'检查项目',id:'one'});
+  assert.equal(sent.at(-1).origin,'@coordinator');
+  assert.equal(sent.at(-1).source.memberId,'b');
+  await chat.voiceTurn('检查项目','@coordinator');
+  assert.deepEqual(calls,['b','b']);
+});
+
+test('short native identifiers survive reporting without a second interpretation',async()=>{
+  const value='d5f789ea';
+  const {result}=await run('运行检查',async(_,tools)=>{
+    assert.ok(tools);
+    return {tool_calls:[execute]};
+  },{name:'test',reply:async()=>value});
+  assert.equal(result.text,value);
+});
+
+test('native continuation cannot echo private planner history through either optional field', async()=>{
+  const tasks=new Map([['old',{title:'previous',finished:true}]]);
+  const request=async(_,tools)=>tools?{tool_calls:[call('call_agent',{
+    continueTask:'old',prompt:'planner-only',context:'planner-only'
+  })]}:{content:'ok'};
+  let payload;
+  await run('继续原任务',request,{name:'test',taskSessions:true,reply:async(text,files,meta)=>{
+    assert.equal(meta.task.parent,'old');
+    payload=text;
+    return 'ok';
+  }},{tasks,boundId:'a',taskId:'next',binding:{id:'a',taskSessions:true}});
+  assert.equal(payload,'继续原任务');
+});
+
+test('live voice coordinator acknowledges a plan before its children finish and returns to the same call', async()=>{
+  const delivered=Promise.withResolvers(), gate=Promise.withResolvers();
+  const spoken=[], ids=['a','b'];
+  const request=async(_,tools)=>tools ? {tool_calls:[call('plan_work',{steps:ids.map(agentId=>({agentId,prompt:'只读'}))})]} : {content:'两个检查都返回了'};
+  const chat=new ChatService(new AgentRegistry(ids.map(id=>({
+    id,name:id,dialogue:{name:'llm',request},agent:{name:id,reply:async()=>gate.promise}
+  }))),{speak:async(id,text)=>spoken.push([id,text])});
+  chat.attach({send:async(text,files,source,origin)=>{
+    if(source.reason==='fc-plan') delivered.resolve({text,origin});
+  }});
+  const receipt=await chat.voiceTurn('并行检查','@coordinator',undefined,undefined,'first');
+  assert.ok(receipt);
+  assert.deepEqual(spoken,[]);
+  gate.resolve('完成');
+  assert.deepEqual(await delivered.promise,{text:'两个检查都返回了',origin:'@coordinator'});
+  assert.deepEqual(spoken,[['first','两个检查都返回了']]);
+});
+
+test('artifact collection uses native evidence even when the final report rewrites links',async()=>{
+  const evidence=[];
+  await run('运行检查',async(_,tools)=>tools?{tool_calls:[execute]}:{content:'[修改](other.txt)'},
+    {name:'test',reply:async()=>'[报告](report.txt)'},{taskId:'file',collectOutputs:text=>evidence.push(text)});
+  assert.deepEqual(evidence,['[报告](report.txt)']);
+});
+
+test('plan outputs use each member workspace and raw evidence, never links from the summary', async t => {
+  const fs = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const root = await fs.mkdtemp(join(tmpdir(), 'plan-output-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const steps = ['a', 'b'].map(agentId => ({ agentId, prompt: '生成文件' }));
+  const request = async (_, tools) => tools
+    ? { tool_calls: [call('plan_work', { steps })] }
+    : { content: '[其他文件](other.txt)' };
+  const chat = new ChatService(new AgentRegistry(steps.map(({ agentId: id }) => {
+    const workspace = join(root, id);
+    return {
+      id, name: id, workspace, dialogue: { name: 'llm', request },
+      agent: { name: id, reply: async () => {
+        await fs.mkdir(workspace);
+        await fs.writeFile(join(workspace, 'report.txt'), id);
+        await fs.writeFile(join(workspace, 'other.txt'), 'unrequested');
+        return '[报告](report.txt)';
+      } }
+    };
+  })));
+  const delivered = [];
+  chat.attach({
+    upload: async bytes => ({ id: bytes.toString() }),
+    send: async (_, files, source, origin) => {
+      if (files.length) delivered.push([source.memberId, ...files, origin]);
+    }
+  });
+  t.after(() => chat.stop());
+  await chat.handle({ direction: 'in', id: 'p', agent: '@coordinator', text: '分别生成报告' });
+  assert.deepEqual(delivered.sort(), [['a', 'a', '@coordinator'], ['b', 'b', '@coordinator']]);
+});
+
+test('plain delegation preserves user data, multiline trace and model-only guidance', async () => {
+  const message = '请检查下面的配置，禁止写文件。\n{"port":8080}';
+  const received = [], traces = [];
+  const request = async (rows, tools) => {
+    if (!tools) return { content: '已核对' };
+    assert.match(rows[0].content, /给执行成员发消息/);
+    return { tool_calls: [call('call_agent', {})] };
+  };
+  await run(message, request, {
+    name: 'controller', taskSessions: true,
+    reply: async text => { received.push(text); return '已核对'; }
+  }, { taskId: 'plain', trace: async (kind, text) => traces.push([kind, text]) });
+  assert.deepEqual(received, [message]);
+  assert.deepEqual(traces, [['delegation', message]]);
+});
+
+test('session mode is explicit at dispatch and mismatched modes never create windows', async () => {
+  const tasks = new Map([['original', { finished: true, title: '检查' }]]);
+  const sent = [];
+  const invoke = args => run('继续检查', async (_, tools) => {
+    if (!tools) return { content: '已核对' };
+    const schema = tools.find(item => item.function.name === 'call_agent').function.parameters;
+    assert.ok(schema.required.includes('sessionMode'));
+    return { tool_calls: [call('call_agent', args)] };
+  }, { name: 'native', taskSessions: true, reply: async (text, files, meta) => {
+    sent.push(meta.task);
+    return '检查完成';
+  } }, { tasks, boundId: 'a', binding: { id: 'a', taskSessions: true }, taskId: 'next' });
+  for (const args of [{}, { sessionMode: 'continue' }, { sessionMode: 'new', continueTask: 'original' },
+    { sessionMode: 'continue', continueTask: 'foreign' }, { sessionMode: 'other' }])
+    await assert.rejects(invoke(args), /工具参数/);
+  assert.deepEqual(sent, []);
+  await invoke({ sessionMode: 'continue', continueTask: 'original' });
+  assert.deepEqual(sent, [{ id: 'next', sessionMode: 'continue', parent: 'original' }]);
+});
+
+test('explicit group recipients can continue their individual native windows', async () => {
+  const tasks = new Map([['first', { title: '检查', finished: true }]]);
+  const sent = [];
+  const request = async () => ({ tool_calls: [call('select_session', { sessionMode: 'continue', continueTask: 'first' })] });
+  await run('再查一次', request, { name: 'native', taskSessions: true, reply: async (_, files, meta) => {
+    sent.push(meta.task);
+    return '完成';
+  } }, { tasks, boundId: 'a', binding: { id: 'a', taskSessions: true }, taskId: 'next', broadcast: true });
+  assert.deepEqual(sent, [{ id: 'next', sessionMode: 'continue', parent: 'first' }]);
+});
+
+test('broadcast after restart offers only previous receipts of this member', async () => {
+  const chatRecords = [
+    { direction: 'in', agent: '@workgroup', id: 'root', seq: 1, text: '检查' },
+    ...['a','b'].map((memberId, i) => ({
+      direction: 'out', agent: '@workgroup', seq: 2 + i, text: '完成',
+      source: { memberId, target: 'agent', taskId: 'root:' + memberId, taskStatus: 'completed' }
+    }))
+  ];
+  const request = async (_, tools) => {
+    assert.deepEqual(tools[0].function.parameters.properties.continueTask.enum, ['root:a']);
+    return { tool_calls: [call('select_session', { sessionMode: 'continue', continueTask: 'root:a' })] };
+  };
+  const sent = [];
+  await run('继续', request, { name: 'native', taskSessions: true, reply: async (_, files, meta) => {
+    sent.push(meta.task);
+    return '完成';
+  } }, { chatRecords, origin: '@workgroup', boundId: 'a', binding: { id: 'a', taskSessions: true },
+    taskId: 'next:a', broadcast: true });
+  assert.deepEqual(sent, [{ id: 'next:a', sessionMode: 'continue', parent: 'root:a' }]);
+});
+
+test('textual tool protocol is never executed or displayed and may be replanned once', async () => {
+  const content = '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="call_agent">';
+  let attempts = 0;
+  const result = await run('运行检查', async rows => {
+    assert.ok(!rows.some(row => row.role === 'assistant' && row.content === content));
+    attempts++;
+    return { content };
+  }, { name:'native', reply:async()=>assert.fail('unexpected execution') },
+  {history:[{role:'assistant',content}]});
+  assert.equal(attempts, 2);
+  assert.doesNotMatch(result.result.text, /DSML/);
+  assert.match(result.result.text, /尚未发送/);
+});
+
+test('named member may reason without commands while an explicit tool ban still blocks dispatch', async () => {
+  const options = { coordinator:true, directory:[{ id:'a',name:'Alpha',ready:true,execute:true }] };
+  for (const [text, allowed] of [['让 Alpha 心算，不执行命令', true],
+    ['让 Alpha 心算，不执行命令，也不调用工具', false], ['不要执行命令', false]]) {
+    await run(text, async (rows, tools) => {
+      assert.equal(Boolean(tools?.some(t => t.function.name === 'call_agent')), allowed);
+      assert.equal(rows.at(-1).content, text);
+      return {content:'收到'};
+    }, null, options);
+  }
+});
+
+test('history excludes process messages from both planner context and source excerpts',async()=>{
+  const history=['review','plan-outline','delegation','plan-step'].map(reason=>({role:'assistant',
+    content:JSON.stringify({window:'a',sender:'a',reason,text:'OLD_PROCESS'})}));
+  await run('你好',async rows=>{
+    assert.doesNotMatch(JSON.stringify(rows),/OLD_PROCESS/);
+    return {content:'你好'};
+  },{}, {history});
+});
+
+test('assigned work follows up missing evidence in the same window and never repeats unknown work',async()=>{
+  for (const decision of ['repair','hold']) {
+    const sessions=[], traces=[];
+    const out=await run('请交付文件',async(rows,tools)=>{
+      if(tools) return {tool_calls:[call('call_agent',{sessionMode:'new',title:'交付文件',criteria:'文件及验证'})]};
+      if(rows.length===2) {
+        const {result}=JSON.parse(rows[1].content);
+        return {content:JSON.stringify({decision:result==='已交付并验证'?'pass':decision,evidence:'缺少验证',request:'补齐验证'})};
+      }
+      return {content:'交付并验证完成'};
+    },{name:'worker',taskSessions:true,reply:async(text,files,meta)=>{
+      sessions.push(meta.task);
+      return sessions.length===1?'只完成草稿':'已交付并验证';
+    }},{taskId:'root',boundId:'a',binding:{id:'a',taskSessions:true},trace:async(...args)=>traces.push(args)});
+    assert.equal(traces[0][4],'交付文件');
+    if(decision==='repair'){
+      assert.equal(sessions.length,2);
+      assert.equal(sessions[1].parent,'root');
+      assert.equal(traces[1][0],'follow-up');
+      assert.equal(out.result.text,'交付并验证完成');
+    } else {
+      assert.equal(sessions.length,1);
+      assert.equal(out.result.failed,true);
+    }
+  }
+});
+
+test('ordinary embedded question can be answered from same-window user facts only',async()=>{
+  const sent=[];
+  const history=['other','a'].map(window=>({role:'user',content:JSON.stringify({window,sender:'用户',text:window==='a'?'批量单位为箱':'另一事项'})}));
+  const outcome=await run('按刚才口径统计',async(rows,tools)=>{
+    if(tools) return {tool_calls:[call('call_agent',{sessionMode:'new',title:'统计',criteria:'数量与单位'})]};
+    if(rows.length>2)return {content:'三箱'};
+    const data=JSON.parse(rows[1].content);
+    if(data.question){
+      assert.ok(data.facts.includes('批量单位为箱'));
+      assert.ok(!data.facts.includes('另一事项'));
+      return {content:JSON.stringify({kind:'fact',index:data.candidates.find(item=>item.text==='批量单位为箱').index})};
+    }
+    return {content:JSON.stringify({decision:data.result==='三箱'?'pass':'question',evidence:'核对单位'})};
+  },{name:'worker',taskSessions:true,reply:async text=>{
+    sent.push(text);
+    return sent.length===1?'按什么单位？我等答复再算。':'三箱';
+  }},{origin:'a',history,taskId:'root',boundId:'a',binding:{id:'a',taskSessions:true}});
+  assert.equal(sent[1],'批量单位为箱');
+  assert.equal(outcome.result.text,'三箱');
+});
+
+test('model billing failure does not blame local agents or dispatch',async t=>{
+  t.mock.method(globalThis,'fetch',async()=>new Response('private provider details',{status:402}));
+  const model=new LlmClient({url:'http://localhost',apiKey:'test',model:'test'});
+  const dialogue={name:'model',request:model.request.bind(model)};
+  const messages=[];
+  const chat=new ChatService(new AgentRegistry([{id:'one',name:'One',dialogue,
+    agent:{name:'One',reply:async()=>assert.fail('no fallback')}}]));
+  chat.attach({send:async text=>messages.push(text)});
+  await chat.handle({id:'billing',agent:'@coordinator',direction:'in',text:'检查当前状态'});
+  assert.match(messages.at(-1),/余额或额度/);
+  assert.doesNotMatch(messages.at(-1),/private|工作台连接/);
+});
+
+test('human assignments keep the final goal after a partial return and an ordinary question',async()=>{
+  const calls=[],receipts=[];
+  const steps=[
+    {agentId:'a',sessionMode:'new',title:'导出',prompt:'先筛选',criteria:'交付文件'},
+    {agentId:'b',sessionMode:'new',title:'核算',prompt:'核算总数',criteria:'交付总数'}
+  ];
+  const request=async(rows,tools)=>{
+    if(tools) return {tool_calls:[call('plan_work',{steps})]};
+    if(rows.length===2){
+      const data=JSON.parse(rows[1].content);
+      if(data.question) return {content:JSON.stringify({kind:'fact',index:data.candidates.find(row=>row.text==='计量单位为箱').index})};
+      assert.match(data.assignment,/导出文件/);
+      if(data.result==='筛选了三条')return {content:JSON.stringify({decision:'repair',request:'请补齐文件',evidence:'未交付'})};
+      assert.ok(data.exchanges.length);
+      return {content:JSON.stringify({decision:'pass',evidence:data.result})};
+    }
+    const result=JSON.parse(rows.at(-1).content);
+    assert.match(rows[0].content,/交代成一个结果/);
+    assert.doesNotMatch(rows[0].content,/必须逐行编号/);
+    assert.doesNotMatch(rows.at(-2).tool_calls[0].function.arguments,/先筛选|criteria/);
+    assert.deepEqual(result.map(row=>row.name),['Alpha','Beta']);
+    assert.deepEqual(result.map(row=>row.text),['已导出并核验','共三箱']);
+    return {content:'文件已核验，共三箱。'};
+  };
+  const chat=new ChatService(new AgentRegistry(['a','b'].map((id,i)=>({
+    id,name:i?'Beta':'Alpha',dialogue:{name:'model',request},
+    agent:{name:id,taskSessions:true,reply:async(text,files,{task})=>{
+      calls.push({id,text,task});
+      if(!task.parent)return i?'计量单位是什么？':'筛选了三条';
+      return i?'共三箱':'已导出并核验';
+    }}
+  }))));
+  chat.attach({send:async(text,files,source)=>receipts.push({source,text})});
+  await chat.handle({id:'root',agent:'@coordinator',direction:'in',text:'计量单位为箱，让 Alpha 导出文件，让 Beta 核算总数'});
+  assert.deepEqual(calls.filter(row=>row.task.parent).map(row=>row.task.parent).sort(),['root:a','root:b']);
+  assert.equal(receipts.filter(row=>row.source.reason==='follow-up').length,1);
+  assert.equal(receipts.find(row=>row.source.reason==='coordinator-answer').text,'计量单位为箱');
+  assert.equal(receipts.at(-1).source.taskStatus,'completed');
+  assert.equal(receipts.at(-1).text,'文件已核验，共三箱。');
+});
+
+test('two ordinary questions wait independently and reverse answers resume their own native sessions',async()=>{
+  const calls=[],prompts=[],receipts=[],confirmed=[];
+  const steps=['a','b'].map(agentId=>({agentId,prompt:'检查'+agentId,sessionMode:'new',title:'任务'+agentId}));
+  const request=async(rows,tools)=>{
+    if(tools) return {tool_calls:[call('plan_work',{steps})]};
+    if(rows.length===2) return {content:'{"kind":"human"}'};
+    return {content:'已核对'};
+  };
+  const chat=new ChatService(new AgentRegistry(['a','b'].map(id=>({
+    id,name:id,dialogue:{name:'model',request},
+    agent:{name:id,taskSessions:true,reply:async(text,files,meta)=>{
+      calls.push({id,text,parent:meta.task.parent});
+      if(!meta.task.parent)return id+' 采用哪个方案？';
+      if(id==='a')throw Error('not delivered');
+      await meta.onAccepted();
+      return '已处理';
+    }}
+  }))));
+  const open=Promise.withResolvers();
+  chat.attach({send:async(text,files,source)=>receipts.push({text,source}),
+    requestPrompt:async(origin,prompt)=>{
+      const answer=Promise.withResolvers();
+      prompts.push({origin,prompt,answer});
+      if(prompts.length===2)open.resolve();
+      return answer.promise;
+    }});
+  const done=chat.handle({id:'batch',agent:'@coordinator',direction:'in',text:'分头检查两个方案'});
+  await open.promise;
+  assert.equal(calls.length,2);
+  assert.equal(new Set(prompts.map(p=>p.prompt.id)).size,2);
+  for(const {origin,prompt,answer} of prompts.reverse()){
+    assert.equal(origin,'@coordinator');
+    const id=prompt.questions[0].question[0];
+    assert.ok(prompt.title.includes('任务'+id));
+    answer.resolve({answers:{[prompt.questions[0].id]:['选'+id]},confirm:async ok=>confirmed.push([id,ok])});
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await done;
+  assert.deepEqual(confirmed.sort(),[['a',false],['b',true]]);
+  assert.equal(calls.length,4);
+  for(const {id,text,parent} of calls.slice(2)) {
+    assert.equal(text,'选'+id);
+    assert.equal(parent,'batch:'+id);
+  }
+  assert.equal(receipts.at(-1).source.taskStatus,'failed');
+});
+
+test('overlapping desktop requests keep only the newest instruction actionable',async()=>{
+  const history=['写插画提示词','另开窗口写文案'].map(text=>({role:'user',content:JSON.stringify({window:'@coordinator',sender:'用户',text})}));
+  await run('校对开业信息',async rows=>{
+    assert.deepEqual(rows.filter(r=>r.role==='user').map(r=>r.content),['校对开业信息']);
+    assert.ok(rows.some(r=>r.role==='assistant'&&r.content.includes('另开窗口写文案')));
+    return {content:'等你提供原稿'};
+  },{}, {history});
+});
+
+test('coordinator reports concurrent tasks from one member in one read', async () => {
+  const directory = [{id:'a',name:'A',ready:true,execute:true,read:true}];
+  const index = ['写文案','核对时间'].map((title,i) => ({
+    id:String(i),agentId:'a',origin:'room',title,finished:false,status:'进行中'
+  }));
+  let reads = 0;
+  await run('两项任务进度如何？',async (rows,tools) => {
+    assert.equal(tools,undefined);
+    reads++;
+    assert.equal(JSON.parse(rows.at(-1).content).activeTasks,2);
+    return {content:'文案和校对都在进行中。'};
+  },null,{coordinator:true,origin:'room',directory,index});
+  assert.equal(reads,1);
+});
+
+test('spoken assignments resolve configured aliases and subject verbs without losing the second member', async () => {
+  const directory = ['dsh','artist','writer'].map(id=>({id,name:id,ready:true,execute:true,taskSessions:true}));
+  const {plan} = await import('../../../plugins/conversation-router/flow.cjs');
+  for (const [text,expected] of [['让 DS 写初稿，artist 检查后给我看',['dsh','artist']],['DS 负责构思，artist 来画图',['dsh','artist']],['让 writer 写，之后交给 artist 复核',['writer','artist']]]) {
+    await plan({text,directory,coordinator:true,attachments:[],dispatchStep(){}},{request:async(_,tools)=>{
+      const schema = tools.find(t=>t.function.name==='plan_work').function.parameters;
+      assert.deepEqual(schema.properties.steps.items.properties.agentId.enum.sort(),expected.sort());
+      assert.ok(!tools.some(t=>t.function.name==='call_agent'));
+      return {content:'尚未派发'};
+    }},'auto');
+  }
+});
+
+test('inspection refreshes after a concurrent dispatch while planning the query', async () => {
+  const directory = [{id:'writer',name:'Writer',ready:true,execute:true}];
+  const index = [{id:'first',agentId:'writer',finished:false}];
+  let latest = index;
+  await run('进度如何',async (rows,tools) => {
+    if (tools) {
+      latest = [{...index[0],finished:true},{id:'second',agentId:'writer',finished:false}];
+      return {tool_calls:[call('inspect_work',{})]};
+    }
+    assert.deepEqual(JSON.parse(rows.at(-1).content).recent.map(row=>row.active),[false,true]);
+    return {content:'后一项正在做。'};
+  },null,{coordinator:true,directory,index,refreshIndex:()=>latest});
+});
+
+test('native answers become acceptance evidence only on confirmed delivery',async()=>{
+  const {run:executeTurn}=await import('../../../plugins/conversation-router/flow.cjs');
+  const confirmations=[];
+  const result=await executeTurn({
+    turn:{taskId:'one',text:'制作封面',attachments:[],tasks:new Map()},
+    route:{target:'agent',reason:'fc-call',criteria:'按用户选项交付'},
+    direct:{name:'model',request:async rows=>{
+      const data=JSON.parse(rows.at(-1).content);
+      assert.deepEqual(data.exchanges,[{question:'色调？',answer:'暖色',fromUser:true}]);
+      return {content:JSON.stringify({decision:'pass',evidence:'已按选择交付'})};
+    }},
+    onPrompt:async()=>({answers:{color:['暖色']},confirm:async ok=>confirmations.push(ok)}),
+    agent:{name:'artist',taskSessions:true,reply:async(_,files,meta)=>{
+      for(const ok of [false,true]){
+        const response=await meta.onPrompt({kind:'question',questions:[{id:'color',question:'色调？'}]});
+        await response.confirm(ok);
+      }
+      return '已交付暖色封面';
+    }}
+  });
+  assert.deepEqual(confirmations,[false,true]);
+  assert.deepEqual(result.userAnswers,[{question:'色调？',answer:'暖色'}]);
+});
+
+test('explicit summary without dispatch is read only even with members available',async()=>{
+  const history=[{role:'assistant',content:'海报已完成'}];
+  const directory=[{id:'a',name:'A',execute:true,ready:true}];
+  const {result}=await run('把刚才的交付汇总一下，不要再派任务。',async(_,tools)=>{
+    assert.equal(tools,undefined);
+    return {content:'海报已完成'};
+  },null,{history,directory,coordinator:true});
+  assert.equal(result.text,'海报已完成');
+});
+
+test('short choice follows the question in this conversation, not task order',async()=>{
+  const {plan}=await import('../../../plugins/conversation-router/flow.cjs');
+  const origin='@coordinator';
+  const directory=[{id:'writer',name:'作者',ready:true,execute:true,taskSessions:true}];
+  const index=[{id:'draft:writer',agentId:'writer',origin,title:'拟稿',finished:true}];
+  const history=['draft','other'].map(task=>({role:'assistant',content:JSON.stringify({
+    window:origin,sender:'总控',reason:'fc-plan',task,text:task==='draft'?'请你选一版。':'海报已交付'
+  })}));
+  history.push(
+    {role:'user',content:JSON.stringify({window:origin,sender:'用户',text:'进度如何了？'})},
+    {role:'assistant',content:JSON.stringify({window:origin,sender:'总控',reason:'fc-inspect',text:'还在绘图。'})}
+  );
+  const chatRecords=[{id:'draft',agent:origin,direction:'in',text:'选好后排版'}];
+  const result=await plan({origin,coordinator:true,directory,index,history,chatRecords,text:'要第一个。',attachments:[]},{
+    request:async (rows,tools)=>{
+      assert.deepEqual(tools.map(t=>t.function.name),['call_agent']);
+      assert.ok(!Object.hasOwn(tools[0].function.parameters.properties,'message'));
+      assert.match(rows.at(-2).content,/请你选一版/);
+      return {tool_calls:[call('call_agent',{message:'',agentId:'writer',sessionMode:'continue',continueTask:'draft:writer',context:'private',prompt:'private'})]};
+    }
+  },'auto');
+  assert.match(result.delegation.prompt,/选好后排版/);
+  assert.doesNotMatch(result.delegation.prompt,/private/);
+});
+
+test('producer acceptance identifies downstream reviewers and hands off long material intact', async()=>{
+  const draft = '开头'+'正文'.repeat(1000)+'中间证据'+'正文'.repeat(600)+'结尾';
+  const steps=[{agentId:'author',prompt:'拟稿',criteria:'稿件完整',sessionMode:'new'},
+    {agentId:'editor',after:['author'],prompt:'审稿',sessionMode:'new'}];
+  const checks=[],calls=[];
+  const request=async(rows,tools)=>{
+    if(tools) return {tool_calls:[call('plan_work',{steps})]};
+    if(rows.length===2){
+      const data=JSON.parse(rows.at(-1).content);
+      if(data.nextStep)return {content:'{"accepted":true}'};
+      checks.push(data.downstream);
+      return {content:'{"decision":"pass","evidence":"已交稿"}'};
+    }
+    return {content:'已核对'};
+  };
+  const chat=new ChatService(new AgentRegistry(steps.map(({agentId:id})=>({
+    id,name:id,dialogue:{name:'llm',request},agent:{name:id,taskSessions:true,reply:async text=>{
+      calls.push(text);
+      return id==='author'?draft:'通过';
+    }}
+  }))));
+  chat.attach({send:async()=>{}});
+  await chat.handle({id:'staged',agent:'@coordinator',direction:'in',text:'author 负责写，editor 负责审核'});
+  assert.deepEqual(checks,[['editor'],[]]);
+  assert.equal(calls.length,2);
+  assert.ok(calls[1].includes(draft));
+});
+
+test('a foreign continuation in a multi-member plan is corrected before any dispatch',async()=>{
+  const {plan}=await import('../../../plugins/conversation-router/flow.cjs');
+  const directory=['maker','reviewer'].map(id=>({id,name:id,ready:true,execute:true,taskSessions:true}));
+  const index=[{id:'draft',agentId:'maker',origin:'room',title:'旧稿',finished:true}];
+  let rounds=0;
+  const result=await plan({directory,index,coordinator:true,origin:'room',attachments:[],text:'maker 负责写，reviewer 负责审核',dispatchStep(){assert.fail('premature dispatch')}},{
+    request:async()=>({tool_calls:[call('plan_work',{steps:[
+      {agentId:'maker',prompt:'写稿',sessionMode:'new'},
+      {agentId:'reviewer',prompt:'检查',after:['maker'],...(++rounds===1?{sessionMode:'continue',continueTask:'draft'}:{sessionMode:'new'})}
+    ]})]})
+  },'auto');
+  assert.equal(result.reason,'fc-plan');
+  assert.equal(rounds,2);
+});
+
+test('parallel progress remains readable on model failures without leaking other windows',async()=>{
+  const directory=[{id:'member',name:'Member',ready:true,execute:true}];
+  const index=['绘图','校对','其他窗口'].map((title,i)=>({
+    id:String(i),title,agentId:'member',origin:i===2?'other':'room',status:'已接手',finished:false
+  }));
+  for(const answer of [null,{content:''},{tool_calls:[execute]}]) {
+    const {result}=await run('进度如何了？',async(rows,tools)=>{
+      assert.equal(tools,undefined);
+      assert.ok(!rows.at(-1).content.includes('其他窗口'));
+      if (!answer) throw Error('network error');
+      return answer;
+    },null,{coordinator:true,origin:'room',directory,index});
+    assert.equal(result.text,'绘图、校对：已接手。');
+  }
+});
+
+test('parallel progress respects cancellation instead of delivering stale progress',async()=>{
+  const {plan}=await import('../../../plugins/conversation-router/flow.cjs');
+  const cancel=new AbortController();
+  const directory=[{id:'a',name:'A',ready:true,execute:true}];
+  const index=['first','second'].map(id=>({id,agentId:'a',title:id,origin:'room',finished:false}));
+  await assert.rejects(plan({text:'两项工作进度如何？',origin:'room',coordinator:true,directory,index,attachments:[]},{
+    request:async()=>{cancel.abort();throw cancel.signal.reason;}
+  },'auto',cancel.signal),{name:'AbortError'});
 });

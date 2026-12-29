@@ -9,13 +9,22 @@ import { ChatService } from '../../servers/agent-hub/dist/chat.js';
 import { AgentRegistry } from '../../servers/agent-hub/dist/agents.js';
 import { AgentLinkClient } from '../../servers/agent-hub/dist/agent-link.js';
 
+function historyRecords(rows) {
+  const record = rows.find(row => row.role === 'assistant' && row.content.includes('\n['));
+  assert.ok(record, 'missing history envelope');
+  return JSON.parse(record.content.slice(record.content.indexOf('\n') + 1));
+}
+
 test('paired phone and desktop share the workgroup, route once and keep private history separate', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workgroup-'));
   const calls = [], contexts = [];
   let archivedId, archivedAgent = 'a';
   const entries = ['a','b'].map(id => ({
     id, name: '同名', icon: '', state: 'ready',
-    agent: { name: 'cmb', reply: async (text, files, meta) => { calls.push([id,text]);
+    agent: { name: 'cmb', reply: async (payload, files, meta) => {
+      const text = payload;
+      if (text==='查目录') await meta.onAccepted();
+      calls.push([id,text]);
       if (text === '测试审批') {
         const answer = await meta.onPrompt({ kind:'approval',id:'fixture',title:'无操作确认',reason:'仅供测试' },meta.signal);
         return answer.decision === 'decline' ? '已拒绝，未执行' : '异常允许';
@@ -92,8 +101,9 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     fresh.attach(client);
     await fresh.voiceTurn('上一轮谁回答了','a');
     const rows = contexts.at(-1);
-    assert.equal(rows.filter(row => row.role === 'user' && row.content.includes('各自检查')).length, 1);
-    for (const answer of answers) assert.ok(rows.some(row => row.content.includes(answer.source.taskId)));
+    assert.deepEqual(rows.filter(row => row.role === 'user').map(row=>row.content), ['上一轮谁回答了']);
+    assert.equal(historyRecords(rows).filter(row=>row.window==='@workgroup' && row.sender==='用户' && row.text==='各自检查').length,1);
+    for (const answer of answers) assert.ok(historyRecords(rows).some(row => row.task === answer.source.taskId && row.sender === answer.source.memberId));
     archivedId = answers.find(m => m.source.memberId === 'a').source.taskId;
     await fresh.handle({ id:'lookup', seq:broadcast.at(-1).seq + 1, agent:'@workgroup', direction:'in',
       mentions:['@coordinator'], text:'回查群发任务', type:'text', at:Date.now() });
@@ -101,7 +111,7 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     assert.match(lastReply.text,/历史回执/);
     assert.match(lastReply.text,/目录为空/);
     assert.equal(calls.length,3);
-    assert.ok(page.messages.some(m=>m.text==='正在查目录' && m.source.taskStatus==='completed'));
+    assert.ok(page.messages.some(m=>m.source?.reason==='acknowledgement' && m.source.taskStatus==='completed'));
     archivedId = replies[0].source.taskId;
     archivedAgent = 'b';
     await fresh.handle({ id:'lookup-b', seq:lastReply.seq + 1, agent:'@workgroup', direction:'in',
@@ -118,8 +128,8 @@ test('paired phone and desktop share the workgroup, route once and keep private 
       assert.ok(waiting.text.length <= 4000 && waiting.text.isWellFormed());
     }
     await fresh.voiceTurn('最后问了什么','a');
-    const record = contexts.at(-1).find(row => row.role==='assistant' && row.content.includes('开头'));
-    assert.ok(JSON.parse(record.content).text.endsWith('请提供项目名？'));
+    const record = historyRecords(contexts.at(-1)).find(row=>row.window==='@workgroup' && row.text.startsWith('开头'));
+    assert.ok(record.text.endsWith('请提供项目名？'));
     fresh.stop();
     await request('desktop/messages',{...group,text:'测试审批',clientId:'fixture-prompt'});
     for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.type==='approval');i++) await delay(25);
@@ -136,6 +146,13 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     for (let i=0;i<100 && !server.messagesAfter(approval.seq).some(m=>m.text==='已拒绝，未执行');i++) await delay(25);
     assert.ok(server.messagesAfter(approval.seq).some(m=>m.text==='已拒绝，未执行' && m.source.memberId==='b'));
     assert.equal(calls.length,5);
+    await request('messages',{agent:'@coordinator',text:'您好',clientId:'solo'},token);
+    for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.agent==='@coordinator' && m.direction==='out');i++) await delay(25);
+    const solo = await request('messages?agent=%40coordinator',undefined,token);
+    assert.deepEqual(solo.messages.map(row=>row.text),['您好','总控回答']);
+    await request('messages',{...group,mentions:['a','b'],text:'@a @b 请检查',clientId:'multi'},token);
+    for(let i=0;i<100 && calls.length<7;i++) await delay(25);
+    assert.deepEqual(calls.slice(5).sort(),[['a','@a @b 请检查'],['b','@a @b 请检查']]);
   } finally {
     chat.stop();
     await client.stop();

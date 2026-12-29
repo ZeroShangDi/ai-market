@@ -98,6 +98,15 @@ it('real mobile transport shares WS, pairs, waits, resumes, answers and queues o
     await expect.poll(() => received.length).toBe(2);
     expect(received[1].text).toBe('from-outbox');
     expect(bindings[0].pending).toHaveLength(0);
+    const taskId = received[1].id;
+    await post('host/send',{agent:'dsh',text:'accepted',source:{
+      reason:'acknowledgement',taskId,taskStatus:'processing',target:'agent'
+    }});
+    await api.sendMessage(binding,'progress?','turn3');
+    await expect.poll(()=>received.length,{ timeout:3500 }).toBe(3);
+    expect(received[2].text).toBe('progress?');
+    await post('host/turn-done',{agent:'dsh',id:taskId});
+    expect((await api.fetchLinkStatus(binding)).channel.running).toBe('turn3');
     await post('host/unpair', {});
     await expect.poll(() => sockets[2].readyState).toBe(WebSocket.CLOSED);
   } finally {

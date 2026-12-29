@@ -182,7 +182,14 @@ class ControllerTests(unittest.TestCase):
         bridge.respond.assert_called_once_with('bound', 42, {'decision': 'decline'})
 
     def test_ds_document_resolves_only_in_original_session(self):
-        base = {'agentId': 'dsh', 'sessionId': 'bound'}
+        self.check_document('dsh')
+
+    def test_claude_cli_plain_document_scoped_to_original_session(self):
+        self.sessions.adapters['claude'].cli.contains.return_value = True
+        self.check_document('claude-cli')
+
+    def check_document(self, agent):
+        base = {'agentId': agent, 'sessionId': 'bound'}
         self.sessions.call.return_value = {}
         fid = '435fb650-da69-4102-9508-b114feeebd95'
         with self.call({**base, 'action': 'session.upload', 'body': {'id': fid, 'name': 'note.txt', 'data': 'aGVsbG8='}}) as response:
@@ -191,8 +198,9 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         body = self.sessions.call.call_args.args[-1]
         self.assertEqual(body['resolvedImages'], [])
-        reference = json.loads(body['text'].split('：')[-1])[0]
-        self.assertEqual(Path(reference['path']).read_bytes(), b'hello')
+        self.assertTrue(body['text'].startswith('read\n\n附件：\n'))
+        self.assertNotIn('{"', body['text'])
+        self.assertEqual(Path(body['text'].splitlines()[-1]).read_bytes(), b'hello')
         with self.assertRaises(urllib.error.HTTPError):
             self.call({**base, 'sessionId': 'other', 'action': 'session.send', 'body': {'attachments': [fid]}})
 

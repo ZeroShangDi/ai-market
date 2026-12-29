@@ -147,6 +147,7 @@ function syncAgents(binding: AgentLinkBinding, status: Awaited<ReturnType<typeof
   if (!source || !status.agents) return;
   const agents = status.agents.filter(agent => !agent.state || agent.state === 'ready');
   if (status.workgroup && agents.length) agents.push({ id: '@workgroup', name: '工作群', icon: '' });
+  if (status.coordinator) agents.push({id:'@coordinator',name:'总控',icon:''});
   const connected = new Set(agents.map(agent => agent.id));
   for (const saved of savedBindings) {
     const visible = connected.has(saved.agentId);
@@ -180,7 +181,8 @@ const conversations = computed(() => {
   const groups = new Map<string, AgentLinkBinding[]>();
   for (const binding of visible) {
     const rows = groups.get(binding.baseUrl) || [];
-    if (binding.agentId === '@workgroup') rows.unshift(binding);
+    if (binding.agentId === '@coordinator') rows.unshift(binding);
+    else if (binding.agentId === '@workgroup') rows.splice(Number(rows[0]?.agentId === '@coordinator'),0,binding);
     else rows.push(binding);
     groups.set(binding.baseUrl, rows);
   }
@@ -190,7 +192,7 @@ const conversations = computed(() => {
     groupStart: index === 0, groupCount: rows.length,
     color: '#e8eeff',
     avatar: agentAvatar(binding, ['lan', 'public', 'online'].includes(statuses.value[bindingKey(binding)] || '')),
-    typeLabel: binding.agentId === '@workgroup' ? '工作群' : '本地 Agent', status: statuses.value[bindingKey(binding)] || 'offline' as AgentStatus,
+    typeLabel: binding.agentId === '@coordinator' ? '总控' : binding.agentId === '@workgroup' ? '工作群' : '本地 Agent', status: statuses.value[bindingKey(binding)] || 'offline' as AgentStatus,
     lastMessage: binding.lastMessage || '已连接，点击开始聊天',
     time: binding.lastAt || binding.pairedAt, unread: binding.unread || 0, remote: true
   })));

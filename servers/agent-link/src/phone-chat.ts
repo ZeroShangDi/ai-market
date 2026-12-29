@@ -175,7 +175,8 @@ export function phoneChat(access: Access, token: string) {
         if (id && ids.includes(item.id)) channel!.progress(id, 'accepted');
       }
     },
-    notify(agent: string, text: string) {
+    notify(agent: string, text: string, taskId: string) {
+      if (running.get(agent)?.id !== taskId) return;
       const channel = channels.get(agent);
       const id = channel?.status().running;
       if (id) channel!.progress(id, 'notification', text);

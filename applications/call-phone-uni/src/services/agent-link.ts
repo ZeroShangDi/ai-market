@@ -477,7 +477,7 @@ function chatPacket(path: string, data: any): Record<string, unknown> | undefine
 async function chatRequest<T>(binding: AgentLinkBinding, base: string, path: string,
   options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number }): Promise<T> {
   // Group addressing is carried by the paired HTTP API, not the per-agent WS queue.
-  const packet = binding.agentId === '@workgroup' ? undefined : chatPacket(path, options.data);
+  const packet = ['@workgroup','@coordinator'].includes(binding.agentId) ? undefined : chatPacket(path, options.data);
   if (packet && typeof uni.connectSocket === 'function') {
     try {
       const pipe = socketFor(binding, base);
@@ -552,6 +552,7 @@ async function bindingRequest<T>(
 
 export interface LinkStatus {
   workgroup?: boolean;
+  coordinator?: boolean;
   channel?: { queuedId?: string; online: boolean; pending: number; running: string | null };
   agents?: PairAgent[];
   altBaseUrl?: string;
@@ -613,7 +614,7 @@ export async function sendMessage(
     ...(options.duration ? { duration: options.duration } : {})
   };
   const current = currentChat(binding);
-  if (binding.agentId === '@workgroup' || !current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
+  if (['@workgroup','@coordinator'].includes(binding.agentId) || !current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
   // Never switch a potentially delivered write to a legacy transport. Repeat only with the original ID.
   const pending = current.pending || [];
   if (pending.length >= 100) throw new AgentLinkError('QUEUE_FULL');

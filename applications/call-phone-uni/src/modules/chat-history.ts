@@ -14,6 +14,7 @@ export function chatHistory(rows: RemoteMessage[], url: (id: string) => string):
       text: row.text, read: row.read === true, ...(origin ? { origin } : {})
     };
     const memberId = row.direction === 'in' ? row.mentions?.[0] : row.source?.memberId;
+    if (row.mentions?.length) base.mentions=row.mentions;
     if (memberId) base.memberId = memberId;
     if (row.type === 'question') return { ...base, type: 'question', question: row, text: questionTitle(row) };
     const attachment = row.attachments?.[0];

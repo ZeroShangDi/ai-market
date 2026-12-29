@@ -25,7 +25,7 @@
       </view>
       <view v-else-if="message.attachments?.length" class="message-parts">
         <view v-if="message.text" class="bubble" :class="{ self: message.side === 'me' }">
-          <text class="text">{{ message.text }}</text>
+          <text class="text"><text v-for="(part,index) in parts" :key="index" :class="{ inlineMention:part.mention }">{{ part.text }}</text></text>
         </view>
         <view v-for="attachment in message.attachments" :key="attachment.id" class="attachment-part">
           <image v-if="attachment.type === 'image'" class="msg-image" :src="attachment.src" mode="widthFix" @tap="$emit('preview', attachment)" />
@@ -36,7 +36,7 @@
         </view>
       </view>
       <view v-else-if="message.type === 'text'" class="bubble" :class="{ self: message.side === 'me' }">
-        <text class="text">{{ message.text }}</text>
+        <text class="text"><text v-for="(part,index) in parts" :key="index" :class="{ inlineMention:part.mention }">{{ part.text }}</text></text>
       </view>
 
       <image
@@ -63,7 +63,7 @@
 
       <view v-else-if="message.type === 'call'" class="bubble call-record" :class="{ self: message.side === 'me' }">
         <ChatIcon name="phone" :size="18" color="#68778e" />
-        <text class="text">{{ message.text }}</text>
+        <text class="text"><text v-for="(part,index) in parts" :key="index" :class="{ inlineMention:part.mention }">{{ part.text }}</text></text>
       </view>
 
       <view v-else-if="message.type === 'video'" class="msg-video" @tap="$emit('play-video', message)">
@@ -98,21 +98,31 @@
 </template>
 
 <script setup lang="ts">
+import { mentionParts } from '@/modules/chat-mentions';
+import { computed } from 'vue';
 import { questionSummary, questionTitle } from '@/modules/chat-interactions';
 import ChatAvatar from './ChatAvatar.vue';
 import ChatIcon from './ChatIcon.vue';
-import { originText, type ChatMessage } from '@/types/chat';
+import { isTaskResult, originText, type ChatMessage } from '@/types/chat';
 import { chatTime, clock, fileSize } from './format';
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     message: ChatMessage;
+    mentionLabels?: string[];
     peer: { name: string; color: string; avatar?: string; fallbackAvatar?: string };
     meName?: string;
     meColor?: string;
   }>(),
   { meName: '我', meColor: '#294fdb' }
 );
+
+const parts = computed(() => {
+  const text=props.message.text || '';
+  const result = mentionParts(text, (props.mentionLabels || []).map(label => '@' + label));
+  if (isTaskResult(props.message)) result.unshift({ text: '@我 ', mention: true });
+  return result;
+});
 
 defineEmits<{
   (event: 'question', message: ChatMessage): void;
@@ -343,4 +353,5 @@ function voiceWidth(duration: number): string {
   line-height: 17px;
   color: #98a2b3;
 }
+.inlineMention { color: #125eca; font-weight: 500; }
 </style>

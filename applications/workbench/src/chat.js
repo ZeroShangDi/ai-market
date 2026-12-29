@@ -14,31 +14,232 @@
   const promptDialog = document.createElement('dialog'); promptDialog.className = 'chat-prompt'; document.body.appendChild(promptDialog);
   promptDialog.addEventListener('click', event => { const button = event.target.closest('button'); if (button?.dataset.decision || button?.dataset.answer) void submitPrompt(button); });
   try { calls = JSON.parse(localStorage.getItem('desktop-agent-calls.v1') || '[]'); if (!Array.isArray(calls)) calls = []; } catch {}
+  const COORDINATOR = '@coordinator';
   const GROUP = '@workgroup';
-  let mention = '';
-  const agents = () => [...(info?.agents || []), ...(status.workgroup ? [{ id: GROUP, name: '工作群' }] : [])];
+  const mentioned = new Map();
+  const agents = () => [...(status.coordinator ? [{id:COORDINATOR,name:'总控'}] : []),...(info?.agents || []), ...(status.workgroup ? [{ id: GROUP, name: '工作群' }] : [])];
+  function choices() {
+    const members = status.agents || [];
+    return [{id:'@coordinator',label:'总控'}, {id:'@all',label:'全体'}, ...members.map(item => ({
+      id:item.id, label:members.some(other=>other.id!==item.id && other.name===item.name) ||
+        ['总控','全体'].includes(item.name) ? item.name+'('+item.id+')' : item.name || item.id
+    }))];
+  }
+  function matchesMention(text, token, index) {
+    return text.startsWith(token, index) && !/^[\p{L}\p{N}_-]/u.test(text.slice(index + token.length));
+  }
+  function activeMentions(text) {
+    const entries = [...mentioned.entries()].sort(([a],[b])=>b.length-a.length);
+    const matches = new Map();
+    for (let i=0; i<text.length; i++) {
+      if (text[i] !== '@') continue;
+      const match = entries.find(([token]) => matchesMention(text, token, i));
+      if (match) {
+        matches.set(...match);
+        i += match[0].length - 1;
+      }
+    }
+    return matches;
+  }
   function targets(target) {
     if (target !== GROUP) return {};
-    if (mention && mention !== '@all' && !status.agents?.some(row => row.id === mention)) throw new Error('成员已离线，请重新选择');
-    return { mentions: [mention || '@coordinator'] };
+    const text = root.querySelector('.chat-input').value;
+    const ids = [];
+    for (const id of activeMentions(text).values()) {
+      if (!choices().some(item=>item.id===id)) throw new Error('提及的成员已离线');
+      ids.push(id);
+    }
+    if (ids.length>1 && ids.some(id=>id==='@all'||id===COORDINATOR)) throw new Error('全体或总控请单独提及');
+    return { mentions: ids.length ? [...new Set(ids)] : [COORDINATOR] };
   }
   function renderMembers() {
-    const select = root.querySelector('[data-group-target]');
-    if (!select) return;
-    select.hidden = selected !== GROUP;
-    if (select.hidden) return;
-    const choices = status.agents || [];
-    const html = '<option value="">@ 总控</option><option value="@all">@ 全体</option>' + choices.map(row => {
-      const name = row.name || row.id;
-      const label = choices.some(other => other.id !== row.id && other.name === name) ? name + ' · ' + row.id : name;
-      return '<option value="' + escape(row.id) + '">@ ' + escape(label) + '</option>';
-    }).join('') + (mention && mention !== '@all' && !choices.some(row => row.id === mention) ? '<option disabled value="' + escape(mention) + '">成员已离线</option>' : '');
-    if (select.dataset.options !== html) { select.innerHTML = html; select.dataset.options = html; }
-    select.value = mention;
-    select.disabled = sending.has(GROUP) || !!recorder;
+    const menu = root.querySelector('[data-group-target]');
+    if (!menu) return;
+    const input = root.querySelector('.chat-input');
+    const mirror = root.querySelector('.chat-draft-mirror');
+    const tokens = selected === GROUP ? [...activeMentions(input.value).keys()] : [];
+    mirror.hidden = !tokens.length;
+    if (tokens.length) {
+      mirror.innerHTML = highlightTokens(input.value,tokens);
+      mirror.scrollTop = input.scrollTop;
+    }
+    menu.hidden = selected !== GROUP || input.value[input.selectionStart-1] !== '@';
+    if (menu.hidden) return;
+    menu.innerHTML = choices().map(item=>'<button type="button" data-mention="'+escape(item.id)+'">@'+escape(item.label)+'</button>').join('');
+  }
+  function insertMember(id) {
+    const input = root.querySelector('.chat-input');
+    const item = choices().find(row=>row.id===id);
+    const end = input.selectionStart;
+    if (!item || input.value[end-1]!=='@') return;
+    const token = '@'+item.label;
+    input.setRangeText(token+' ',end-1,end,'end');
+    mentioned.set(token,id);
+    drafts.set(selected,input.value);
+    input.focus();
+    renderMembers();
+  }
+  // The transport may split one long assignment into several text records.
+  // Keep the original first id for navigation and copy the complete text.
+  function joinAssignments(messages) {
+    const parts = new Map();
+    const joined = [];
+    for (const row of messages) {
+      if (row.source?.reason !== 'delegation' || !row.source.taskId ||
+          row.type !== 'text' || row.direction !== 'out' || row.attachments?.length) {
+        joined.push(row);
+        continue;
+      }
+      const key = JSON.stringify([row.agent, row.source.memberId, row.source.taskId]);
+      const first = parts.get(key);
+      if (first) first.text += row.text;
+      else {
+        const assignment = { ...row };
+        parts.set(key, assignment);
+        joined.push(assignment);
+      }
+    }
+    return joined;
+  }
+  const traceLabels = new Map([
+    ['delegation','委派原文'], ['acknowledgement','受理'], ['queued','排队'],
+    ['member-question','成员提问'], ['coordinator-answer','总控答复'],
+    ['follow-up','追补要求'], ['plan-step','成员反馈'], ['plan-outline','分工'], ['review','验收']
+  ]);
+  const taskStates = new Map([
+    ['completed','已返回'], ['waiting','待答复'], ['failed','未完成'], ['interrupted','待核实']
+  ]);
+  const eventStates = new Map([
+    ['queued','排队中'], ['member-question','有疑问'], ['coordinator-answer','已答复'],
+    ['follow-up','补做中'], ['delegation','派发中'], ['acknowledgement','已接收']
+  ]);
+  function isProcess(row) {
+    return row.direction === 'out' && row.type === 'text' && !row.attachments?.length &&
+      row.source?.taskId && traceLabels.has(row.source.reason);
+  }
+  function taskGroups(items) {
+    const groups = new Map();
+    for (const row of items) {
+      const source = row.source;
+      if (row.direction !== 'out' || !source?.taskId) continue;
+      const key = source.taskId;
+      if (isProcess(row)) {
+        if (!groups.has(key)) groups.set(key, { key, events:[] });
+        const group = groups.get(key);
+        group.events.push(row);
+        if (source.taskTitle) group.title = source.taskTitle;
+        if (source.memberId) group.member = source.memberId;
+      }
+      const group = groups.get(key);
+      if (group && taskStates.has(source.taskStatus)) group.stage = source.taskStatus;
+    }
+    for (const group of groups.values()) {
+      const first = group.events[0], last = group.events.at(-1);
+      group.title ||= first.source.reason === 'delegation' ? '委派任务' : traceLabels.get(first.source.reason);
+      group.state = taskStates.get(group.stage) || eventStates.get(last.source.reason);
+      group.active = !group.stage && !!group.state;
+      group.at = last.at;
+    }
+    return [...groups.values()].sort((a,b) => Number(b.active)-Number(a.active) || b.at-a.at);
+  }
+  function taskHtml(group) {
+    const member = agents().find(a => a.id === group.member) || agent();
+    const details = group.events.map(row => {
+      const name = traceLabels.get(row.source.reason);
+      return `<section><div class="chat-task-caption"><small>${escape(name)}</small>
+        <time>${escape(timeText(row.at))}</time>
+        <button type="button" data-chat-copy="${escape(row.id)}" aria-label="复制${escape(name)}">${icon('copy')}</button></div>
+        <div class="chat-text">${inlineText(row)}</div></section>`;
+    }).join('');
+    const state = group.state ? `<span class="chat-stage" data-stage="${escape(group.stage || 'processing')}">${escape(group.state)}</span>` : '';
+    return `<details class="chat-assignment" data-task="${escape(group.key)}"><summary title="${escape(member?.name)} · ${escape(group.title)}">${avatar(member)}<strong>${escape(group.title)}</strong>${state}</summary>${details}</details>`;
+  }
+  function renderTasks(items) {
+    const groups = taskGroups(items);
+    const dock = root.querySelector('[data-task-dock]');
+    const panel = dock.querySelector('[data-task-panel]');
+    const list = panel.querySelector('[data-task-list]');
+    if (dock.dataset.owner !== selected || !groups.length) {
+      dock.closePanel();
+      list.replaceChildren();
+      list.scrollTop = 0;
+      dock.dataset.owner = selected;
+    }
+    dock.hidden = !groups.length;
+    if (!groups.length) return;
+    const active = groups.filter(group=>group.active).length;
+    dock.querySelector('[data-task-label]').textContent = active ? active+' 项进行中' : '任务 · '+groups.length;
+    dock.querySelector('[data-task-toggle]').classList.toggle('active',active>0);
+    const previous = new Map([...list.children].map(node=>[node.dataset.task,node]));
+    groups.forEach((group,i)=>{
+      let node = previous.get(group.key);
+      previous.delete(group.key);
+      const html = taskHtml(group);
+      if (node?.rendered !== html) {
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const next = template.content.firstElementChild;
+        next.rendered = html;
+        next.open = !!node?.open;
+        const focused = node?.contains(document.activeElement);
+        node?.replaceWith(next);
+        node = next;
+        if (focused) node.querySelector('summary').focus({preventScroll:true});
+      }
+      if (list.children[i] !== node) list.insertBefore(node,list.children[i] || null);
+    });
+    for (const stale of previous.values()) stale.remove();
+  }
+  function mountTaskDock() {
+    const dock = root.querySelector('[data-task-dock]');
+    const toggle = dock.querySelector('[data-task-toggle]');
+    const panel = dock.querySelector('[data-task-panel]');
+    let pinned = false;
+    function show(visible) {
+      panel.hidden = !visible;
+      toggle.setAttribute('aria-expanded',String(visible));
+    }
+    dock.closePanel = () => { pinned = false; show(false); };
+    dock.addEventListener('mouseenter',()=>show(true));
+    dock.addEventListener('mouseleave',()=>{ if (!pinned) show(false); });
+    toggle.addEventListener('click',()=>{
+      pinned = !pinned;
+      show(pinned);
+    });
+    panel.addEventListener('click',()=>{ pinned = true; });
+    root.addEventListener('pointerdown',e=>{ if (!dock.contains(e.target)) dock.closePanel(); });
+    root.addEventListener('focusin',e=>{ if (!dock.contains(e.target)) dock.closePanel(); });
+    root.addEventListener('keydown',e=>{
+      if (e.key !== 'Escape' || panel.hidden) return;
+      dock.closePanel();
+      toggle.focus();
+    });
+  }
+  const isResult = row => row.direction==='out' && row.source?.taskStatus==='completed' &&
+    ['fc-call','group-all','fc-plan'].includes(row.source?.reason) && !!row.text && !row.attachments?.length;
+  const resultCursor = new Map();
+  function inlineText(row) {
+    const tokens = (row.mentions || []).map(id=>choices().find(item=>item.id===id))
+      .filter(Boolean).map(item=>'@'+item.label).sort((a,b)=>b.length-a.length);
+    return highlightTokens(row.text || '', tokens);
+  }
+  function highlightTokens(text, tokens) {
+    if (!tokens.length) return escape(text);
+    let html = '', start=0;
+    for (let i=0;i<text.length;i++) {
+      if (text[i]!=='@') continue;
+      const token=tokens.find(value => matchesMention(text, value, i));
+      if (!token) continue;
+      html += escape(text.slice(start,i))+'<span class="chat-at">'+escape(token)+'</span>';
+      start=i+token.length;
+      i=start-1;
+    }
+    return html+escape(text.slice(start));
   }
   let query = '', chatUnavailable = false;
   function presentation(a) {
+    if (a?.id === COORDINATOR) return { canSend:!chatUnavailable, tone:chatUnavailable?'bad':'ok',
+      label:chatUnavailable?'未连接':'总控', detail:'自动调度' };
     if (a?.id === GROUP) {
       const count = status.agents?.length || 0;
       return { canSend: !chatUnavailable && count > 0, tone: count ? 'ok' : 'bad',
@@ -72,6 +273,7 @@
     return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : date.toLocaleDateString([], { month: 'numeric', day: 'numeric' });
   }
   const icons = {
+    tasks: '<path d="m3 6 2 2 3-4m-5 9 2 2 3-4m-5 9 2 2 3-4M12 6h9M12 13h9M12 20h9"/>',
     copy: '<rect x="4" y="7" width="12" height="14" rx="2"/><path d="M8 4V3h10a2 2 0 0 1 2 2v11h-1"/>',
     search: '<circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/>',
     send: '<path d="m3 10 18-7-7 18-3-8zM11 13 21 3"/>',
@@ -106,8 +308,8 @@
     try {
       const [page, current] = await Promise.all([api.chatHistory(), api.chatStatus()]);
       chatUnavailable = false;
-      rows = page.messages || []; status = current;
-      const next = JSON.stringify([rows, status.activityByAgent, status.agents, status.workgroup]);
+      rows = joinAssignments(page.messages || []); status = current;
+      const next = JSON.stringify([rows, status.activityByAgent, status.agents, status.coordinator, status.workgroup]);
       if (fingerprint !== next) {
         fingerprint = next;
         renderMessages(); renderList();
@@ -126,10 +328,10 @@
   function renderList() {
     if (!root) return;
     const needle = query.trim().toLowerCase();
-    const directory = agents().sort((a,b) => Number(b.id === GROUP) - Number(a.id === GROUP));
+    const directory = agents().sort((a,b) => Number(b.id === COORDINATOR) - Number(a.id === COORDINATOR) || Number(b.id === GROUP) - Number(a.id === GROUP));
     const items = directory.map(a => {
       const history = rows.filter(m => m.agent === a.id);
-      const last = history.at(-1), view = presentation(a);
+      const last = history.findLast(row=>!isProcess(row)), view = presentation(a);
       const draft = a.id !== selected && (drafts.get(a.id)?.trim() || (queued(a.id).length ? `${queued(a.id).length} 个附件` : ''));
       let previewAt = last?.at;
       let preview = draft ? '[草稿] ' + draft : last ? label(last) : view.canSend ? '开始聊天' : '暂无消息';
@@ -140,8 +342,9 @@
         const text = label(match), start = Math.max(0, text.toLowerCase().indexOf(needle) - 12);
         preview = (start ? '…' : '') + text.slice(start);
       }
-      const unread = a.id !== selected && history.some(m => m.direction === 'out' && m.seq > (seen.get(a.id) || 0));
-      return `<button class="chat-friend ${a.id === selected ? 'active' : ''}" title="${escape(view.detail)}" data-chat-agent="${escape(a.id)}" aria-pressed="${a.id === selected}">${avatar(a)}<span class="chat-friend-copy"><span class="chat-friend-title"><b>${escape(a.name)}</b><time>${escape(timeText(previewAt))}</time></span><span class="chat-friend-state ${view.tone}"><i></i>${escape(a.surface === 'cli' ? 'CLI' : '桌面')} · ${escape(view.label)}</span><span class="chat-friend-preview">${escape(preview.slice(0, 60))}</span></span>${unread ? '<span class="chat-unread" aria-label="有未读消息"></span>' : ''}</button>`;
+      const waiting = history.some(m=>['question','approval'].includes(m.type) && unresolved(m));
+      const unread = a.id !== selected && history.some(m => !isProcess(m) && m.direction === 'out' && m.seq > (seen.get(a.id) || 0));
+      return `<button class="chat-friend ${a.id === selected ? 'active' : ''}" title="${escape(view.detail)}" data-chat-agent="${escape(a.id)}" aria-pressed="${a.id === selected}">${avatar(a)}<span class="chat-friend-copy"><span class="chat-friend-title"><b>${escape(a.name)}</b><time>${escape(timeText(previewAt))}</time></span><span class="chat-friend-state ${view.tone}"><i></i>${escape(a.surface === 'cli' ? 'CLI' : '桌面')} · ${escape(view.label)}</span><span class="chat-friend-preview">${escape((waiting ? '待你处理 · ' : '')+preview.slice(0, 60))}</span></span>${unread ? '<span class="chat-unread" aria-label="有未读消息"></span>' : ''}</button>`;
     }).filter(Boolean);
     root.querySelector('[data-chat-count]').textContent = needle ? `${items.length} / ${directory.length}` : `${directory.length} ${status.workgroup ? '个会话' : '位 Agent'}`;
     root.querySelector('.chat-friend-items').innerHTML = items.join('') || '<div class="chat-empty">没有匹配的 Agent</div>';
@@ -186,28 +389,38 @@
   function attachmentHtml(row, file) {
     const id = escape(file.id), url = urls.get(file.id), kind = attachmentKind(row, file);
     if (url === null) return `<button class="btn ghost" data-chat-retry="${id}">附件加载失败，重试</button>`;
-    if (kind === 'image') return url ? `<button class="chat-image-button" data-chat-preview="${id}"><img class="chat-image" data-media="${id}" src="${url}" alt="图片"></button>` : '<span>图片加载中…</span>';
+    if (kind === 'image') return url ? `<button class="chat-image-button" data-chat-preview="${id}" data-name="${escape(file.name)}"><img class="chat-image" data-media="${id}" src="${url}" alt="图片"></button>` : '<span>图片加载中…</span>';
     if (kind === 'audio') return url ? `<audio controls data-media="${id}" src="${url}"></audio>` : '<span>语音加载中…</span>';
     return `<button class="chat-file-card" data-chat-save="${id}" data-name="${escape(file.name)}" title="${escape(file.name)}"><span><b>${escape(file.name)}</b><small>${sizeLabel(file.size)} · 点击保存</small></span>${icon('file')}</button>`;
   }
   function messageHtml(row) {
     const files = row.attachments || [];
     let body = files.map(file => attachmentHtml(row, file)).join('');
-    if (!files.length || (row.text && row.type !== 'audio')) body += `<div class="chat-text">${escape(row.text)}</div>`;
+    if (!files.length || (row.text && row.type !== 'audio')) body += `<div class="chat-text">${inlineText(row)}</div>`;
     if (row.type === 'approval' || row.type === 'question') {
       body = `<b>${escape(row.title || row.text)}</b><p class="chat-text">${escape(row.reason || '')}</p>`;
+      if (row.type === 'question') {
+        body += (row.questions || []).map(q=>'<div class="chat-text">'+escape(q.question)+'</div>').join('');
+        if (row.answers?.length) {
+          const replies = row.answers.flatMap(a=>[...(a.selected || []),a.custom].filter(Boolean));
+          if (replies.length) body += '<div class="chat-text chat-human-answer">你的回答：'+escape(replies.join('、'))+'</div>';
+        }
+      }
       if (unresolved(row)) body += `<button class="btn primary" data-chat-prompt="${escape(row.id)}">查看并答复</button>`;
-      else body += '<span class="muted">已处理或已过期</span>';
+      else body += '<span class="muted">'+({
+        submitted:'已提交，等待送达',answered:'已送达',unconfirmed:'尚未确认送达',expired:'已过期',closed:'已关闭'
+      }[row.status] || '已处理或已过期')+'</span>';
     }
+    if (isResult(row)) body='<span class="chat-at chat-result-tag">@我 </span>'+body;
     const source = row.source ? row.source.target === 'agent' ? ['桌面 Agent', row.source.backend].filter(Boolean).join(' · ') : '快速回复' : '';
     const mine = row.direction === 'in';
     const memberId = mine ? row.mentions?.[0] : row.source?.memberId;
     const a = agents().find(a => a.id === (memberId || row.agent));
-    if (row.agent === GROUP) {
+    if (row.agent === GROUP && !mine) {
       const name = memberId === '@coordinator' ? '总控' : memberId === '@all' ? '全体' : memberId ? a?.name || memberId : '总控';
       body = '<small class="chat-member">' + (mine ? '@ ' : '') + escape(name) + '</small>' + body;
     }
-    return `<article class="chat-message ${mine ? 'mine' : row.source?.backend === 'router' && row.type === 'text' ? 'receipt' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble-wrap"><div class="chat-bubble">${body}</div><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}" aria-label="复制" title="复制">${icon('copy')}</button></div></div><div class="chat-meta"><small title="${escape(source)}">${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : row.source?.target === 'llm' ? '快速回复' : ''}</small></div></div></article>`;
+    return `<article class="chat-message ${mine ? 'mine' : row.source?.backend === 'router' && row.type === 'text' ? 'receipt' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble-wrap"><div class="chat-bubble">${body}</div><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}" aria-label="复制" title="复制">${icon('copy')}</button><div class="chat-meta"><small title="${escape(source)}">${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : row.source?.target === 'llm' ? '快速回复' : ''}</small></div></div></div></div></article>`;
   }
   async function loadMedia(file) {
     if (urls.has(file.id)) return;
@@ -229,8 +442,40 @@
     const container = root.querySelector('.chat-messages');
     const bottom = nearEnd(container);
     const items = rows.filter(m => m.agent === selected);
+    const inbox = root.querySelector('[data-chat-pending]');
+    const pending = items.filter(row=>['approval','question'].includes(row.type) && unresolved(row));
+    inbox.hidden = !pending.length;
+    inbox.textContent = '待你处理 · '+pending.length;
+    inbox.onclick = () => {
+      const last = pending.findIndex(row=>row.id===promptDialog.dataset.message);
+      const row = pending[(last+1) % pending.length];
+      if (!row || promptDialog.open) return;
+      const card = [...container.children].find(node=>node.dataset.message===row.id);
+      card?.scrollIntoView?.({block:'center'});
+      showPrompt(row);
+    };
+    const jump = root.querySelector('[data-jump-result]');
+    const results = items.filter(isResult);
+    if (jump) {
+      jump.hidden = !results.length;
+      jump.textContent = '@我 · '+results.length;
+      jump.onclick = () => {
+        const previous = results.findIndex(row=>row.id===resultCursor.get(selected));
+        const row = results[previous>0 ? previous-1 : results.length-1];
+        const node = [...container.children].find(item=>item.dataset.message===row.id);
+        if (!node) return;
+        resultCursor.set(selected,row.id);
+        node.scrollIntoView?.({block:'center',behavior:'smooth'});
+        node.animate?.([{background:'#cedfff'},{background:'transparent'}],1600);
+      };
+    }
     seen.set(selected, Math.max(seen.get(selected) || 0, ...items.map(m => m.seq)));
-    const visible = items.map(row => ({ key: row.id, at: row.at, signature: JSON.stringify([row, row.attachments?.map(file => urls.get(file.id)), ['approval', 'question'].includes(row.type) && unresolved(row)]), html: messageHtml(row) }));
+    renderTasks(items);
+    const visible = items.filter(row=>!isProcess(row)).map(row => ({
+      key:row.id, at:row.at, html:messageHtml(row),
+      signature:JSON.stringify([row, row.attachments?.map(file => urls.get(file.id)),
+        ['approval','question'].includes(row.type) && unresolved(row)])
+    }));
     for (const c of calls.filter(c => c.agent === selected)) visible.push({ key: `call-${c.at}`, at: c.at, signature: JSON.stringify(c), html: `<div class="chat-call-record">语音通话 · ${escape(c.result)} · ${c.duration} 秒 · ${escape(new Date(c.at).toLocaleString())}</div>` });
     visible.sort((a, b) => a.at - b.at);
     const keys = new Set(visible.map(item => item.key));
@@ -240,6 +485,7 @@
       if (!node || node.dataset.signature !== item.signature) {
         const template = document.createElement('template'); template.innerHTML = item.html;
         const next = template.content.firstElementChild; next.dataset.key = item.key; next.dataset.signature = item.signature;
+        if (node?.querySelector?.('details[open]')) next.querySelector('details')?.setAttribute('open','');
         if (node) node.replaceWith(next); node = next;
       }
       if (container.children[index] !== node) container.insertBefore(node, container.children[index] || null);
@@ -342,7 +588,7 @@
       if (retries.get(target)?.signature !== signature) retries.set(target, { signature, clientId: crypto.randomUUID() });
       await api.chatSend({ agent: target, ...routing, text, type, clientId: retries.get(target).clientId, ...(items.length ? { attachments } : {}) });
       discard(target);
-      if (drafts.get(target) === draft) drafts.delete(target);
+      if (drafts.get(target) === draft) { drafts.delete(target); if (target===GROUP) mentioned.clear(); }
       const current = root?.querySelector('.chat-input');
       if (target === selected && current?.value === draft) current.value = '';
       renderList();
@@ -360,6 +606,17 @@
     const attachment = await uploadFile(file);
     requireSend(target);
     await api.chatSend({ agent: target, ...routing, text: '', type: 'audio', clientId: crypto.randomUUID(), attachments: [attachment], duration });
+    if (target === GROUP) {
+      let draft = drafts.get(target) || '';
+      for (const [token,id] of mentioned) {
+        if (routing.mentions?.includes(id)) {
+          draft = draft.replaceAll(token, (value, index, text) => matchesMention(text, value, index) ? '' : value);
+          mentioned.delete(token);
+        }
+      }
+      drafts.set(target,draft.trim());
+      if (selected === target) root.querySelector('.chat-input').value = draft.trim();
+    }
     await tick();
   }
   async function startRecording() {
@@ -453,8 +710,12 @@
       info = value;
       if (root?.isConnected && root.parentElement === container) { renderList(); renderStatus(); return; }
       root = document.createElement('section'); root.className = 'desktop-chat';
-      root.innerHTML = `<aside class="chat-friends" aria-label="Agent 会话"><div class="chat-list-head"><h2>会话</h2><span data-chat-count></span></div><label class="chat-filter">${icon('search')}<input type="search" class="chat-search" aria-label="搜索 Agent 或消息" placeholder="搜索 Agent 或消息"></label><div class="chat-friend-items"></div></aside><section class="chat-detail"><header class="chat-heading"><div class="chat-peer"><span data-chat-avatar></span><div><h2><span data-chat-name></span><small data-chat-thinking aria-live="polite"></small></h2><small data-chat-status tabindex="0"></small><small data-chat-origin></small></div></div><button class="chat-icon-button" aria-label="语音通话" data-chat-call>${icon('phone')}</button></header><p data-chat-error role="status"></p><div class="chat-messages" aria-label="聊天消息"></div><div class="chat-call" hidden><b data-call-state></b><p data-call-transcript></p><button class="btn ghost" data-chat-mute>静音</button><button class="btn" data-chat-hangup>挂断</button></div><div class="chat-compose"><div class="chat-tray" aria-label="待发送附件" hidden></div><textarea class="chat-input" maxlength="500" aria-label="消息" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea><div class="chat-toolbar"><select class="chat-mention" data-group-target aria-label="选择工作群成员" hidden></select><button class="chat-icon-button" aria-label="图片" data-chat-image>${icon('image')}</button><button class="chat-icon-button" aria-label="文件" data-chat-file>${icon('file')}</button><button class="chat-icon-button" aria-label="录音" data-chat-record>${icon('mic')}<span>录音</span></button><button class="btn ghost" data-chat-cancel-record hidden>取消录音</button><button class="btn primary" data-chat-send>${icon('send')}发送</button></div></div></section><dialog class="chat-preview"><form method="dialog"><button class="btn ghost">关闭</button></form><img alt="图片预览"></dialog>`;
+      root.innerHTML = `<aside class="chat-friends" aria-label="Agent 会话"><div class="chat-list-head"><h2>会话</h2><span data-chat-count></span></div><label class="chat-filter">${icon('search')}<input type="search" class="chat-search" aria-label="搜索 Agent 或消息" placeholder="搜索 Agent 或消息"></label><div class="chat-friend-items"></div></aside><section class="chat-detail"><header class="chat-heading"><div class="chat-peer"><span data-chat-avatar></span><div><h2><span data-chat-name></span><small data-chat-thinking aria-live="polite"></small></h2><small data-chat-status tabindex="0"></small><small data-chat-origin></small></div></div><div class="chat-task-dock" data-task-dock hidden>
+        <button type="button" data-task-toggle aria-expanded="false" aria-controls="chat-task-panel">${icon('tasks')}<span data-task-label></span></button>
+        <div id="chat-task-panel" data-task-panel hidden><div data-task-list role="region" aria-label="会话任务"></div></div>
+      </div><button class="btn ghost" data-chat-pending hidden></button><button class="btn ghost chat-at" data-jump-result hidden></button><button class="chat-icon-button" aria-label="语音通话" data-chat-call>${icon('phone')}</button></header><p data-chat-error role="status"></p><div class="chat-messages" aria-label="聊天消息"></div><div class="chat-call" hidden><b data-call-state></b><p data-call-transcript></p><button class="btn ghost" data-chat-mute>静音</button><button class="btn" data-chat-hangup>挂断</button></div><div class="chat-compose"><div class="chat-tray" aria-label="待发送附件" hidden></div><div class="chat-draft"><div class="chat-draft-mirror" aria-hidden="true" hidden></div><textarea class="chat-input" maxlength="500" aria-label="消息" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea></div><div class="chat-toolbar"><div class="chat-mention" data-group-target aria-label="工作群成员" hidden></div><button class="chat-icon-button" aria-label="图片" data-chat-image>${icon('image')}</button><button class="chat-icon-button" aria-label="文件" data-chat-file>${icon('file')}</button><button class="chat-icon-button" aria-label="录音" data-chat-record>${icon('mic')}<span>录音</span></button><button class="btn ghost" data-chat-cancel-record hidden>取消录音</button><button class="btn primary" data-chat-send>${icon('send')}发送</button></div></div></section><dialog class="chat-preview"><form method="dialog"><button class="btn ghost">关闭</button> <button type="button" class="btn primary" data-preview-save hidden>另存为</button></form><img alt="图片预览"></dialog>`;
       container.replaceChildren(root);
+      mountTaskDock();
       if (!agents().some(a => a.id === selected)) selected = agents()[0]?.id || '';
       root.querySelector('.chat-input').value = drafts.get(selected) || ''; renderQueue();
       root.querySelector('.chat-search').value = query;
@@ -489,18 +750,20 @@
         const id = event.target.dataset.media;
         if (id) { const url = urls.get(id); if (url) URL.revokeObjectURL(url); urls.set(id, null); renderMessages(); }
       }, true);
-      root.addEventListener('input', e => { if (e.target.matches('.chat-input')) drafts.set(selected, e.target.value); if (e.target.matches('.chat-search')) { query = e.target.value; renderList(); } });
-      root.addEventListener('change', e => {
-        if (!e.target.matches('[data-group-target]')) return;
-        mention = e.target.value;
-        root.querySelector('.chat-input').focus();
+      root.addEventListener('scroll', e => {
+        if (e.target.matches('.chat-input')) root.querySelector('.chat-draft-mirror').scrollTop = e.target.scrollTop;
+      }, true);
+      root.addEventListener('input', e => {
+        if (e.target.matches(".chat-search")) { query = e.target.value; renderList(); return; }
+        if (e.target.matches(".chat-input")) drafts.set(selected, e.target.value);
+        if (!e.target.matches('.chat-input') || selected!==GROUP) return;
+        const active = activeMentions(e.target.value);
+        for (const token of mentioned.keys()) if (!active.has(token)) mentioned.delete(token);
+        renderMembers();
       });
-      root.addEventListener('keydown', e => {
-        if (selected !== GROUP || e.key !== '@' || !e.target.matches('.chat-input') || e.target.value || e.isComposing) return;
-        e.preventDefault();
-        const select = root.querySelector('[data-group-target]');
-        select.focus();
-        select.showPicker?.();
+      root.addEventListener('click', e => {
+        const id=e.target.closest('[data-mention]')?.dataset.mention;
+        if (id) insertMember(id);
       });
       root.addEventListener('keydown', e => { if (e.target.matches('.chat-input') && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void sendText(); } });
       root.addEventListener('click', async e => {
@@ -516,12 +779,23 @@
           else if (button.dataset.chatSave) { if (await api.chatSaveFile({ id: button.dataset.chatSave, name: button.dataset.name })) window.chatToast('附件已保存'); }
           else if (button.dataset.chatCopy) { const row = rows.find(m => m.id === button.dataset.chatCopy); await navigator.clipboard.writeText(label(row)); window.chatToast('已复制'); }
           else if (button.dataset.removeFile && !sending.has(selected)) discard(selected, button.dataset.removeFile);
-          else if (button.dataset.draftPreview) {
+          else if (button.dataset.draftPreview || button.dataset.chatPreview) {
             const preview = root.querySelector('.chat-preview');
-            preview.querySelector('img').src = queued(selected).find(item => item.id === button.dataset.draftPreview).url;
+            const save = preview.querySelector('[data-preview-save]');
+            const id = button.dataset.chatPreview;
+            save.hidden = !id;
+            if (id) save.dataset.chatSave = id;
+            else delete save.dataset.chatSave;
+            preview.onclose = () => {
+              delete save.dataset.chatSave;
+              delete save.dataset.name;
+              save.hidden = true;
+            };
+            save.dataset.name = button.dataset.name || '';
+            preview.querySelector('img').src = id ? urls.get(id)
+              : queued(selected).find(item => item.id === button.dataset.draftPreview).url;
             preview.showModal();
           }
-          else if (button.dataset.chatPreview) { const preview = root.querySelector('.chat-preview'); preview.querySelector('img').src = urls.get(button.dataset.chatPreview); preview.showModal(); }
           else if (button.dataset.chatPrompt) showPrompt(rows.find(m => m.id === button.dataset.chatPrompt));
           else if (button.dataset.decision || button.dataset.answer) await submitPrompt(button);
           else if (button.hasAttribute('data-chat-cancel-record')) { mediaStop(); }

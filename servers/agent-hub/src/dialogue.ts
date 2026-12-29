@@ -12,6 +12,11 @@ export interface DialogueAttachment {
 export type CallHistory = Array<{role: 'user' | 'assistant'; content: string}>;
 
 export interface DialogueMeta {
+  onQueued?: () => void;
+  task?: { id: string } & (
+    | { sessionMode: 'new'; parent?: never }
+    | { sessionMode: 'continue'; parent: string }
+  );
   history?: CallHistory;
   onText?: (text: string) => Promise<void>;
   signal?: AbortSignal;
@@ -26,6 +31,7 @@ export interface DialogueBackend {
   readonly name: string;
   streamRequest?: LlmClient['streamRequest'];
   request?: LlmClient['request'];
+  readonly taskSessions?: boolean;
   stopTurn?(signal: AbortSignal): Promise<boolean>;
   reply(text: string, attachments?: DialogueAttachment[], meta?: DialogueMeta): Promise<string>;
   read?(query: 'status' | 'history'): Promise<unknown>;

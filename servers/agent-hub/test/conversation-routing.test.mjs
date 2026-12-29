@@ -162,7 +162,8 @@ test('early failure prevents a late model receipt from contradicting the error',
   model.resolve('正在处理。');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /offline/);
+  assert.match(sent[0], /没能接通|无法确认执行结果/);
+  assert.doesNotMatch(sent[0], /offline/);
 });
 
 test('an explicit no-tools clause is preserved for speech and text before semantic routing', async () => {

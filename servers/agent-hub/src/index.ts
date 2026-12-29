@@ -1,3 +1,4 @@
+import { ContextSession } from './context-session.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -81,7 +82,7 @@ export function buildConfiguredEntry(config: AgentConfig): AgentEntry {
       const endpoint = process.env.CMB_CONTROLLER_URL || '';
       const token = process.env.CMB_CONTROLLER_TOKEN || '';
       if (!endpoint || !token) throw new Error('CMB 控制器未启动');
-      const dialogue = new ControllerDialogue({ endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
+      const dialogue = new ControllerDialogue({ concurrency: Number(process.env.HUB_AGENT_CONCURRENCY || 3), endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
       return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
     case 'cmb': {
@@ -150,7 +151,8 @@ async function main() {
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
   const mode = loadConversationPlugin().normalizeMode(process.env.HUB_CONVERSATION_MODE, Boolean(config));
-  const chat = new ChatService(registry, transcriber, configuredRouter(config), mode);
+  const chat = new ChatService(registry, transcriber, configuredRouter(config), mode,
+    new ContextSession(path.join(dataDir, 'context-session.json')));
   const managed = Boolean(process.env.CMB_CONTROLLER_URL);
   let refreshingController = false;
   let link: AgentLinkClient | null = null;

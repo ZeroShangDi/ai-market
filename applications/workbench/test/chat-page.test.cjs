@@ -10,7 +10,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function page(id, extra = []) {
   const nodes = new Map(), handlers = {};
   function get(key) {
-    if (!nodes.has(key)) nodes.set(key, { children: [], dataset: {}, setAttribute() {}, getAttribute: () => '' });
+    if (!nodes.has(key)) nodes.set(key, { querySelector: get, addEventListener() {}, replaceChildren() {}, children: [], dataset: {}, setAttribute() {}, getAttribute: () => '' });
     return nodes.get(key);
   }
   const root = {

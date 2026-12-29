@@ -40,7 +40,7 @@ it('desktop identity works without pairing, persists shared messages, scopes ret
     expect(history.messages.find((m: { title: string }) => m.title === '重启前待办').status).toBe('expired');
     expect(history.messages.some((m: { text: string }) => m.text === 'reply')).toBe(true);
     const group = { agent:'@workgroup', text:'检查', clientId:'group-1', mentions:['codex'] };
-    for (const mentions of [['missing'],['codex','claude'],null]) {
+    for (const mentions of [['missing'],['codex','codex'],['@all','claude'],['codex','missing'],null]) {
       expect((await request('desktop/messages', { ...group, mentions })).status).toBe(409);
     }
     expect((await request('desktop/messages', group)).status).toBe(200);
@@ -50,6 +50,8 @@ it('desktop identity works without pairing, persists shared messages, scopes ret
     expect((await request('desktop/messages', undefined, paired.token)).status).toBe(401);
     expect((await request('messages', { ...group, clientId:'group-2', mentions:[] }, paired.token)).status).toBe(200);
     expect(link.messagesAfter(0, '@workgroup')).toHaveLength(2);
+    expect((await request('messages', { ...group, clientId:'multi', mentions:['codex','claude'],recipients:['fake'] }, paired.token)).status).toBe(200);
+    expect(link.messagesAfter(0,'@workgroup').at(-1)?.recipients).toEqual(['codex','claude']);
     const phoneHistory = await (await request('messages', undefined, paired.token)).json();
     expect(phoneHistory.messages.some((m: { text: string }) => m.text === 'reply')).toBe(true);
     expect((await request('desktop/voice/session', { agent: 'codex' })).status).toBe(503);

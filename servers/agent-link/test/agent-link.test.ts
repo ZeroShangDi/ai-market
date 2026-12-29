@@ -117,6 +117,36 @@ describe('agent-link', () => {
   });
   const history = async () => (await (await fetch(started.baseUrl + '/api/messages?after=0', { headers: headers() })).json()).messages;
 
+  it('清除最新会话及全部记录后，重启仍保留消息序号', async () => {
+    const file = path.join(dataDir, 'phone-link.json');
+    for (const agent of ['dsh','@coordinator']) {
+      await postHost('send',{agent,text:'synthetic'});
+    }
+    for (const remaining of [1,0]) {
+      await link.stop();
+      const data = JSON.parse(fs.readFileSync(file,'utf8'));
+      data.messages = data.messages.slice(0,remaining);
+      fs.writeFileSync(file,JSON.stringify(data));
+      link = createPhoneLink({dataDir,agentName:'dsh',port:0,host:'127.0.0.1'});
+      started = await link.start();
+      const status = await fetch(started.baseUrl+'/api/host/status',{headers:{Authorization:'Bearer '+started.hostToken}});
+      expect((await status.json()).cursor).toBe(2);
+      expect(link.messagesAfter(2)).toHaveLength(0);
+    }
+    await postHost('send',{text:'next'});
+    expect(link.messagesAfter(2)[0].seq).toBe(3);
+  });
+
+  it('过程记录保留关联但不参与任务结算', async () => {
+    const source = { target:'agent', taskId:'linked' };
+    await postHost('send', { text:'原文', source:{ ...source, reason:'delegation' } });
+    await postHost('send', { text:'收到', source:{ ...source, taskStatus:'processing' } });
+    const rows = await history();
+    expect(rows[0].source.taskId).toBe('linked');
+    expect(rows[0].source.taskStatus).toBeUndefined();
+    expect(rows[1].source.taskStatus).toBe('processing');
+  });
+
   it('同一 Agent 并发回执按任务关联，失败和乱序结果独立结算', async () => {
     for (const [taskId, taskStatus] of [['a', 'processing'], ['b', 'processing'], ['b', 'failed'], ['c', 'completed'], ['c', 'processing']]) {
       await postHost('send', { text: taskId, source: { target: 'agent', taskId, taskStatus } });

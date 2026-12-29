@@ -27,6 +27,7 @@ export interface IncomingMessage {
 }
 
 export interface ReplySource {
+  taskTitle?: string;
   memberId?: string;
   taskId?: string;
   taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted';

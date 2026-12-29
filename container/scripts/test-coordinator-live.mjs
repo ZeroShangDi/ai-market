@@ -62,7 +62,7 @@ test('live coordinator remembers across windows, delegates once and preserves co
       mentions:agent === '@workgroup' ? ['@coordinator'] : undefined });
     await chat.handle(input);
     const last = rows.at(-1);
-    assert.ok(last.direction === 'out' && last.source && last.agent === agent);
+    assert.ok(last.direction === 'out' && last.source && last.agent === agent, 'Unexpected live test reply: ' + last.text);
     return last.text;
   }
   const code = '蓝鹭' + randomInt(1000, 9999);
@@ -77,11 +77,11 @@ test('live coordinator remembers across windows, delegates once and preserves co
   const failure = await ask('让 Codex 执行回归检查。');
   assert.deepEqual(calls, ['codex','codex']);
   assert.ok(failure.includes('配置') && !failure.includes(String(total)) && !failure.includes('清点'),
-    'execution report must use only the second result');
+    'execution report must use only the second result: '+failure);
   const summary = await ask('刚才这两件事都办好了吗？只总结，保留阿拉伯数字。');
   assert.ok(summary.includes(String(total)) && summary.includes('配置') &&
     !/(?:两件事|两项任务)都(?:还)?(?:没有|没|已|已经)?(?:完成|办好|办成)/.test(summary),
-    'summary must distinguish the inventory result from the missing configuration');
+    'summary must distinguish the inventory result from the missing configuration: '+summary);
   assert.deepEqual(calls, ['codex','codex']);
   // Isolate the follow-up from the earlier completed task and its in-memory ledger.
   chat.stop();
@@ -99,7 +99,7 @@ test('live coordinator remembers across windows, delegates once and preserves co
     const route = rows.at(-1).source.reason;
     assert.ok(numbers.includes(String(total)), 'missing total on ' + route);
     assert.ok(numbers.includes(String(missing)), 'missing deficit number on ' + route);
-    assert.ok(new RegExp('缺[^。\\d]{0,8}' + missing + '(?!\\d)').test(value), 'deficit wording not recognized on ' + route);
+    assert.ok(new RegExp('缺[^。\\d]{0,8}' + missing + '(?!\\d)').test(value), 'deficit wording not recognized on ' + route + ': ' + value);
   }
   const followup = await ask('那你不能直接去安排吗？用阿拉伯数字汇报总数和缺少的数量。');
   assert.deepEqual(calls, ['codex'], 'follow-up route: ' + rows.at(-1).source.reason);
@@ -267,4 +267,38 @@ test('paired phone delegates through the live coordinator while desktop asks for
     await server.stop();
     rmSync(dir,{recursive:true,force:true});
   }
+});
+
+test('live standalone coordinator plans distinct work and reads current capacity without redispatch', {
+  skip:!process.env.HUB_TEST_SETTINGS, timeout:120000
+}, async t=>{
+  const dialogue=liveDialogue();
+  const sent=[],calls=[];
+  const counts=[randomInt(32,65),randomInt(105,150)];
+  const ids=['alpha','beta'];
+  const chat=new ChatService(new AgentRegistry(ids.map((id,i)=>({
+    id,name:id,state:'ready',workspace:'test/'+id,dialogue,
+    agent:{name:id,reply:async(text,files,meta)=>{
+      assert.ok(text.trim());
+      assert.doesNotMatch(text, /受委派的执行成员|^\s*\{\s*"message"/u);
+      calls.push(id);
+      await meta.onAccepted();
+      return id+' 已完成只读检查，文件共 '+counts[i]+' 个。';
+    }}
+  }))));
+  t.after(()=>chat.stop());
+  chat.attach({send:async(text,files,source,agent)=>sent.push({text,source,agent})});
+  async function ask(text){
+    await chat.handle({id:'in-'+sent.length,direction:'in',agent:'@coordinator',text});
+    assert.equal(sent.at(-1).agent,'@coordinator');
+    return sent.at(-1);
+  }
+  const result=await ask('请让 alpha 和 beta 分别只读清点各自目录的文件数量，两个任务并行执行，最后分别汇报阿拉伯数字。');
+  assert.deepEqual(calls.sort(),ids);
+  assert.equal(result.source.reason,'fc-plan');
+  assert.ok(counts.every(value=>result.text.includes(String(value))),result.text);
+  const status=await ask('请调用只读工具核对有多少成员在线、有几个正在工作、保留多少项任务。用阿拉伯数字回答。');
+  assert.equal(status.source.reason,'fc-inspect');
+  assert.ok(status.text.includes('2') && status.text.includes('0'),status.text);
+  assert.deepEqual(calls.sort(),ids);
 });
