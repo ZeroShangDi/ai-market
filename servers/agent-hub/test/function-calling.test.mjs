@@ -1245,7 +1245,7 @@ test('parallel progress remains readable on model failures without leaking other
       if (!answer) throw Error('network error');
       return answer;
     },null,{coordinator:true,origin:'room',directory,index});
-    assert.equal(result.text,'绘图、校对：已接手。');
+    assert.equal(result.text,'绘图、校对，已接手。');
   }
 });
 
@@ -1257,4 +1257,24 @@ test('parallel progress respects cancellation instead of delivering stale progre
   await assert.rejects(plan({text:'两项工作进度如何？',origin:'room',coordinator:true,directory,index,attachments:[]},{
     request:async()=>{cancel.abort();throw cancel.signal.reason;}
   },'auto',cancel.signal),{name:'AbortError'});
+});
+
+test('local status survives a single remaining task, completion races and a failed model',async()=>{
+  const directory=[{id:'member',name:'Member',ready:true,execute:true}];
+  const current={id:'1',title:'排版',agentId:'member',origin:'room',status:'等待人工确认',finished:false};
+  const other={...current,id:'2',origin:'other',title:'私聊内容'};
+  for (const finished of [false,true]) {
+    const latest={...current,finished,status:finished?'已返回结果':'等待人工确认'};
+    const requests=[];
+    const {result}=await run('进度如何了？',async(rows,tools)=>{
+      requests.push({tools,body:rows.at(-1).content});
+      throw Error('network error');
+    },null,{coordinator:true,origin:'room',directory,index:[current,other],refreshIndex:()=>[latest,other]});
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].tools,undefined);
+    assert.ok(!requests[0].body.includes(other.title));
+    assert.match(result.text,/排版/);
+    assert.ok(result.text.includes(latest.status));
+    assert.doesNotMatch(result.text,/私聊内容/);
+  }
 });

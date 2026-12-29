@@ -317,29 +317,31 @@ function pendingInteraction(turn) {
   if (!pending.length) return;
   const place = pending.length > 1 ? '对应会话' : pending[0].origin === '@workgroup' ? '工作群' : pending[0].origin === '@coordinator' ? '总控' : '原私聊';
   return { target:'direct', reason:'bound-prompt', reply:turn.fromVoice ? 'voice' : 'text',
-    needsTask:false, needsSearch:false, answer:'请在' + place + '的待办中答复。原任务仍在等待，未重复派发。' };
+    needsTask:false, needsSearch:false, answer:'这一步还在等你确认，点开' + place + '里的待办就能答复。' };
 }
 
 // A progress read already has an authoritative source. No model-selected
-// commands are needed to inspect concurrent tasks in the current conversation.
-async function parallelProgress(turn, direct, signal) {
+// commands are needed to inspect tasks in the current conversation.
+async function conversationProgress(turn, direct, signal) {
   const current = (turn.refreshIndex?.() ?? turn.index).filter(row => row.origin === turn.origin);
   const snapshot = inspectWork(turn.directory, { ...turn, index:current, refreshIndex:undefined }, new Map(), {});
   const active = snapshot.recent.filter(row => row.active);
+  // The last running task can finish between accepting the question and
+  // reading the index. Keep the latest known outcomes in that case.
   const groups = new Map();
-  for (const row of active) {
-    const status = row.status || '尚未返回结果';
+  for (const row of active.length ? active : snapshot.recent.slice(-3)) {
+    const status = row.status || (row.active ? '尚未返回结果' : '结果待核实');
     if (!groups.has(status)) groups.set(status, []);
     groups.get(status).push(row.title || '未命名任务');
   }
   const fallback = [...groups].map(([status,titles]) =>
-    titles.join('、') + '：' + status.replace(/[。]+$/u,'')).join('；') || '当前会话没有进行中的任务';
+    titles.join('、') + '，' + status.replace(/[。]+$/u,'')).join('。') || '当前会话没有进行中的任务';
   const route = { target:'direct', reason:'fc-inspect', reply:turn.fromVoice ? 'voice' : 'text',
     needsTask:false, needsSearch:false, answer:fallback + '。' };
   const timeout = AbortSignal.timeout(8000);
   try {
     const response = await direct.request([
-      {role:'system',content:progressPrompt + '\n' + (turn.fromVoice ? speechStyle : messageStyle)},
+      {role:'system',content:(turn.fromVoice ? speechStyle : messageStyle) + '\n' + progressPrompt},
       {role:'user',content:JSON.stringify({query:turn.text,...snapshot})}
     ], undefined, signal ? AbortSignal.any([signal,timeout]) : timeout);
     if (!response.tool_calls?.length && response.content?.trim() && !hasToolMarkup(response.content))
@@ -390,9 +392,13 @@ async function plan(turn, direct, mode, signal, onText) {
       needsTask:false, needsSearch:false, answer:'未派发。' + limit.reason };
   }
   const live = turn.index || Array.from(turn.tasks || [], ([id, task]) => ({ id, title: task.title, status: task.status, finished: task.finished }));
-  if (!discuss && turn.coordinator && !turn.attachments.length && intent.query === 'status' &&
-      directory.length && turn.index?.filter(task => !task.finished && task.origin === turn.origin).length > 1)
-    return parallelProgress(turn, direct, signal);
+  if (!discuss && turn.coordinator && !turn.attachments.length && intent.query === 'status' && directory.length) {
+    const active = turn.index?.filter(task => !task.finished && task.origin === turn.origin) || [];
+    // Explicit member lookups may need a native read or a different window.
+    const named = memberNames(directory).some(({name}) => normalizeName(turn.text).includes(name));
+    if (active.length > 1 || (active.length && turn.origin && !named))
+      return conversationProgress(turn, direct, signal);
+  }
   const archived = historicalTasks(turn, live, directory);
   const index = [...Array.from(archived.values(), ({id, origin, agentId, title, status}) =>
     ({id, origin, agentId, title, status: '历史回执 · ' + status})), ...live.map(({ id, agentId, origin, title, status }) => ({ id, agentId, origin, title, status }))];
@@ -772,7 +778,7 @@ async function plan(turn, direct, mode, signal, onText) {
       const result = await direct.request([
         { role: 'system', content: [
           fn.name === 'inspect_work' ? progressPrompt + '\n' + messageStyle
-            : fn.name === 'plan_work' || args.criteria ? deliveryReport + '\n' + messageStyle
+            : fn.name === 'plan_work' || args.criteria ? messageStyle + '\n' + deliveryReport
             : summaryPrompt,
           base.agentId ? '本次实际调用成员 ID 为 ' + base.agentId + '。不得虚构中转或其他执行方。' : '',
           turn.fromVoice ? speechStyle : ''

@@ -65,9 +65,9 @@ async function run() {
   assert.equal(promptAnswers[0].agent, 'codex'); assert.equal(promptAnswers[0].decision, 'deny');
   await wait("!document.querySelector('[data-chat-prompt]')");
   append({ agent: 'codex', direction: 'out', type: 'question', status: 'pending', title: '选择方案', requestId: '12345678-1234-1234-1234-123456789abe', questions: [{ id: 'q1', question: '选择哪些？', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }] });
-  await wait("document.querySelector('.chat-prompt').open && document.querySelectorAll('fieldset input').length === 2");
+  await wait("!document.querySelector('.chat-prompt').open && document.querySelectorAll('fieldset input').length === 2");
   await js("document.querySelectorAll('fieldset input').forEach(n=>n.click()); document.querySelector('fieldset textarea').value='补充'; document.querySelector('[data-answer=submit]').click()");
-  await wait("!document.querySelector('.chat-prompt').open");
+  await wait("!document.querySelector('.chat-question')");
   assert.deepEqual(promptAnswers[1].answers, [{ id: 'q1', selected: ['A','B'], custom: '补充' }]);
   await js(`window.stoppedTracks=0;
     navigator.mediaDevices.getUserMedia = async () => ({ getTracks:()=>[{stop(){window.stoppedTracks++}}], getAudioTracks:()=>[{enabled:true}] });

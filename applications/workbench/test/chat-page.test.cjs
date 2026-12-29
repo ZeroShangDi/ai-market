@@ -10,7 +10,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function page(id, extra = []) {
   const nodes = new Map(), handlers = {};
   function get(key) {
-    if (!nodes.has(key)) nodes.set(key, { querySelector: get, addEventListener() {}, replaceChildren() {}, children: [], dataset: {}, setAttribute() {}, getAttribute: () => '' });
+    if (!nodes.has(key)) nodes.set(key, { querySelector: get, addEventListener() {}, replaceChildren() {}, children: [], dataset: {}, setAttribute() {}, getAttribute: () => '', removeAttribute() {}, classList: { toggle() {} } });
     return nodes.get(key);
   }
   const root = {
@@ -22,7 +22,7 @@ function page(id, extra = []) {
   const service = { status: 'running' };
   const api = { chatHistory: async () => ({ messages: [] }), chatStatus: async () => ({ agents: [{ id, state: 'ready' }] }) };
   const window = { AgentPresentation, workbench: api, addEventListener() {} };
-  const document = { body: { appendChild() {} }, createElement: tag => tag === 'section' ? root : { addEventListener() {} } };
+  const document = { addEventListener() {}, removeEventListener() {}, body: { appendChild() {} }, createElement: tag => tag === 'section' ? root : { addEventListener() {} } };
   let poll;
   vm.runInNewContext(fs.readFileSync(require.resolve('../src/chat.js'), 'utf8'),
     { window, document, clearTimeout, crypto: require('node:crypto'), setInterval(fn) { poll = fn; } });

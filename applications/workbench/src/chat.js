@@ -11,6 +11,7 @@
   let calls = [];
   let fingerprint = '';
   const handled = new Set();
+  const questionDrafts = new Map(), pendingCursor = new Map(), submitting = new Set();
   const promptDialog = document.createElement('dialog'); promptDialog.className = 'chat-prompt'; document.body.appendChild(promptDialog);
   promptDialog.addEventListener('click', event => { const button = event.target.closest('button'); if (button?.dataset.decision || button?.dataset.answer) void submitPrompt(button); });
   try { calls = JSON.parse(localStorage.getItem('desktop-agent-calls.v1') || '[]'); if (!Array.isArray(calls)) calls = []; } catch {}
@@ -166,10 +167,8 @@
       dock.dataset.owner = selected;
     }
     dock.hidden = !groups.length;
+    dock.updatePreview(groups);
     if (!groups.length) return;
-    const active = groups.filter(group=>group.active).length;
-    dock.querySelector('[data-task-label]').textContent = active ? active+' 项进行中' : '任务 · '+groups.length;
-    dock.querySelector('[data-task-toggle]').classList.toggle('active',active>0);
     const previous = new Map([...list.children].map(node=>[node.dataset.task,node]));
     groups.forEach((group,i)=>{
       let node = previous.get(group.key);
@@ -194,14 +193,81 @@
     const dock = root.querySelector('[data-task-dock]');
     const toggle = dock.querySelector('[data-task-toggle]');
     const panel = dock.querySelector('[data-task-panel]');
-    let pinned = false;
+    const preview = toggle.querySelector('[data-task-preview]');
+    const label = toggle.querySelector('[data-task-label]');
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let pinned = false, hovering = false, active = [], current, timer, lastWheel = -Infinity;
+    function schedule() {
+      clearTimeout(timer);
+      if (active.length < 2 || !panel.hidden || hovering || dock.contains(document.activeElement) ||
+          reduced?.matches || document.visibilityState === 'hidden' || !dock.isConnected) return;
+      timer = setTimeout(()=>advance(1), 4500);
+    }
+    function paint(direction = 0) {
+      const group = active.find(item=>item.key===current);
+      preview.hidden = !group;
+      toggle.classList.toggle('active',!!group);
+      if (!group) {
+        preview.replaceChildren();
+        toggle.removeAttribute('aria-label');
+        return;
+      }
+      const member = agents().find(a=>a.id===group.member) || agent();
+      const position = (active.indexOf(group)+1)+'/'+active.length;
+      const name = [member?.name,group.title,group.state,position].filter(Boolean).join(' · ');
+      label.dataset.position = position;
+      toggle.setAttribute('aria-label',name);
+      preview.innerHTML = avatar(member)+'<span>'+escape(group.title)+'</span>';
+      if (direction && !reduced?.matches) preview.animate?.([
+        {transform:'translateY('+direction*100+'%)',opacity:0},
+        {transform:'translateY(0)',opacity:1}
+      ],{duration:240,easing:'ease-out'});
+    }
+    function advance(step) {
+      if (active.length < 2) return;
+      const index = active.findIndex(item=>item.key===current);
+      current = active[(index+step+active.length)%active.length].key;
+      paint(step);
+      schedule();
+    }
+    dock.updatePreview = groups => {
+      if (!groups.length && !active.length) return;
+      const previousCount = active.length;
+      active = groups.filter(group=>group.active);
+      if (!active.some(item=>item.key===current)) current = active[0]?.key;
+      label.textContent = active.length ? active.length+' 项进行中' : '任务 · '+groups.length;
+      paint();
+      if (previousCount!==active.length) schedule();
+    };
+    dock.dispose = () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange',schedule);
+      reduced?.removeEventListener('change',schedule);
+    };
+    reduced?.addEventListener('change',schedule);
+    document.addEventListener('visibilitychange',schedule);
+    dock.addEventListener('focusin',()=>clearTimeout(timer));
+    dock.addEventListener('focusout',()=>queueMicrotask(schedule));
+    toggle.addEventListener('wheel',event=>{
+      if (!event.deltaY || active.length<2 || event.ctrlKey) return;
+      event.preventDefault();
+      const now = performance.now();
+      if (now-lastWheel>280) advance(Math.sign(event.deltaY));
+      lastWheel = now;
+    },{passive:false});
+    toggle.addEventListener('keydown',event=>{
+      if (active.length<2 || !['ArrowUp','ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      advance(event.key==='ArrowDown'?1:-1);
+    });
     function show(visible) {
       panel.hidden = !visible;
       toggle.setAttribute('aria-expanded',String(visible));
+      schedule();
     }
     dock.closePanel = () => { pinned = false; show(false); };
-    dock.addEventListener('mouseenter',()=>show(true));
-    dock.addEventListener('mouseleave',()=>{ if (!pinned) show(false); });
+    dock.addEventListener('mouseenter',()=>{ hovering = true; show(true); });
+    dock.addEventListener('mouseleave',()=>{ hovering = false; if (!pinned) show(false); });
     toggle.addEventListener('click',()=>{
       pinned = !pinned;
       show(pinned);
@@ -221,7 +287,20 @@
   function inlineText(row) {
     const tokens = (row.mentions || []).map(id=>choices().find(item=>item.id===id))
       .filter(Boolean).map(item=>'@'+item.label).sort((a,b)=>b.length-a.length);
-    return highlightTokens(row.text || '', tokens);
+    const text = row.text || '';
+    // Typography only. Plain-text alternatives never become approval buttons.
+    if (isResult(row) && !tokens.length && /[?？]\s*$/u.test(text) && !text.includes('```')) {
+      const parts = text.trim().split(/\r?\n[ \t]*\r?\n/u);
+      const question = parts.pop();
+      if (parts.length > 1 && !question.includes('\n') && parts.every(part=>part.indexOf('\n')>0)) {
+        const sections = parts.map(part=>{
+          const line = part.indexOf('\n');
+          return '<span class="chat-alternative"><b>'+escape(part.slice(0,line))+'</b>'+escape(part.slice(line+1))+'</span>';
+        });
+        return sections.join('')+'<strong class="chat-choice-question">'+escape(question)+'</strong>';
+      }
+    }
+    return highlightTokens(text, tokens);
   }
   function highlightTokens(text, tokens) {
     if (!tokens.length) return escape(text);
@@ -237,18 +316,23 @@
     return html+escape(text.slice(start));
   }
   let query = '', chatUnavailable = false;
+  function linkStarting() {
+    return ['not-started','starting'].includes(info?.link?.status);
+  }
   function presentation(a) {
-    if (a?.id === COORDINATOR) return { canSend:!chatUnavailable, tone:chatUnavailable?'bad':'ok',
-      label:chatUnavailable?'未连接':'总控', detail:'自动调度' };
+    if (linkStarting()) return {canSend:false, tone:'warn', label:'连接中', detail:'消息服务正在启动'};
+    if (info?.link?.status && info.link.status!=='running')
+      return {canSend:false,tone:'bad',label:'未连接',detail:'请在服务详情检查本地消息服务'};
+    if (chatUnavailable) return {canSend:false,tone:'bad',label:'未连接',detail:'本地消息服务无响应，正在重试'};
+    if (a?.id === COORDINATOR) return {canSend:true,tone:'ok',label:'总控',detail:'自动调度'};
     if (a?.id === GROUP) {
       const count = status.agents?.length || 0;
-      return { canSend: !chatUnavailable && count > 0, tone: count ? 'ok' : 'bad',
+      return { canSend: count > 0, tone: count ? 'ok' : 'bad',
         label: count + ' 位在线', detail: '工作群' };
     }
     const remote = status.agents?.find(row => row.id === a?.id);
     // A missing row in a fresh response must not revive a cached ready snapshot.
     const view = window.AgentPresentation.describe(a, info, { state: remote ? remote.state || 'ready' : 'stopped' });
-    if (chatUnavailable) return { canSend: false, tone: 'bad', label: '未连接', detail: '本地消息服务无响应，正在重试' };
     if (!status.agents && view.label === '等待接入') {
       return { ...view, label: '检查中', detail: '正在获取聊天连接状态' };
     }
@@ -258,6 +342,7 @@
   const label = row => {
     const count = row.attachments?.length || 0;
     if (row.type === 'audio') return '[语音]';
+    if (row.type === 'question') return row.questions?.map(q=>q.question).join('\n') || row.title || row.text || '';
     if (!count) return row.text || '';
     const prefix = count > 1 ? `[${count} 个附件]` : attachmentKind(row) === 'image' ? '[图片]' : '[文件]';
     return [prefix, row.text || row.attachments[0].name].filter(Boolean).join(' ');
@@ -303,12 +388,19 @@
     clearTimeout(recordTimer);
   }
   async function tick() {
-    if (polling || !info) return;
+    if (polling || !info || info.link?.status !== 'running') return;
     polling = true;
+    let received = false;
     try {
       const [page, current] = await Promise.all([api.chatHistory(), api.chatStatus()]);
+      if (info.link?.status !== 'running') return;
+      received = true;
       chatUnavailable = false;
-      rows = joinAssignments(page.messages || []); status = current;
+      rows = mergePromptReceipts(joinAssignments(page.messages || [])); status = current;
+      const pendingIds = new Set(rows.filter(unresolved).map(row=>row.id));
+      for (const cache of [handled, questionDrafts, submitting]) {
+        for (const id of cache.keys()) if (!pendingIds.has(id)) cache.delete(id);
+      }
       const next = JSON.stringify([rows, status.activityByAgent, status.agents, status.coordinator, status.workgroup]);
       if (fingerprint !== next) {
         fingerprint = next;
@@ -316,11 +408,16 @@
       }
       renderStatus();
       if (root?.isConnected) root.querySelector('[data-chat-error]').textContent = '';
-      const pending = rows.find(m => ['approval', 'question'].includes(m.type) && unresolved(m) && !handled.has(m.id));
+      const pending = root?.isConnected && rows.find(m => m.agent === selected && m.type === 'approval' && unresolved(m) && !handled.has(m.id));
       if (!promptDialog.open && pending) showPrompt(pending);
       if (promptDialog.open && !unresolved(rows.find(m => m.id === promptDialog.dataset.message) || {})) promptDialog.close();
     } catch {
-      chatUnavailable = true; fingerprint = '';
+      fingerprint = '';
+      if (received) {
+        if (root?.isConnected) root.querySelector('[data-chat-error]').textContent = '消息显示出了点问题，正在重新加载';
+        return;
+      }
+      chatUnavailable = true;
       if (root?.isConnected) { renderList(); renderStatus(); root.querySelector('[data-chat-error]').textContent = '暂时无法连接本地服务，正在重试'; }
     }
     finally { polling = false; }
@@ -354,6 +451,7 @@
     renderMembers();
     root.querySelector('[data-chat-call]').hidden = selected === GROUP;
     const a = agent(), view = presentation(a);
+    if (linkStarting()) root.querySelector('[data-chat-error]').textContent = '';
     root.querySelector('[data-chat-name]').textContent = a?.name || '选择 Agent';
     root.querySelector('[data-chat-avatar]').innerHTML = avatar(a);
     const activity = status.activityByAgent?.[selected];
@@ -362,11 +460,14 @@
     const origin = latest?.source?.target === 'agent' ? '桌面 Agent' : latest ? '快速回复' : ({ agent: '仅 Agent', llm: '仅 LLM', auto: '自动路由' }[info?.settings?.conversationMode] || '自动路由');
     const meta = root.querySelector('[data-chat-status]');
     meta.className = `chat-peer-state ${view.tone}`;
-    meta.textContent = `${a?.surface === 'cli' ? 'CLI' : '桌面'} · ${view.label}`;
+    meta.textContent = selected===COORDINATOR && view.canSend ? '在线' :
+      selected===GROUP || selected===COORDINATOR ? view.label : `${a?.surface === 'cli' ? 'CLI' : '桌面'} · ${view.label}`;
     meta.dataset.hint = view.detail;
     meta.setAttribute('aria-label', `${meta.textContent}，${view.detail}`);
     root.querySelector('[data-chat-thinking]').textContent = thinking && view.canSend ? '思考中…' : '';
-    root.querySelector('[data-chat-origin]').textContent = origin;
+    const badge = root.querySelector('[data-chat-origin]');
+    badge.textContent = origin;
+    badge.hidden = selected===COORDINATOR || selected===GROUP || !!root.querySelector('[data-task-toggle].active');
     const empty = root.querySelector('.chat-messages .chat-empty');
     if (empty) empty.textContent = emptyHint(view);
     for (const button of root.querySelectorAll('[data-chat-send], [data-chat-image], [data-chat-file], [data-chat-record], [data-chat-call]')) {
@@ -375,9 +476,67 @@
       button.title = view.canSend ? button.getAttribute('aria-label') || button.textContent : view.detail;
     }
   }
+  // One card per request. Retain orphan receipts when the original has left history.
+  function mergePromptReceipts(messages) {
+    const key = row => JSON.stringify([row.agent,row.approvalId ? 'approval' : 'question',row.approvalId || row.requestId]);
+    const originals = new Map();
+    for (const row of messages) {
+      if (['approval','question'].includes(row.type) && (row.approvalId || row.requestId))
+        originals.set(key(row),{...row});
+    }
+    return messages.flatMap(row=>{
+      if (!row.approvalId && !row.requestId) return [row];
+      const card = originals.get(key(row));
+      if (!card) return [row];
+      if (row.type === card.type) return [card];
+      if (row.type !== card.type+'-result' || !row.status) return [row];
+      card.status = row.status;
+      if (row.answers) card.answers = row.answers;
+      return [];
+    });
+  }
   function unresolved(row) {
-    const id = row.approvalId || row.requestId;
-    return row.status === 'pending' && !rows.some(m => m.id !== row.id && ((row.approvalId && m.type === 'approval-result' && m.approvalId === id) || (row.requestId && m.type === 'question-result' && m.requestId === id)));
+    return row.status === 'pending' && ['approval','question'].includes(row.type);
+  }
+  function questionFields(row) {
+    return (row.questions || []).map((q,index)=>{
+      const draft = questionDrafts.get(row.id)?.answers.find(item=>item.id===q.id);
+      const options = (q.options || []).map(o=>
+        '<label><input type="'+(q.multiSelect?'checkbox':'radio')+'" name="choice-'+index+'" value="'+escape(o.label)+'"'+
+        (draft?.selected.includes(o.label)?' checked':'')+'><span>'+escape(o.label)+
+        (o.description?'<small>'+escape(o.description)+'</small>':'')+'</span></label>').join('');
+      return '<fieldset data-question="'+escape(q.id)+'"><legend>'+escape(q.question)+'</legend>'+
+        (q.detail?'<p>'+escape(q.detail)+'</p>':'')+
+        (options && q.multiSelect?'<small>可多选</small>':'')+options+
+        '<textarea rows="1" maxlength="2000" aria-label="'+escape(q.question)+'" placeholder="'+
+        (options?'也可以自己写或补充':'在这里回复')+'">'+escape(draft?.custom)+'</textarea></fieldset>';
+    }).join('');
+  }
+  function promptCard(row) {
+    const answerable = unresolved(row), question = row.type === 'question';
+    const title = row.title || (!question ? row.text : '');
+    const context = (title && !row.questions?.some(q=>q.question===title) ? '<b>'+escape(title)+'</b>' : '') +
+      (row.reason && row.reason!==title ? '<p class="chat-text">'+escape(row.reason)+'</p>' : '');
+    if (answerable && question) {
+      const busy = submitting.has(row.id);
+      return '<form class="chat-question" data-prompt-id="'+escape(row.id)+'">'+context+
+        '<div data-fields'+(questionDrafts.get(row.id)?.later?' hidden':'')+'>'+questionFields(row)+
+        '<div class="question-actions"><button type="button" class="btn small ghost" data-answer="skip">稍后再说</button>'+
+        '<button type="button" class="btn small primary" data-answer="submit"'+(busy?' disabled':'')+'>'+(busy?'发送中…':'发送回答')+'</button></div>'+
+        '<p data-prompt-error role="alert"></p></div>'+
+        '<button class="btn small" type="button" data-chat-prompt="'+escape(row.id)+'"'+
+        (questionDrafts.get(row.id)?.later?'':' hidden')+'>'+escape(title?'继续回答':row.questions?.[0]?.question || '继续回答')+'</button></form>';
+    }
+    if (answerable) return context+'<button class="btn primary" data-chat-prompt="'+escape(row.id)+'">查看并确认</button>';
+    const status = {submitted:'已提交，等待送达',answered:'已送达',unconfirmed:'尚未确认送达',
+      expired:'已过期',closed:'已关闭',allowed:'已允许',denied:'已拒绝'}[row.status] || '已处理';
+    const exchanges = (row.questions || []).map(q=>{
+      const answer = row.answers?.find(a=>a.id===q.id);
+      const text = [...(answer?.selected || []),answer?.custom].filter(Boolean).join('、');
+      return '<div class="chat-text">'+escape(q.question)+'</div>'+
+        (text?'<div class="chat-text chat-human-answer">你答了「'+escape(text)+'」</div>':'');
+    }).join('');
+    return context+exchanges+'<small class="chat-prompt-state">'+status+'</small>';
   }
   const imageMime = /^image\/(png|jpeg|gif|webp|avif)$/i;
   function attachmentKind(row, file = row.attachments?.[0]) {
@@ -397,20 +556,7 @@
     const files = row.attachments || [];
     let body = files.map(file => attachmentHtml(row, file)).join('');
     if (!files.length || (row.text && row.type !== 'audio')) body += `<div class="chat-text">${inlineText(row)}</div>`;
-    if (row.type === 'approval' || row.type === 'question') {
-      body = `<b>${escape(row.title || row.text)}</b><p class="chat-text">${escape(row.reason || '')}</p>`;
-      if (row.type === 'question') {
-        body += (row.questions || []).map(q=>'<div class="chat-text">'+escape(q.question)+'</div>').join('');
-        if (row.answers?.length) {
-          const replies = row.answers.flatMap(a=>[...(a.selected || []),a.custom].filter(Boolean));
-          if (replies.length) body += '<div class="chat-text chat-human-answer">你的回答：'+escape(replies.join('、'))+'</div>';
-        }
-      }
-      if (unresolved(row)) body += `<button class="btn primary" data-chat-prompt="${escape(row.id)}">查看并答复</button>`;
-      else body += '<span class="muted">'+({
-        submitted:'已提交，等待送达',answered:'已送达',unconfirmed:'尚未确认送达',expired:'已过期',closed:'已关闭'
-      }[row.status] || '已处理或已过期')+'</span>';
-    }
+    if (row.type === 'approval' || row.type === 'question') body = promptCard(row);
     if (isResult(row)) body='<span class="chat-at chat-result-tag">@我 </span>'+body;
     const source = row.source ? row.source.target === 'agent' ? ['桌面 Agent', row.source.backend].filter(Boolean).join(' · ') : '快速回复' : '';
     const mine = row.direction === 'in';
@@ -420,7 +566,7 @@
       const name = memberId === '@coordinator' ? '总控' : memberId === '@all' ? '全体' : memberId ? a?.name || memberId : '总控';
       body = '<small class="chat-member">' + (mine ? '@ ' : '') + escape(name) + '</small>' + body;
     }
-    return `<article class="chat-message ${mine ? 'mine' : row.source?.backend === 'router' && row.type === 'text' ? 'receipt' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble-wrap"><div class="chat-bubble">${body}</div><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}" aria-label="复制" title="复制">${icon('copy')}</button><div class="chat-meta"><small title="${escape(source)}">${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : row.source?.target === 'llm' ? '快速回复' : ''}</small></div></div></div></div></article>`;
+    return `<article class="chat-message ${mine ? 'mine' : row.source?.backend === 'router' && row.type === 'text' ? 'receipt' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble-wrap"><div class="chat-bubble">${body}</div><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}" aria-label="复制" title="复制">${icon('copy')}</button><div class="chat-meta"><small title="${escape(source)}">${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : ''}</small></div></div></div></div></article>`;
   }
   async function loadMedia(file) {
     if (urls.has(file.id)) return;
@@ -447,7 +593,7 @@
     inbox.hidden = !pending.length;
     inbox.textContent = '待你处理 · '+pending.length;
     inbox.onclick = () => {
-      const last = pending.findIndex(row=>row.id===promptDialog.dataset.message);
+      const last = pending.findIndex(row=>row.id===pendingCursor.get(selected));
       const row = pending[(last+1) % pending.length];
       if (!row || promptDialog.open) return;
       const card = [...container.children].find(node=>node.dataset.message===row.id);
@@ -497,28 +643,71 @@
     }
 
   }
+  function readDraft(form) {
+    return [...form.querySelectorAll('fieldset')].map(field=>({
+      id:field.dataset.question,
+      selected:[...field.querySelectorAll('input:checked')].map(input=>input.value),
+      custom:field.querySelector('textarea').value
+    }));
+  }
   function showPrompt(row) {
-    const dialog = promptDialog;
+    if (!row || !unresolved(row)) return;
+    pendingCursor.set(row.agent,row.id);
+    if (row.type === 'question') {
+      const form = [...root.querySelectorAll('[data-prompt-id]')].find(node=>node.dataset.promptId===row.id);
+      if (!form) return;
+      form.querySelector('[data-fields]').hidden = false;
+      form.querySelector('[data-chat-prompt]').hidden = true;
+      questionDrafts.set(row.id,{answers:readDraft(form)});
+      form.querySelector('input,textarea')?.focus({preventScroll:true});
+      return;
+    }
     handled.add(row.id);
-    dialog.dataset.message = row.id;
-    dialog.innerHTML = `<form method="dialog"><h2>${escape(row.title || '需要你确认')}</h2><p class="chat-text">${escape(row.reason || '')}</p>${row.type === 'question' ? (row.questions || []).map(q => `<fieldset data-question="${escape(q.id)}"><legend>${escape(q.question)}</legend><p>${escape(q.detail || '')}</p>${(q.options || []).map(o => `<label><input type="${q.multiSelect ? 'checkbox' : 'radio'}" name="q-${escape(q.id)}" value="${escape(o.label)}">${escape(o.label)} <small>${escape(o.description || '')}</small></label>`).join('')}<textarea maxlength="2000" aria-label="${escape(q.question)}" placeholder="${q.options?.length ? '其他回答（可选）' : '输入你的回答'}"></textarea></fieldset>`).join('') : ''}<div class="chat-toolbar">${row.type === 'approval' ? '<button class="btn ghost" value="cancel">关闭</button><button type="button" class="btn ghost" data-decision="deny">拒绝</button><button type="button" class="btn primary" data-decision="allow">允许</button>' : '<button type="button" class="btn ghost" data-answer="skip">稍后回答</button><button type="button" class="btn primary" data-answer="submit">提交</button>'}</div><p data-prompt-error role="alert"></p></form>`;
-    dialog.showModal();
+    promptDialog.dataset.message = row.id;
+    promptDialog.innerHTML = '<form method="dialog"><h2>'+escape(row.title || '需要你确认')+'</h2>'+
+      '<p class="chat-text">'+escape(row.reason || row.text || '')+'</p>'+
+      '<div class="chat-toolbar"><button class="btn ghost" value="cancel">关闭</button>'+
+      '<button type="button" class="btn ghost" data-decision="deny">拒绝</button>'+
+      '<button type="button" class="btn primary" data-decision="allow">允许</button></div>'+
+      '<p data-prompt-error role="alert"></p></form>';
+    promptDialog.showModal();
   }
   async function submitPrompt(button) {
-    const dialog = button.closest('dialog'), row = rows.find(m => m.id === dialog.dataset.message);
-    if (!row || !unresolved(row) || dialog.dataset.busy === '1') return;
-    if (button.dataset.answer === 'skip') { dialog.close(); return; }
-    dialog.dataset.busy = '1';
+    const form = button.closest('[data-prompt-id],dialog');
+    const id = form.dataset.promptId || form.dataset.message;
+    const row = rows.find(m=>m.id===id);
+    if (!row || !unresolved(row) || submitting.has(id)) return;
+    const error = form.querySelector('[data-prompt-error]');
+    const answers = readDraft(form);
+    if (button.dataset.answer === 'skip') {
+      questionDrafts.set(id,{answers,later:true});
+      form.querySelector('[data-fields]').hidden = true;
+      form.querySelector('[data-chat-prompt]').hidden = false;
+      return;
+    }
+    for (const answer of answers) {
+      if (answer.custom.trim()) answer.custom = answer.custom.trim();
+      else delete answer.custom;
+    }
+    if (row.type === 'question' && (!answers.length || answers.some(a=>!a.selected.length && !a.custom))) {
+      error.textContent = answers.length>1?'还有问题没回答，选一项或写下你的想法。':'选一项或写下你的想法再发送。';
+      return;
+    }
+    submitting.add(id);
+    error.textContent = '';
+    const controls = form.querySelectorAll('button,input,textarea');
+    for (const control of controls) control.disabled = true;
     try {
-      const answers = [...dialog.querySelectorAll('fieldset')].map(f => ({ id: f.dataset.question, selected: [...f.querySelectorAll('input:checked')].map(i => i.value), ...(f.querySelector('textarea').value.trim() ? { custom: f.querySelector('textarea').value.trim() } : {}) }));
-      if (row.type === 'question' && answers.some(a => !a.selected.length && !a.custom)) {
-        dialog.querySelector('[data-prompt-error]').textContent = '请逐题选择或填写答案';
-        return;
-      }
-      await api.chatPrompt({ agent: row.agent, id: row.approvalId || row.requestId, kind: row.type, decision: button.dataset.decision, answers });
-      dialog.close(); await tick();
-    } catch (e) { dialog.querySelector('[data-prompt-error]').textContent = String(e.message || e); }
-    finally { dialog.dataset.busy = ''; }
+      await api.chatPrompt({agent:row.agent,id:row.approvalId || row.requestId,kind:row.type,decision:button.dataset.decision,answers});
+      if (form === promptDialog) {
+        if (form.dataset.message===id) form.close();
+      } else button.textContent = '已提交';
+      await tick();
+    } catch (e) {
+      submitting.delete(id);
+      for (const control of controls) control.disabled = false;
+      error.textContent = String(e.message || e);
+    }
   }
   function renderQueue(scroll = false) {
     if (!root) return;
@@ -699,7 +888,9 @@
   }
   window.DesktopChatView = {
     configure(value) {
+      const ready = info?.link?.status !== 'running' && value.link?.status === 'running';
       info = value;
+      if (ready && root?.isConnected) void tick();
       if (selected && !agents().some(a => a.id === selected)) {
         mediaStop(); selected = agents()[0]?.id || '';
         if (root) { root.querySelector('.chat-input').value = drafts.get(selected) || ''; renderQueue(); renderMessages(); }
@@ -709,9 +900,10 @@
     mount(container, value) {
       info = value;
       if (root?.isConnected && root.parentElement === container) { renderList(); renderStatus(); return; }
+      root?.querySelector('[data-task-dock]')?.dispose();
       root = document.createElement('section'); root.className = 'desktop-chat';
       root.innerHTML = `<aside class="chat-friends" aria-label="Agent 会话"><div class="chat-list-head"><h2>会话</h2><span data-chat-count></span></div><label class="chat-filter">${icon('search')}<input type="search" class="chat-search" aria-label="搜索 Agent 或消息" placeholder="搜索 Agent 或消息"></label><div class="chat-friend-items"></div></aside><section class="chat-detail"><header class="chat-heading"><div class="chat-peer"><span data-chat-avatar></span><div><h2><span data-chat-name></span><small data-chat-thinking aria-live="polite"></small></h2><small data-chat-status tabindex="0"></small><small data-chat-origin></small></div></div><div class="chat-task-dock" data-task-dock hidden>
-        <button type="button" data-task-toggle aria-expanded="false" aria-controls="chat-task-panel">${icon('tasks')}<span data-task-label></span></button>
+        <button type="button" data-task-toggle aria-expanded="false" aria-controls="chat-task-panel">${icon('tasks')}<span data-task-preview hidden></span><span data-task-label></span></button>
         <div id="chat-task-panel" data-task-panel hidden><div data-task-list role="region" aria-label="会话任务"></div></div>
       </div><button class="btn ghost" data-chat-pending hidden></button><button class="btn ghost chat-at" data-jump-result hidden></button><button class="chat-icon-button" aria-label="语音通话" data-chat-call>${icon('phone')}</button></header><p data-chat-error role="status"></p><div class="chat-messages" aria-label="聊天消息"></div><div class="chat-call" hidden><b data-call-state></b><p data-call-transcript></p><button class="btn ghost" data-chat-mute>静音</button><button class="btn" data-chat-hangup>挂断</button></div><div class="chat-compose"><div class="chat-tray" aria-label="待发送附件" hidden></div><div class="chat-draft"><div class="chat-draft-mirror" aria-hidden="true" hidden></div><textarea class="chat-input" maxlength="500" aria-label="消息" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea></div><div class="chat-toolbar"><div class="chat-mention" data-group-target aria-label="工作群成员" hidden></div><button class="chat-icon-button" aria-label="图片" data-chat-image>${icon('image')}</button><button class="chat-icon-button" aria-label="文件" data-chat-file>${icon('file')}</button><button class="chat-icon-button" aria-label="录音" data-chat-record>${icon('mic')}<span>录音</span></button><button class="btn ghost" data-chat-cancel-record hidden>取消录音</button><button class="btn primary" data-chat-send>${icon('send')}发送</button></div></div></section><dialog class="chat-preview"><form method="dialog"><button class="btn ghost">关闭</button> <button type="button" class="btn primary" data-preview-save hidden>另存为</button></form><img alt="图片预览"></dialog>`;
       container.replaceChildren(root);
@@ -753,7 +945,14 @@
       root.addEventListener('scroll', e => {
         if (e.target.matches('.chat-input')) root.querySelector('.chat-draft-mirror').scrollTop = e.target.scrollTop;
       }, true);
+      root.addEventListener('submit',e=>{ if (e.target.matches('.chat-question')) e.preventDefault(); });
       root.addEventListener('input', e => {
+        const question = e.target.form?.matches('.chat-question') && e.target.form;
+        if (question) {
+          questionDrafts.set(question.dataset.promptId,{answers:readDraft(question)});
+          question.querySelector('[data-prompt-error]').textContent = '';
+          return;
+        }
         if (e.target.matches(".chat-search")) { query = e.target.value; renderList(); return; }
         if (e.target.matches(".chat-input")) drafts.set(selected, e.target.value);
         if (!e.target.matches('.chat-input') || selected!==GROUP) return;
@@ -807,7 +1006,7 @@
       });
       renderList(); renderStatus(); renderMessages(); void tick();
     },
-    unmount() { mediaStop(); endCall(); root = undefined; for (const value of urls.values()) if (value) URL.revokeObjectURL(value); urls.clear(); }
+    unmount() { root?.querySelector('[data-task-dock]')?.dispose(); mediaStop(); endCall(); root = undefined; for (const value of urls.values()) if (value) URL.revokeObjectURL(value); urls.clear(); }
   };
   setInterval(() => void tick(), 2000);
   window.addEventListener('beforeunload', () => { mediaStop(); endCall(); });

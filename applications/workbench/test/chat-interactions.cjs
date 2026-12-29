@@ -67,14 +67,17 @@ for (const id of ['dsh', 'codex', 'codex-cli']) {
     append({ type: 'question', status: 'pending', requestId: 'q', questions: [{ id: 'n', question: 'fixture' }] });
     await refresh();
     get('[data-answer=submit]').click();
-    assert.match(get('[data-prompt-error]').textContent, /逐题/);
+    assert.match(get('.chat-question [data-prompt-error]').textContent, /写下/);
+    get('fieldset textarea').value = '未写完';
     get('[data-answer=skip]').click();
     assert.equal(answers.length, 0);
     assert.equal(get('.chat-prompt').open, false);
     assert.equal(get('[data-chat-pending]').textContent,'待你处理 · 1');
     assert.match(get('.chat-messages').textContent,/fixture/);
     get('[data-chat-pending]').click();
-    assert.equal(get('.chat-prompt').open, true);
+    assert.equal(get('.chat-prompt').open, false);
+    assert.equal(w.document.activeElement,get('fieldset textarea'));
+    assert.equal(get('fieldset textarea').value,'未写完');
     get('fieldset textarea').value = 'example';
     get('[data-answer=submit]').click();
     await flush();
@@ -320,4 +323,143 @@ test('task popover keeps live updates separate from results, files, failures and
   assert.equal(get('[data-task-list]').children.length,0);
   get('[data-chat-agent="a"]').click();
   assert.ok(get('[data-task-panel]').hidden);
+});
+
+test('inline questions preserve separate drafts, retry safely and fold receipts into their own card', async t=>{
+  const {window:w}=new JSDOM('<main></main>',{runScripts:'outside-only'});
+  t.after(()=>w.close());
+  const get=s=>w.document.querySelector(s);
+  const rows=[], calls=[], agents=['a','b'].map(id=>({id,name:id,state:'ready'}));
+  let poll;
+  w.setInterval=fn=>{poll=fn;};
+  w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  const refresh=async()=>{await poll();await flush();};
+  w.workbench={chatHistory:async()=>({messages:rows}),chatStatus:async()=>({agents}),
+    chatPrompt:async input=>{calls.push(input); if (calls.length===1) throw Error('offline');}};
+  for(const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/'+name+'.js'),'utf8'));
+  w.DesktopChatView.mount(get('main'),{agents,link:{status:'running'},hub:{status:'running'}});
+  await flush();
+  get('.chat-input').focus();
+  for (const id of ['one','two']) rows.push({agent:'a',direction:'out',type:'question',id,seq:rows.length+1,
+    requestId:id,status:'pending',questions:[{id:'color',question:'选哪个？',options:[{label:'红色'},{label:'蓝色'}]}]});
+  rows.push({agent:'b',direction:'out',type:'question-result',seq:3,id:'other',requestId:'one',status:'expired'});
+  await refresh();
+  assert.equal(w.document.activeElement,get('.chat-input'));
+  assert.equal(get('.chat-prompt').open,false);
+  const first=selector=>get('[data-prompt-id="one"] '+selector);
+  first('input').click();
+  get('[data-prompt-id="two"] input[value="蓝色"]').click();
+  first('textarea').value='浅一点';
+  first('[data-answer=skip]').click();
+  get('[data-chat-agent="b"]').click();
+  get('[data-chat-agent="a"]').click();
+  assert.ok(first('[data-fields]').hidden);
+  get('[data-chat-pending]').click();
+  assert.equal(first('textarea').value,'浅一点');
+  assert.ok(first('input').checked);
+  assert.ok(get('[data-prompt-id="two"] input[value="蓝色"]').checked);
+  first('[data-answer=submit]').click();
+  await flush();
+  assert.match(first('[data-prompt-error]').textContent,/offline/);
+  first('[data-answer=submit]').click();
+  first('[data-answer=submit]').click();
+  await flush();
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].id,'one');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1].answers)),[{id:'color',selected:['红色'],custom:'浅一点'}]);
+  for (const status of ['submitted','answered']) {
+    rows.push({agent:'a',direction:'out',type:'question-result',seq:rows.length+1,id:status,requestId:'one',status,answers:calls[1].answers});
+    await refresh();
+    assert.equal(w.document.querySelectorAll('.chat-message').length,2);
+    assert.match(get('[data-message="one"]').textContent,/红色、浅一点/);
+    assert.equal(get('.chat-prompt-state').textContent,status==='submitted'?'已提交，等待送达':'已送达');
+  }
+  assert.equal(get('[data-chat-pending]').textContent,'待你处理 · 1');
+});
+
+test('active task preview rotates vertically, pauses and never cycles in completed work',async t=>{
+  const {window:w}=new JSDOM('<main></main>',{runScripts:'outside-only',pretendToBeVisual:true});
+  t.after(()=>w.close());
+  const get=s=>w.document.querySelector(s);
+  const agents=['a','b'].map(id=>({id,name:id,state:'ready'}));
+  const rows=['写稿','画图','过去的工作'].map((title,i)=>({
+    id:String(i),seq:i+1,at:i,direction:'out',agent:'a',type:'text',text:'原文',
+    source:{taskId:String(i),taskTitle:title,memberId:'b',reason:'delegation',taskStatus:i===2?'completed':'processing'}
+  }));
+  let poll,timer;
+  const motion=new w.EventTarget();
+  w.matchMedia=()=>motion;
+  w.setInterval=fn=>{poll=fn;};
+  w.setTimeout=fn=>timer=fn;
+  w.clearTimeout=()=>{timer=undefined;};
+  w.workbench={chatHistory:async()=>({messages:rows}),chatStatus:async()=>({agents})};
+  for(const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/'+name+'.js'),'utf8'));
+  w.DesktopChatView.mount(get('main'),{agents,link:{status:'running'},hub:{status:'running'}});
+  await flush();
+  const dock=get('[data-task-dock]'), toggle=get('[data-task-toggle]');
+  const title=()=>get('[data-task-preview] > span:last-child').textContent;
+  assert.equal(title(),'画图');
+  timer();
+  assert.equal(title(),'写稿');
+  dock.dispatchEvent(new w.MouseEvent('mouseenter'));
+  assert.equal(timer,undefined);
+  toggle.dispatchEvent(new w.WheelEvent('wheel',{deltaY:-10}));
+  assert.equal(title(),'画图');
+  toggle.dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowDown'}));
+  assert.equal(title(),'写稿');
+  dock.dispatchEvent(new w.MouseEvent('mouseleave'));
+  assert.equal(typeof timer,'function');
+  motion.matches=true;
+  motion.dispatchEvent(new w.Event('change'));
+  assert.equal(timer,undefined);
+  rows[0].source.taskStatus='completed';
+  await poll(); await flush();
+  assert.equal(title(),'画图');
+  rows[1].source.taskStatus='failed';
+  await poll(); await flush();
+  assert.ok(get('[data-task-preview]').hidden);
+  assert.equal(get('[data-task-label]').textContent,'任务 · 3');
+  w.DesktopChatView.unmount();
+  assert.equal(timer,undefined);
+});
+
+test('startup waits for the local message service and probes immediately once ready',async t=>{
+  const {window:w}=new JSDOM('<main></main>',{runScripts:'outside-only'});
+  t.after(()=>w.close());
+  const get=s=>w.document.querySelector(s);
+  const agents=[{id:'a',name:'A',state:'ready',installed:true,installationKnown:true,available:true}];
+  const info={agents,hub:{status:'running'},link:{status:'starting'}};
+  let poll,reads=0;
+  w.setInterval=fn=>{poll=fn;};
+  w.workbench={chatHistory:async()=>{reads++;return {messages:[]};},chatStatus:async()=>({agents})};
+  for(const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/'+name+'.js'),'utf8'));
+  w.DesktopChatView.mount(get('main'),info);
+  await poll();await flush();
+  assert.equal(reads,0);
+  assert.ok(get('[data-chat-send]').disabled);
+  assert.match(get('[data-chat-status]').textContent,/连接中/);
+  assert.equal(get('[data-chat-error]').textContent,'');
+  w.DesktopChatView.configure({...info,link:{status:'running'}});
+  await flush();
+  assert.equal(reads,1);
+  assert.equal(get('[data-chat-send]').disabled,false);
+});
+
+test('plain-text alternatives stay readable without creating an approval or sending a reply', async t=>{
+  const {window:w}=new JSDOM('<main></main>',{runScripts:'outside-only'});
+  t.after(()=>w.close());
+  const get=s=>w.document.querySelector(s);
+  const agents=[{id:'a',name:'A',state:'ready'}];
+  const text='短版\n<原文>\n\n长版\n第二段\n\n你喜欢哪版？';
+  const row={agent:'a',direction:'out',type:'text',id:'a1',seq:1,text,source:{reason:'fc-plan',taskStatus:'completed'}};
+  w.workbench={chatHistory:async()=>({messages:[row]}),chatStatus:async()=>({agents})};
+  for(const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/'+name+'.js'),'utf8'));
+  w.DesktopChatView.mount(get('main'),{agents,link:{status:'running'},hub:{status:'running'}});
+  await flush();
+  assert.equal(w.document.querySelectorAll('.chat-alternative').length,2);
+  assert.match(get('.chat-alternative').textContent,/<原文>/);
+  assert.equal(get('.chat-choice-question').textContent,'你喜欢哪版？');
+  assert.equal(get('.chat-bubble button'),null);
+  assert.ok(get('[data-chat-pending]').hidden);
+  assert.equal(get('.chat-input').value,'');
 });
