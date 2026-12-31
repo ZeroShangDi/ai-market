@@ -28,16 +28,21 @@
 
         <view class="actions">
           <view v-if="runningTurn || queuedTurn" class="action" role="button" :aria-label="runningTurn ? '停止当前任务' : '取消首条排队消息'" @tap="stopTurn">■</view>
-          <view v-if="remote" class="action" role="button" aria-label="语音通话" @tap="startCall">
+          <view v-if="remote && !isGroup" class="action" role="button" aria-label="语音通话" @tap="startCall">
             <ChatIcon name="phone" :size="20" color="#1a1f2e" />
           </view>
-          <view class="action" role="button" aria-label="更多" @tap="openMenu">
+          <view v-if="!isGroup" class="action" role="button" aria-label="更多" @tap="openMenu">
             <ChatIcon name="more" :size="20" color="#1a1f2e" />
           </view>
         </view>
       </view>
     </view>
 
+    <view v-if="results.length" class="todo-strip" role="button" @tap="jumpResult">
+      <text class="todo-count">@我 · {{ results.length }}</text>
+      <text class="todo-title">{{ results[results.length-1].text }}</text>
+      <AppIcon name="chevron-right" :size="15" color="#3156bf" />
+    </view>
     <view v-if="pendingQuestions.length" class="todo-strip" role="button" @tap="jumpQuestion">
       <text class="todo-count">待回答 {{ pendingQuestions.length }}</text>
       <text class="todo-title">{{ pendingQuestions[0].text }}</text>
@@ -55,8 +60,14 @@
       @scrolltolower="onScrollToLower"
     >
       <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
+        <view v-if="isGroup && message.side === 'other'" class="member-label">
+          {{ memberName(message.memberId) }}
+          <text v-if="message.side === 'other' && message.memberId && message.origin?.reason === 'acknowledgement' && message.origin.taskId && message.origin.taskStatus === 'processing'"
+            role="button" class="stop-member-task" @tap="confirmGroupStop(message.id)">停止任务</text>
+        </view>
         <ChatMessage
           :message="message"
+          :mention-labels="message.mentions?.map(memberName)"
           :peer="peer"
           @question="openQuestion"
           @longpress="onLongPress"
@@ -76,6 +87,9 @@
         <text class="draft-name">{{ attachmentDraft.name }}</text>
         <view class="draft-remove" role="button" aria-label="移除附件" :aria-disabled="sending" @tap="removeAttachment">×</view>
       </view>
+      <scroll-view v-if="isGroup && mentionAt >= 0" scroll-y class="mention-list">
+        <view v-for="id in mentionOptions" :key="id" role="button" @tap="insertMember(id)">@{{ memberName(id) }}</view>
+      </scroll-view>
       <view class="input-bar">
         <view class="bar-btn" role="button" :aria-label="voiceMode ? '切换键盘' : '切换语音'" @tap="toggleVoice">
           <ChatIcon :name="voiceMode ? 'keyboard' : 'mic'" :size="24" color="#1a1f2e" />
@@ -85,6 +99,8 @@
           <textarea
             v-if="!voiceMode"
             v-model="draft"
+            :cursor="draftCursor"
+            @input="onDraftInput"
             class="input"
             :maxlength="4000"
             :disabled="sending"
@@ -126,7 +142,7 @@
 
     <view v-if="menuVisible" class="menu-mask" @tap="closeMenu">
       <view class="menu-sheet" @tap.stop>
-        <view class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
+        <view v-if="!isGroup" class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
           <AppIcon name="unbind" :size="20" color="#d92d20" />
           <text>解绑设备</text>
         </view>
@@ -137,6 +153,8 @@
 </template>
 
 <script setup lang="ts">
+import { mentionParts } from '@/modules/chat-mentions';
+import { isTaskResult } from '@/types/chat';
 import { computed, nextTick, onUnmounted, ref, shallowRef } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import AppIcon from '@/components/AppIcon.vue';
@@ -171,6 +189,7 @@ import {
   bindingConnection,
   removeDesktopBindings,
   sendMessage,
+  stopGroupTask,
   unbindAgent,
   updateBinding,
   waitMessages,
@@ -189,6 +208,46 @@ const peer = ref({
 });
 
 const remote = ref<AgentLinkBinding | null>(null);
+const isGroup = computed(() => remote.value?.agentId === '@workgroup');
+const members = ref<Array<{ id: string; name: string }>>([]);
+const mentionAt = ref(-1);
+const draftCursor = ref(-1);
+const mentioned = new Map<string,string>();
+const mentionOptions = computed(()=>['@coordinator','@all',...members.value.map(item=>item.id)]);
+function memberName(id?: string) {
+  if (!id || id === '@coordinator') return '总控';
+  if (id === '@all') return '全体';
+  const row = members.value.find(item => item.id === id);
+  if (!row) return id;
+  return members.value.some(item => item.id !== id && item.name === row.name) || ['总控','全体'].includes(row.name) ? row.name + '(' + id + ')' : row.name;
+}
+function onDraftInput(event: Event) {
+  if (!isGroup.value) return;
+  const {value,cursor}=(event as CustomEvent<{value:string;cursor:number}>).detail;
+  draftCursor.value=-1;
+  mentionAt.value=value[cursor-1]==='@' ? cursor-1 : -1;
+  const active = new Set(mentionParts(value, mentioned.keys()).filter(part => part.mention).map(part => part.text));
+  for (const token of mentioned.keys()) if (!active.has(token)) mentioned.delete(token);
+}
+function insertMember(id:string) {
+  const start=mentionAt.value;
+  if (draft.value[start]!=='@') return;
+  const token='@'+memberName(id);
+  draft.value=draft.value.slice(0,start)+token+' '+draft.value.slice(start+1);
+  mentioned.set(token,id);
+  draftCursor.value=start+token.length+1;
+  mentionAt.value=-1;
+}
+function draftTargets() {
+  const tokens = mentionParts(draft.value, mentioned.keys()).filter(part => part.mention);
+  const ids = [...new Set(tokens.map(part => mentioned.get(part.text)!))];
+  if (ids.some(id=>!mentionOptions.value.includes(id)) ||
+      (ids.length>1 && ids.some(id=>id==='@all'||id==='@coordinator'))) {
+    uni.showToast({title:'请检查提及成员，全体或总控需单独提及',icon:'none'});
+    return;
+  }
+  return ids;
+}
 const messages = ref<ChatMessageItem[]>([]);
 const draft = ref('');
 const attachmentDraft = shallowRef<DraftAttachment>();
@@ -205,9 +264,17 @@ const pendingQuestions = computed(() => messages.value.filter(item => item.quest
 const highlighted = ref('');
 let highlightTimer: ReturnType<typeof setTimeout>;
 
-function jumpQuestion() {
-  const pending = pendingQuestions.value;
-  const jump = (item: ChatMessageItem) => {
+const results = computed(()=>messages.value.filter(isTaskResult));
+let lastResult='';
+function jumpResult() {
+  const rows=results.value;
+  const index=rows.findIndex(row=>row.id===lastResult);
+  const row=rows[index>0 ? index-1 : rows.length-1];
+  if (!row) return;
+  lastResult=row.id;
+  jump(row);
+}
+function jump(item:ChatMessageItem) {
     clearTimeout(bottomTimer);
     clearTimeout(highlightTimer);
     stickToBottom = false;
@@ -215,7 +282,9 @@ function jumpQuestion() {
     highlighted.value = item.id;
     nextTick(() => { anchor.value = 'msg-' + item.id; });
     highlightTimer = setTimeout(() => { highlighted.value = ''; }, 1800);
-  };
+}
+function jumpQuestion() {
+  const pending = pendingQuestions.value;
   if (pending.length === 1) jump(pending[0]);
   else if (pending.length) uni.showActionSheet({
     itemList: pending.map(item => (item.text || '待回答').slice(0, 30)),
@@ -242,6 +311,22 @@ const holding = ref(false);
 const menuVisible = ref(false);
 const runningTurn = ref('');
 const queuedTurn = ref('');
+function confirmGroupStop(receiptId: string) {
+  const binding = remote.value;
+  if (!binding || !isGroup.value) return;
+  uni.showModal({
+    title:'停止这条回执对应的任务？',confirmText:'请求停止',
+    success:async choice=>{
+      if (!choice.confirm || disposed || remote.value !== binding) return;
+      try {
+        await stopGroupTask(binding,receiptId);
+        if (!disposed) uni.showToast({title:'已请求停止',icon:'none'});
+      } catch {
+        if (!disposed) uni.showToast({title:'未确认停止，请核对原会话',icon:'none'});
+      }
+    }
+  });
+}
 async function stopTurn() {
   const target = runningTurn.value || queuedTurn.value;
   if (!remote.value || !target) return;
@@ -300,7 +385,7 @@ const latestOrigin = computed<MessageOrigin | undefined>(() => {
 
 const routeLabel = computed(() => {
   const origin = latestOrigin.value;
-  return origin ? originText(origin) : '自动路由';
+  return origin ? originText(origin) : '智能总控';
 });
 
 
@@ -330,7 +415,7 @@ onLoad((options = {}) => {
       id: binding.agentId,
       name: binding.name,
       color: binding.icon === 'dsh' ? '#e8eeff' : '#294fdb',
-      typeLabel: '本地 Agent',
+      typeLabel: binding.agentId === '@coordinator' ? '总控' : isGroup.value ? '工作群' : '本地 Agent',
       status: 'checking',
       avatar: agentAvatar(binding, false),
       fallbackAvatar: agentAvatar(binding, false)
@@ -397,7 +482,8 @@ async function refreshStatus() {
     queuedTurn.value = status.channel?.queuedId || '';
     if (!remoteReady) void loadRemote();
     const agent = status.agents?.find(item => item.id === binding.agentId);
-    const available = !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
+    if (isGroup.value && !sending.value) members.value = (status.agents || []).filter(item => !item.state || item.state === 'ready');
+    const available = binding.agentId === '@coordinator' ? !!status.coordinator : isGroup.value ? !!status.workgroup && !!members.value.length : !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
     peer.value.status = available ? bindingConnection(binding) : 'offline';
     if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
       const page = await fetchMessages(binding, 0);
@@ -618,23 +704,27 @@ async function sendText() {
     panel.value = '';
     return;
   }
+  const mentions = draftTargets();
+  if (!mentions) return;
   sending.value = true;
   panel.value = '';
   try {
-    const sent = await delivery.send(`${binding.baseUrl}#${binding.agentId}`, text, selected,
+    const sent = await delivery.send(JSON.stringify([binding.baseUrl, binding.agentId, mentions]), text, selected,
       () => uploadAttachment(binding, selected!.path, selected!.name, selected!.mime),
       (body, clientId, attachment) => sendMessage(binding, body, clientId, {
-        type: selected?.type || 'text', attachments: attachment ? [attachment] : []
+        mentions, type: selected?.type || 'text', attachments: attachment ? [attachment] : []
       }));
     if (!sent) return;
     const { result, uploaded } = sent;
     if (!disposed) {
       const known = messages.value.find(item => item.id === result.id);
       if (!known) messages.value.push(...chatHistory([{
-        id: result.id, seq: result.seq, direction: 'in', at: Date.now(), text, read: false,
+        id: result.id, seq: result.seq, mentions, direction: 'in', at: Date.now(), text, read: false,
         type: selected?.type || 'text', attachments: uploaded ? [uploaded] : []
       }], id => fileUrl(binding, id)));
       draft.value = '';
+      mentioned.clear();
+      mentionAt.value=-1;
       clearAttachment();
       activityTimer = setTimeout(() => void refreshStatus(), 400);
       peer.value.status = bindingConnection(binding);
@@ -937,15 +1027,22 @@ async function pickFile() {
 }
 
 async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
-  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false });
+  const destinations = draftTargets();
+  if (!destinations) return;
+  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false, memberId: destinations[0], mentions: destinations });
   const binding = remote.value;
   if (!binding) return;
   try {
     const attachment = await uploadAttachment(binding, path, mime === 'audio/webm' ? 'voice.webm' : 'voice.mp3', mime);
     local.src = fileUrl(binding, attachment.id);
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio', duration });
+    const result = await sendMessage(binding, '', clientId, { mentions: destinations, attachments: [attachment], type: 'audio', duration });
     local.id = result.id;
+    if (destinations.length) {
+      draft.value = mentionParts(draft.value, mentioned.keys()).filter(part => !part.mention).map(part => part.text).join('');
+      draft.value=draft.value.trim();
+      mentioned.clear();
+    }
     activityTimer = setTimeout(() => void refreshStatus(), 400);
     updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
   } catch {
@@ -1184,6 +1281,11 @@ function back() {
   border-top: 1px solid #e9edf4;
   padding-bottom: env(safe-area-inset-bottom);
 }
+.member-label { font-size: 12px; margin: 8px 48px 0; color: #506483; }
+.stop-member-task { color: #ad3838; padding: 8px 12px; }
+.member-label.mine { text-align: right; }
+.mention-list { max-height: 190px; background: white; color: #165fc6; }
+.mention-list view { padding: 10px 16px; font-size: 15px; }
 .input-bar {
   display: flex;
   align-items: flex-end;

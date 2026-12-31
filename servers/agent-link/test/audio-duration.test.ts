@@ -1,3 +1,4 @@
+import { PhoneStore } from '../src/store.js';
 import { expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,9 +29,8 @@ it('audio seconds survive phone and host message persistence, invalid values sta
     expect(host.status).toBe(200);
     const rows = await (await fetch(`${started.baseUrl}/api/messages?after=0`, { headers: { Authorization: `Bearer ${pair.token}` } })).json();
     expect(rows.messages.map((item: { duration?: number }) => item.duration)).toEqual([3, undefined, undefined, undefined, 6]);
-    const savedFiles = fs.readdirSync(dataDir).filter(name => name.endsWith('.json'));
-    const stored = savedFiles.map(name => JSON.parse(fs.readFileSync(path.join(dataDir, name), 'utf8'))).find(item => item.messages);
-    expect(stored.messages[0].duration).toBe(3);
+    const restored = new PhoneStore(path.join(dataDir,'phone-link.json')).load();
+    try { expect(restored.after(0)[0].duration).toBe(3); } finally { restored.close(); }
   } finally {
     await link.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -338,9 +338,9 @@ function settingsPage() {
     <section data-title="模型">
       <h3>对话</h3>
       <div class="pref-group">
-        <div class="pref-row"><label for="s-conversation-mode">对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent。配置完整后可选择全部模式，保存后生效。">?</span></label>
+        <div class="pref-row"><label for="s-conversation-mode">对话模式 <span tabindex="0" aria-label="对话模式说明" title="智能总控按内容选择 LLM 或 Agent。配置完整后可选择全部模式，保存后生效。">?</span></label>
           <select id="s-conversation-mode">
-            ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
+            ${[['auto', '智能总控'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
           </select>
         </div>
       </div>

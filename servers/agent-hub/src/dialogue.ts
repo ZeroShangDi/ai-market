@@ -13,6 +13,11 @@ export type CallHistory = Array<{role: 'user' | 'assistant'; content: string}>;
 
 export interface DialogueMeta {
   systemPrompt?: string;
+  onQueued?: () => void;
+  task?: { id: string } & (
+    | { sessionMode: 'new'; parent?: never }
+    | { sessionMode: 'continue'; parent: string }
+  );
   history?: CallHistory;
   onText?: (text: string) => Promise<void>;
   signal?: AbortSignal;
@@ -25,6 +30,9 @@ export interface DialogueMeta {
 
 export interface DialogueBackend {
   readonly name: string;
+  streamRequest?: LlmClient['streamRequest'];
+  request?: LlmClient['request'];
+  readonly taskSessions?: boolean;
   stopTurn?(signal: AbortSignal): Promise<boolean>;
   reply(text: string, attachments?: DialogueAttachment[], meta?: DialogueMeta): Promise<string>;
   read?(query: 'status' | 'history'): Promise<unknown>;
@@ -47,7 +55,12 @@ export class UnconfiguredDialogue implements DialogueBackend {
 
 export class LlmDialogue implements DialogueBackend {
   readonly name = 'llm';
-  constructor(private readonly llm: LlmClient) {}
+  readonly request?: LlmClient['request'];
+  readonly streamRequest?: LlmClient['streamRequest'];
+  constructor(private readonly llm: LlmClient) {
+    this.request = llm.request?.bind(llm);
+    this.streamRequest = llm.streamRequest?.bind(llm);
+  }
   async reply(text: string, _attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
     const plugin = loadConversationPlugin();
     const messages = [{ role: 'system' as const, content: meta.fromVoice ? meta.systemPrompt || plugin.voicePrompt : plugin.directPrompt }, ...(meta.fromVoice ? meta.history || [] : []), { role: 'user' as const, content: text }];
@@ -55,7 +68,7 @@ export class LlmDialogue implements DialogueBackend {
     return this.llm.complete(messages, meta.onAccepted, meta.signal);
   }
   async summarize(text: string, prompt: string, signal?: AbortSignal): Promise<string> {
-    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: text.slice(0, 16000) }], undefined, signal);
+    return this.llm.complete([{ role: 'system', content: prompt }, { role: 'user', content: loadConversationPlugin().excerpt(text, 16000) }], undefined, signal);
   }
 }
 

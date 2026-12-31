@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import type { PromptQuestion } from './types.js';
 import type { WebSocket } from 'ws';
 
 export interface Turn {
@@ -27,11 +28,15 @@ export function heartbeat(ws: WebSocket) {
   ws.on('error', () => ws.terminate());
 }
 
-export function validAnswers(list: { id: string }[], answers: any) {
+export function validAnswers(list: PromptQuestion[], answers: any) {
   return Array.isArray(answers) && answers.length === list.length && list.every(q => {
     const matches = answers.filter(a => a?.id === q.id);
     const row = matches[0];
-    return matches.length === 1 && Array.isArray(row.selected)
+    if (matches.length !== 1 || !Array.isArray(row.selected)) return false;
+    const allowed = new Set(q.options?.map(option => option.label));
+    return (q.multiSelect || row.selected.length <= 1)
+      && new Set(row.selected).size === row.selected.length
+      && (!allowed.size || row.selected.every((value: string) => allowed.has(value)))
       && row.selected.every((v: unknown) => typeof v === 'string' && v.trim() && v.length <= 20000)
       && (row.custom === undefined || typeof row.custom === 'string' && row.custom.length <= 20000)
       && (row.selected.length || row.custom?.trim());
@@ -102,7 +107,6 @@ export class Channel {
     }
     if (this.rows.filter(r => r.state !== 'done').length >= 100) throw problem('QUEUE_FULL');
     const row: Row = { ...turn, id: randomUUID(), at: Date.now(), state: 'queued' };
-    this.rows = this.rows.filter(r => r.state !== 'done' || r.at > Date.now() - 7 * 86400000);
     this.rows.push(row);
     try { this.save(); } catch (e) { this.rows.pop(); throw e; }
     this.emit({ type: 'received', requestId: row.requestId });

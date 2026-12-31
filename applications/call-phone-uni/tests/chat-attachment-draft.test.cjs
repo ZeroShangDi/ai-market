@@ -43,7 +43,7 @@ function pageHarness({ upload, send, extras = {} } = {}) {
  let script = fs.readFileSync(path.join(__dirname, '../src/pages/agent/chat.vue'), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
  script += '\nglobalThis.page = { draft, attachmentDraft, sending, remote, messages, setAttachment, removeAttachment, sendText, canSend, pickH5Attachment };';
  const context = { exports: {}, setTimeout: () => 1, clearTimeout() {}, clearInterval() {}, setInterval: () => 1, uni: { showToast: item => toasts.push(item) }, require(name) {
-  if (name === 'vue') return { ...vue, onUnmounted: fn => unmounts.push(fn) };
+  if (name.endsWith('chat-mentions')) return load('chat-mentions'); if (name === 'vue') return { ...vue, onUnmounted: fn => unmounts.push(fn) };
   if (name === '@dcloudio/uni-app') return { onHide() {}, onLoad() {}, onShow() {} };
   if (name.endsWith('agent-link')) return { AgentLinkError: class extends Error {}, uploadAttachment: upload, sendMessage: send, fileUrl: (_b, id) => '/files/' + id, updateBinding() {}, bindingConnection: () => 'lan' };
   if (name.endsWith('chat-draft') || name.endsWith('chat-history') || name.endsWith('chat-media')) return modules;
@@ -113,4 +113,12 @@ test('history preserves interactive questions and task status alongside attachme
  assert.equal(card.text, '选择格式');
  assert.equal(card.origin.taskStatus, 'processing');
  assert.equal(file.attachments[0].id, uploaded.id);
+});
+
+test('mentions preserve prose and do not dispatch to a shorter name after edits', () => {
+  const { mentionParts } = load('chat-mentions');
+  const text = '请 @Dev Ops，@Dev。保留 @Developer @Dev-2 @未选择';
+  const parts = mentionParts(text, ['@Dev', '@Dev Ops']);
+  assert.equal(parts.map(part => part.text).join(''), text);
+  assert.deepEqual(Array.from(parts.filter(part => part.mention), part => part.text), ['@Dev Ops', '@Dev']);
 });

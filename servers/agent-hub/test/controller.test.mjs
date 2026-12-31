@@ -223,3 +223,92 @@ test('closed native request reports failed delivery instead of confirming an ans
   })), /closed/);
   assert.deepEqual(receipts, [false]);
 });
+
+test('task sessions isolate roots and resolve chained continuations after restart', async () => {
+  let created = 0;
+  const sent = [];
+  await fixture(async config => {
+    const first = new ControllerDialogue(config);
+    const send = (backend,id,parent) => backend.reply(id,[],{task:{id,parent,sessionMode:parent?'continue':'new'}});
+    await send(first,'a');
+    await send(first,'b');
+    await send(first,'c','a');
+    const restored = new ControllerDialogue(config);
+    await send(restored,'d','c');
+    await assert.rejects(send(restored,'d','b'), /重复/);
+    await assert.rejects(send(restored,'e','missing'));
+    assert.equal(created,2);
+    assert.deepEqual(sent,['s1','s2','s1','s1']);
+  }, req => {
+    if (req.action === 'session.create') return {id:'s'+ ++created};
+    if (req.action === 'session.prepare') return {prepared:true};
+    if (req.action === 'session.send') { sent.push(req.sessionId); return {status:'ok'}; }
+    return {messages:[], waitingForInput:false, answer:{text:'ok',fingerprint:String(sent.length),complete:true,failed:false}};
+  });
+});
+
+test('six independent Codex task windows can all be accepted before any completes', {timeout: 10000}, async () => {
+  const messages = new Map();
+  const tasks = Array.from({length: 6}, (_, i) => 'task-' + i);
+  await fixture(async config => {
+    const dialogue = new ControllerDialogue({...config, provider: 'codex'});
+    const ready = Promise.withResolvers(), gate = Promise.withResolvers();
+    const accepted = new Set();
+    const pending = tasks.map(id => dialogue.reply(id, [], {
+      task: {id, sessionMode: 'new'},
+      onQueued: () => ready.resolve(false),
+      onAccepted: async () => {
+        accepted.add(id);
+        if (accepted.size === tasks.length) ready.resolve(true);
+        await gate.promise;
+      }
+    }));
+    const allAccepted = await ready.promise;
+    gate.resolve();
+    const replies = await Promise.all(pending);
+    assert.equal(allAccepted, true);
+    assert.equal(messages.size, tasks.length);
+    assert.deepEqual(replies, tasks.map(id => 'done ' + id));
+  }, request => {
+    if (request.action === 'session.create') {
+      const id = 'session-' + messages.size;
+      messages.set(id, undefined);
+      return {id};
+    }
+    if (request.action === 'session.prepare') return {prepared: true};
+    if (request.action === 'session.send') {
+      messages.set(request.sessionId, request.body.text);
+      return {status: 'ok'};
+    }
+    const text = messages.get(request.sessionId);
+    return {messages: [], waitingForInput: false, answer: {text: 'done ' + text, fingerprint: text || 'empty', complete: true}};
+  });
+});
+
+test('rechecks transient terminal status without accepting a different turn', async()=>{
+  for(const fingerprint of ['same','other']){
+    let reads=0;
+    const control={readSession:async()=>({answer:++reads===1
+      ? {fingerprint:'same',failed:true}
+      : {fingerprint,complete:true,text:'ok'}})};
+    const result=waitForReply(control,'session','before');
+    if(fingerprint==='same') assert.equal((await result).answer.text,'ok');
+    else await assert.rejects(result,e=>e.code==='OUTCOME_UNKNOWN');
+    assert.equal(reads,2);
+  }
+});
+
+test('a native job can finish within its original unfinished turn', async () => {
+  let reads = 0;
+  const control = { readSession: async () => {
+    const running = ++reads === 1;
+    return {
+      messages: [{ role: 'user', id: 'u' }],
+      tasks: [{ id: 'job:1', status: running ? 'running' : 'idle' }],
+      answer: { fingerprint: 'same', complete: !running, text: running ? '' : 'report' }
+    };
+  } };
+  const result = await waitForReply(control, 'session', '', AbortSignal.timeout(4000));
+  assert.equal(result.answer.text, 'report');
+  assert.equal(reads, 2);
+});

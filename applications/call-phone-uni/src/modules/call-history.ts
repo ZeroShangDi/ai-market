@@ -11,7 +11,6 @@ export interface CallRecord {
   outcome: 'completed' | 'cancelled' | 'failed';
 }
 const KEY = 'agent-call-history.v1';
-const LIMIT = 200;
 export function loadCallRecords(binding: { baseUrl: string; agentId: string }): CallRecord[] {
   try {
     const rows = uni.getStorageSync(KEY);
@@ -22,7 +21,7 @@ export function saveCallRecord(record: CallRecord): boolean {
   try {
     const raw = uni.getStorageSync(KEY);
     const rows: CallRecord[] = Array.isArray(raw) ? raw : [];
-    uni.setStorageSync(KEY, [...rows.filter(row => row.id !== record.id), record].sort((a, b) => a.endedAt - b.endedAt).slice(-LIMIT));
+    uni.setStorageSync(KEY, [...rows.filter(row => row.id !== record.id), record].sort((a, b) => a.endedAt - b.endedAt));
     return true;
   } catch { return false; }
 }
