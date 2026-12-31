@@ -63,3 +63,19 @@ test('clearing a model field returns to Agent; restoring configuration never sil
     assert.equal(restored.conversationMode, 'agent');
   }
 }));
+
+for (const permission of ['ask','standard','full']) {
+  test('partial agent saves retain ' + permission + ' across reload', () => temporary(file => {
+    const initial = saveSettings(file, { permission }, defaultSettings());
+    saveSettings(file, { agents: { workbuddy: { name: 'WorkBuddy' } } }, initial);
+    assert.equal(loadSettings(file).permission, permission);
+    saveSettings(file, { permission: 'ask' }, loadSettings(file));
+    assert.equal(loadSettings(file).permission, 'ask');
+  }));
+}
+test('invalid explicit permission always fails closed', () => temporary(file => {
+  for (const permission of [undefined,null,false,'invalid']) {
+    saveSettings(file, { permission }, { ...defaultSettings(), permission: 'full' });
+    assert.equal(loadSettings(file).permission,'ask');
+  }
+}));

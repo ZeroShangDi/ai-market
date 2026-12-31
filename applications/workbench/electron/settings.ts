@@ -82,7 +82,8 @@ function merge(base: WorkbenchSettings, raw: Partial<WorkbenchSettings> & { vers
     desktopName: str(raw.desktopName, base.desktopName).slice(0, 60),
     workspaceRoot: str(raw.workspaceRoot, base.workspaceRoot),
     conversationMode: raw.conversationMode === 'llm' || raw.conversationMode === 'agent' ? raw.conversationMode : (raw.conversationMode === 'auto' ? 'auto' : base.conversationMode),
-    permission: raw.permission === 'standard' || raw.permission === 'full' ? raw.permission : 'ask',
+    permission: !Object.prototype.hasOwnProperty.call(raw, 'permission') ? base.permission
+      : raw.permission === 'standard' || raw.permission === 'full' ? raw.permission : 'ask',
     model: {
       url: str(raw.model?.url, base.model.url).trim(),
       model: str(raw.model?.model, base.model.model).trim(),
