@@ -62,6 +62,10 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
   assert.deepEqual(states, ['connected']);
   peer.channel.onmessage({ data: JSON.stringify({ type: 'transcript', role: 'assistant', text: '实际回复' }) });
   assert.deepEqual(transcripts, [{ role: 'assistant', text: '实际回复' }]);
+  for (const eventId of ['a','a','b']) {
+    peer.channel.onmessage({ data: JSON.stringify({ type: 'transcript', role: 'user', text: '重复', eventId }) });
+  }
+  assert.equal(transcripts.length, 3);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: true }));
   assert.equal(track.enabled, false);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: false }));

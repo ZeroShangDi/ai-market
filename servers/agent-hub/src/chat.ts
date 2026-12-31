@@ -54,14 +54,18 @@ export class ChatService {
     const entry = this.agents.get(agentId);
     const route = this.router ? await this.router.route(turn, this.mode, entry.dialogue.name !== 'unconfigured') : null;
     signal?.throwIfAborted();
+    if (route && route.target !== 'direct' &&
+        (!this.agents.has(entry.id) || this.agents.get(entry.id) !== entry || (entry.state && entry.state !== 'ready'))) {
+      throw new Error('当前助手不可用，请重新选择');
+    }
     if (route?.target === 'agent' && this.link && entry.agent && typeof callId === 'string' && callId) {
       const plugin = loadConversationPlugin();
-      const speak = async (value: string, noticeId = randomUUID()) => {
+      const speak = async (value: string, noticeId: string, contextText?: string) => {
         if (!this.transcriber?.speak) {
           console.warn('voice_notice_unavailable');
           return;
         }
-        try { await this.transcriber.speak(callId, cleanForSpeech(value), noticeId); }
+        try { await this.transcriber.speak(callId, cleanForSpeech(value), noticeId, contextText); }
         catch { console.warn('voice_notice_delivery_failed'); }
       };
       const link = this.link;
@@ -71,7 +75,7 @@ export class ChatService {
       const work = plugin.run({
         liveCall: true,
         turn, route, mode: this.mode, direct: entry.dialogue, agent: entry.agent,
-        signal: this.lifetime.signal,
+        signal: AbortSignal.any([this.lifetime.signal]),
         notify: async value => {
           acknowledged = true;
           acknowledge(cleanForSpeech(value));
@@ -84,9 +88,10 @@ export class ChatService {
           });
         }
       });
+      const resultId = randomUUID();
       const deliver = async (value: string, speech = value) => {
         if (!acknowledged) acknowledge(cleanForSpeech(speech));
-        await Promise.all([acknowledged && speak(speech), this.reply(value, {
+        await Promise.all([acknowledged && speak(speech, resultId, value.slice(0, 1500)), this.reply(value, {
           target: 'agent', backend: entry.agent!.name, reason: route.reason
         }, entry.id)]);
       };

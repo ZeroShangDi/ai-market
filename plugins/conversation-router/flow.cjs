@@ -65,10 +65,14 @@ function formatRead(result) {
   if (view.answer.complete) return `当前会话上一轮已结束。${view.answer.text ? `\n${view.answer.text.slice(0, 2000)}` : ''}`;
   return '当前会话尚未返回完整结果；这次只查询状态，没有重新执行。';
 }
-async function routeMode(mode, turn, hasLlm, automatic) {
+async function routeMode(mode, turn, hasLlm, automatic, model) {
   mode = normalizeMode(mode, hasLlm);
   const reply = turn.fromVoice ? 'voice' : 'text';
   const structural = ruleRoute(turn.text);
+  if (mode === 'auto' && turn.fromVoice && Array.isArray(turn.history) && !turn.attachments.length && model) {
+    if (structural.reason === 'no-tools') return { ...structural, reply };
+    return require('./live-intent.cjs').liveIntent(model, turn);
+  }
   if (mode !== 'agent' && turn.fromVoice && !turn.attachments.length &&
       /^(?:请问|那)?你(?:现在|到底)?(?:有(?:哪些|什么)工具|能(?:使用|调用)哪些工具|能做什么|可以做什么|能帮我做什么|刚才说了什么|能继续聊天吗|能陪我聊聊吗)[呀呢吗啊？?。！! ]*$/.test(turn.text.trim())) {
     return {target: 'direct', reply, reason: 'call-discussion', needsTask: false, needsSearch: false};
@@ -133,6 +137,9 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       failed = true;
       throw error;
     }
+    if (liveCall && (typeof raw !== 'string' || !raw.trim())) {
+      throw Object.assign(new Error('任务结果待核实'), {code:'OUTCOME_UNKNOWN'});
+    }
     // Older adapters can confirm only on a successful completed result.
     await onAccepted?.();
     await pending;
@@ -159,7 +166,10 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
   const context = available
     ? '系统可在明确委派后转交当前桌面助手处理。' + (agent.read ? '支持只读查询当前助手的状态和历史。' : '')
     : '当前没有可委派的桌面工具。';
-  const systemPrompt = turn.fromVoice ? voicePrompt + context + '只介绍上述实际能力，不推测底层工具清单或权限。' : undefined;
+  const boundary = route?.reason === 'call-unbound'
+    ? '本轮没有可核验的原任务或待办绑定，未执行任何操作，说明需要在原任务或审批界面处理。'
+    : route?.reason === 'call-clarify' ? '意图未确认，未执行操作，请澄清用户希望做什么。' : '';
+  const systemPrompt = turn.fromVoice ? voicePrompt + context + boundary + '只介绍上述实际能力，不推测底层工具清单或权限。' : undefined;
   const text = await direct.reply(turn.text, turn.attachments, { systemPrompt, fromVoice: turn.fromVoice, history: turn.history, onAccepted, onPrompt, onText, signal });
   await onAccepted?.();
   return { text, backend: direct.name, target: ['cmb', 'dsh'].includes(direct.name) ? 'agent' : 'direct' };

@@ -51,7 +51,7 @@ export class TurnRouter {
   }
 
   async route(turn: Turn, mode: ConversationMode = 'auto', hasLlm = true): Promise<RouteDecision> {
-    return loadConversationPlugin().routeMode(mode, turn, hasLlm, () => this.automatic(turn));
+    return loadConversationPlugin().routeMode(mode, turn, hasLlm, () => this.automatic(turn), this.model);
   }
 
   private async automatic(turn: Turn): Promise<RouteDecision> {

@@ -72,8 +72,8 @@ test('read-only query avoids reply/send, and acknowledgement remains distinct fr
   assert.equal(sent[2].text, '摘要：真实结果');
   assert.equal(sent[2].source.target, 'agent');
   assert.deepEqual(prompts, ['部署这个项目']);
-  await chat.voiceTurn('重新说一遍，刚才没听清。', 'codex');
-  assert.deepEqual(prompts, ['部署这个项目', '重新说一遍，刚才没听清。']);
+  assert.equal(await chat.voiceTurn('重新说一遍，刚才没听清。', 'codex'), 'fast');
+  assert.deepEqual(prompts, ['部署这个项目'], 'a recap cannot repeat the desktop task');
   assert.deepEqual(activity, ['thinking', 'idle', 'thinking', 'idle']);
 });
 

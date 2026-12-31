@@ -10,6 +10,7 @@ import unittest
 
 class Frame:
     def __init__(self, text=''):
+        self.id = 1
         self.text = text
 
 
@@ -25,7 +26,7 @@ class Processor:
 
 
 class HubStreamTests(unittest.IsolatedAsyncioTestCase):
-    async def run_stream(self, events, legacy=None):
+    async def run_stream(self, events, legacy=None, playback=None):
         namespace = {'FrameProcessor': Processor, 'FrameDirection': SimpleNamespace(DOWNSTREAM=1), 'json': json, 'logging': logging}
         for name in ['LLMContextFrame', 'TextFrame', 'LLMFullResponseStartFrame', 'LLMFullResponseEndFrame']:
             namespace[name] = type(name, (Frame,), {})
@@ -60,6 +61,7 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
             def stream(self, method, url, **kwargs):
                 test.assertEqual(kwargs['json']['agent'], 'selected')
                 test.assertTrue(kwargs['json']['stream'])
+                test.request = kwargs['json']
                 return Response()
 
         namespace['httpx'] = SimpleNamespace(AsyncClient=Client, Timeout=lambda seconds, **kwargs: (seconds, kwargs))
@@ -67,7 +69,7 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'HubDialogue')
         exec(compile(ast.Module(body=[cls], type_ignores=[]), 'pipeline.py', 'exec', flags=__future__.annotations.compiler_flag), namespace)
         self.dialogue = namespace["HubDialogue"]
-        processor = namespace['HubDialogue'](connection, 'http://hub', 'test', 'selected')
+        processor = namespace['HubDialogue'](connection, 'http://hub', 'test', 'selected', 'call', playback)
         frame = namespace['LLMContextFrame']()
         frame.context = SimpleNamespace(get_messages=lambda: [{'role':'user','content':'你好'}], set_messages=lambda rows: None)
         await processor.process_frame(frame, 1)
@@ -106,6 +108,12 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
         long = self.dialogue.history(rows * 8)
         self.assertEqual(len(long), 256)
         self.assertEqual((long[0], long[-1]), (rows[0], rows[-1]))
+
+    async def test_async_result_is_in_the_next_model_request(self):
+        playback = SimpleNamespace(take_context=lambda: [{'role':'assistant','content':'已处理'}])
+        await self.run_stream([{'type':'done','text':'回复'}], playback=playback)
+        self.assertEqual(self.request['history'], [{'role':'assistant','content':'已处理'}])
+        self.assertEqual(self.request['text'], '你好')
 
     async def test_nonstreaming_task_and_older_hub_reply(self):
         for events, legacy in [([{'type': 'done', 'text': '任务完成。'}], None), ([], '旧接口。')]:

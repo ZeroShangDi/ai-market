@@ -27,11 +27,16 @@
       if (typeof control.muted === 'boolean') stream?.getAudioTracks().forEach(track => { track.enabled = !control.muted; });
     } catch (_) {}
   };
+  const transcriptIds = new Set();
   const message = event => {
     try {
       const envelope = JSON.parse(event.data);
       const payload = envelope.type === 'app-message' ? envelope.data : envelope;
       if (payload.type === 'transcript' && ['user', 'assistant'].includes(payload.role) && typeof payload.text === 'string') {
+        if (typeof payload.eventId === 'string' && payload.eventId) {
+          if (transcriptIds.has(payload.eventId)) return;
+          transcriptIds.add(payload.eventId);
+        }
         bridge.transcript?.(payload.role, payload.text.slice(0, 6000));
       } else if (payload.type === 'voice') {
         if (payload.state === 'error') { fail(); return; }

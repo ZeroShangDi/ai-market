@@ -43,7 +43,7 @@ class VoiceStates(FrameProcessor):
             self.connection.send_app_message({"type": "voice", "state": "warning", "message": "这次语音处理失败，可以继续说话或让我再说一次"})
         elif direction == FrameDirection.DOWNSTREAM:
             if type(frame) is AggregatedTextFrame and frame.will_be_spoken and frame.text.strip():
-                self.connection.send_app_message({"type": "transcript", "role": "assistant", "text": frame.text[:6000]})
+                self.connection.send_app_message({"type": "transcript", "eventId": str(frame.id), "role": "assistant", "text": frame.text[:6000]})
             elif isinstance(frame, VADUserStartedSpeakingFrame):
                 self.connection.send_app_message({"type": "voice", "state": "listening", "event": "user_started"})
             elif isinstance(frame, BotStartedSpeakingFrame):
@@ -93,9 +93,10 @@ class HubDialogue(FrameProcessor):
             text = messages[-1]["content"].strip()
             if not text:
                 return
-            history = self.history(messages[:-1])
+            updates = self.playback.take_context() if self.playback else []
+            history = self.history([*messages[:-1], *updates])
             frame.context.set_messages(history + [{"role": "user", "content": text}])
-            self.connection.send_app_message({"type": "transcript", "role": "user", "text": text[:6000]})
+            self.connection.send_app_message({"type": "transcript", "eventId": str(frame.id), "role": "user", "text": text[:6000]})
             self.connection.send_app_message({"type": "voice", "state": "thinking"})
             if self.playback:
                 self.playback.waiting = True

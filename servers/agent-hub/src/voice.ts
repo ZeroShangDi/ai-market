@@ -1,5 +1,5 @@
 export interface VoiceTranscriber {
-  speak?(callId: string, text: string, noticeId?: string): Promise<void>;
+  speak?(callId: string, text: string, noticeId?: string, contextText?: string): Promise<void>;
   withdraw?(callId: string, noticeId: string): Promise<void>;
   transcribe(buffer: Buffer, mime: string): Promise<string>;
   synthesize(text: string): Promise<Buffer>;
@@ -15,7 +15,15 @@ export function createVoiceTranscriber(baseUrl: string, hostToken: string): Voic
     if (!response.ok) throw new Error(`Voice delivery ${response.status}`);
   };
   return {
-    speak: (callId, text, noticeId) => playback({ callId, text, noticeId }),
+    async speak(callId, text, noticeId, contextText) {
+      const body = { callId, text, noticeId, contextText };
+      try { await playback(body); }
+      catch (error) {
+        // Only retry a lost transport acknowledgement with the same idempotency key.
+        if (!noticeId || !(error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError'))) throw error;
+        await playback(body);
+      }
+    },
     withdraw: (callId, noticeId) => playback({ callId, noticeId, cancel: true }),
     async transcribe(buffer, mime) {
       const response = await fetch(`${baseUrl.replace(/\/$/, '')}/transcribe`, {

@@ -19,24 +19,36 @@ class CallPlayback(FrameProcessor):
         self.greeting = greeting
         self.pending = OrderedDict()
         self.seen = deque(maxlen=128)
+        # Pending context is independent of playback. An interruption may drop audio.
+        self.context_updates = OrderedDict()
         self.waiting = False
         self.user = self.bot = self.generating = False
         self.ready_at = monotonic() + 2
         self.loop_task = None
 
-    def enqueue(self, text, key=None):
+    def enqueue(self, text, key=None, context_text=None):
         key = key or str(uuid4())
         if key in self.seen or key in self.pending:
             return True
         if len(self.pending) >= 10:
             return False
-        self.pending[key] = TTSSpeakFrame(text)
+        if context_text:
+            self.context_updates[key] = context_text
+            if len(self.context_updates) > 128:
+                self.context_updates.popitem(last=False)
+        self.pending[key] = TTSSpeakFrame(text, append_to_context=not context_text)
         self.seen.append(key)
         return True
+
+    def take_context(self):
+        rows = [{"role": "assistant", "content": text} for text in self.context_updates.values()]
+        self.context_updates.clear()
+        return rows
 
     def withdraw(self, key):
         # A cancel may overtake a slow enqueue request.
         self.pending.pop(key, None)
+        self.context_updates.pop(key, None)
         if key not in self.seen:
             self.seen.append(key)
 
@@ -99,6 +111,7 @@ class CallPlayback(FrameProcessor):
 
     async def stop_playback(self):
         self.pending.clear()
+        self.context_updates.clear()
         if self.loop_task:
             await self.cancel_task(self.loop_task)
             self.loop_task = None

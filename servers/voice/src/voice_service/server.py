@@ -222,12 +222,18 @@ def create_app():
             raise HTTPException(400, "invalid noticeId")
         if (cancel and not key) or (not cancel and not text):
             raise HTTPException(400, "missing speech or noticeId")
+        context_text = body.get("contextText")
+        if context_text is not None and (
+            request.url.path != "/speak/session" or not key or cancel or not body.get("callId")
+            or not isinstance(context_text, str) or not context_text.strip()
+        ):
+            raise HTTPException(400, "invalid context update")
         for worker, nonce in list(active_workers.items()):
             if request.url.path == "/speak/session" and body.get("callId") != nonce:
                 continue
             if cancel:
                 worker.call_playback.withdraw(key)
-            elif not worker.call_playback.enqueue(text[:1000], key):
+            elif not worker.call_playback.enqueue(text[:1000], key, context_text[:1500] if context_text else None):
                 raise HTTPException(429, "playback queue full")
             return {"ok": True, "workers": len(active_workers)}
         raise HTTPException(409, "no active call")
