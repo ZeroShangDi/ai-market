@@ -42,9 +42,9 @@ export class ChatService {
       });
     const records = prior?.map(describe);
     const history: CallHistory = [];
-    if (searchCallId && stored) {
+    if (searchCallId) {
       // A call's request view is independent of the shared chat segment.
-      const events = stored.filter(m => m.callId === searchCallId && m.agent === origin && m.text && m.at >= cutoff);
+      const events = (stored ?? []).filter(m => m.callId === searchCallId && m.agent === origin && m.text && m.at >= cutoff);
       const first = events.findIndex(m => m.direction === 'in');
       if (first >= 0) {
         const opening = events[first].text.slice(0,4000);
@@ -130,7 +130,7 @@ export class ChatService {
     const task = this.active.get(id);
     if (!task || task.origin !== agent || !this.agents.has(task.entry.id) ||
         this.agents.get(task.entry.id) !== task.entry) return false;
-    if (agent === '@workgroup' && (!memberId || task.entry.id !== memberId)) return false;
+    if ((agent === '@workgroup' && !memberId) || (memberId && task.entry.id !== memberId)) return false;
     if (task.signal.aborted || !task.entry.agent?.stopTurn) return false;
     // Concurrent desktop and phone commands share one native operation, even if its outcome is unknown.
     return task.stop ??= task.entry.agent.stopTurn(task.signal);
@@ -311,7 +311,7 @@ export class ChatService {
           taskId: turn.taskId, taskStatus: status
         }, origin)]);
       };
-      void work.then(result => { if (!this.link?.recordSpeech) this.remember(model, text, result.text); return deliver(result.text, result.uncertain ? 'interrupted' : result.failed ? 'failed' : result.waiting ? 'waiting' : 'completed', result.speech); }, error => {
+      void work.then(result => { return deliver(result.text, result.uncertain ? 'interrupted' : result.failed ? 'failed' : result.waiting ? 'waiting' : 'completed', result.speech); }, error => {
         if (this.lifetime.signal.aborted) {
           acknowledge('处理已中断，结果待核实。');
           throw error;
@@ -330,7 +330,7 @@ export class ChatService {
     if (pending) await emit(pending);
     if (callId && this.link?.recordSpeech) {
       await this.link.recordSpeech(shared.taskId + ':answer', origin, result.text, callId, 'out');
-    } else this.remember(model, text, result.text);
+    } else if (!callId) this.remember(model, text, result.text);
     return cleanForSpeech(result.text);
   }
 

@@ -95,3 +95,11 @@ test('bound voice planner exposes stop only for active tasks and preserves the s
     assert.equal(route.answer,'讨论部署原理。');
   }
 });
+
+test('lost stop receipt reports uncertainty without a second command',async()=>{
+  let count=0;
+  const tasks=new Map([['prior',{stop:async()=>{count++;throw Object.assign(Error(),{code:'OUTCOME_UNKNOWN'});}}]]);
+  const result=await plugin.run({turn:call(tasks,'stop'),direct:{name:'llm'},route:{reason:'fc-stop',taskId:'prior'}});
+  assert.equal(result.uncertain,true);
+  assert.equal(count,1);
+});

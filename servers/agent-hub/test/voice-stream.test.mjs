@@ -105,21 +105,21 @@ test('replacing a member during classification prevents stale dispatch', async (
   await assert.rejects(call,/重新选择/);
 });
 
-test('lost playback acknowledgement retries only the same notice, never a closed call', async () => {
+test('lost playback acknowledgement never retries or redirects to another call', async () => {
   const {createVoiceTranscriber} = await import('../dist/voice.js');
   const saved = globalThis.fetch, seen = [];
   try {
     globalThis.fetch = async (_, init) => {
       seen.push(JSON.parse(init.body));
       if (seen.length === 1) throw new TypeError('transport');
-      return new Response('',{status:seen.length === 2 ? 200 : 409});
+      return new Response('',{status:409});
     };
     const voice = createVoiceTranscriber('http://local','test');
-    await voice.speak('call','短句','notice','回执');
-    assert.deepEqual(seen[0],seen[1]);
+    await assert.rejects(voice.speak('call','短句','notice','回执'),/transport/);
+    assert.equal(seen.length,1);
     assert.equal(seen[0].contextText,'回执');
     await assert.rejects(voice.speak('closed','提示','second'),/409/);
-    assert.equal(seen.length,3);
+    assert.equal(seen.length,2);
   } finally { globalThis.fetch = saved; }
 });
 

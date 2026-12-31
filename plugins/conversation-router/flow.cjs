@@ -744,7 +744,13 @@ async function executeTurn({ turn, liveCall = false, route, direct, agent, notif
   }
   if (route?.reason === 'fc-stop') {
     const task = turn.tasks?.get(route.taskId);
-    const stopped = !!task && !task.finished && await task.stop?.();
+    let stopped;
+    try {
+      stopped = !!task && !task.finished && await task.stop?.();
+    } catch (error) {
+      if (error?.code !== 'OUTCOME_UNKNOWN') throw error;
+      return {target:'direct',backend:'router',uncertain:true,text:'停止结果待核实，请查看原会话。'};
+    }
     return { target: 'direct', backend: 'router', text: stopped ? '停止请求已送达。' : '未能停止该任务，请查看原会话。' };
   }
   if (route?.target === 'agent') {

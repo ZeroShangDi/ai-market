@@ -1,9 +1,18 @@
+import { ModelRequestError } from './llm.js';
 import type { CallHistory } from './dialogue.js';
 import http from 'node:http';
 import { URL } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { TaskStore } from './store.js';
 import type { CreateTaskInput, TaskPatch } from './types.js';
+
+function voiceFailure(error: unknown) {
+  if (error instanceof ModelRequestError) return 'VOICE_MODEL_FAILED';
+  const code = (error as {code?: unknown} | null)?.code;
+  if (code === 'INVALID_TOOL_ARGUMENTS' || code === 'ROUTE_UNAVAILABLE') return 'VOICE_ROUTE_FAILED';
+  if (code === 'OUTCOME_UNKNOWN') return 'VOICE_OUTCOME_UNKNOWN';
+  return 'VOICE_TURN_FAILED';
+}
 
 const MAX_BODY = 256 * 1024;
 
@@ -171,14 +180,14 @@ export function createHubServer(options: HubOptions) {
           try {
             const answer = await options.voiceTurn(text, body.agent, chunk => write({ type: 'delta', text: chunk }), controller.signal, body.callId, history);
             await write({ type: 'done', text: answer });
-          } catch {
-            if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error: 'VOICE_TURN_FAILED' }) + '\n');
+          } catch (error) {
+            if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error: voiceFailure(error) }) + '\n');
           } finally { res.end(); }
           return;
         }
         return json(res, 200, { ok: true, text: await options.voiceTurn(text, body.agent, undefined, undefined, body.callId, history) });
       } catch (error: any) {
-        return json(res, 502, { ok: false, error: error.message || 'VOICE_TURN_FAILED' });
+        return json(res, 502, { ok: false, error: voiceFailure(error) });
       }
     }
 

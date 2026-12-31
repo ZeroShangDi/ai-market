@@ -115,6 +115,14 @@ class HubStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request['history'], [{'role':'assistant','content':'已处理'}])
         self.assertEqual(self.request['text'], '你好')
 
+    async def test_structured_hub_codes_do_not_log_payloads(self):
+        for code, stage in [('VOICE_MODEL_FAILED', 'hub_model'), ('VOICE_ROUTE_FAILED', 'hub_route'),
+                            ('VOICE_OUTCOME_UNKNOWN', 'outcome_unknown'), ('private-detail', 'hub_error')]:
+            with self.assertLogs('uvicorn.error', 'WARNING') as logs:
+                await self.run_stream([{'type':'error', 'error':code}])
+            self.assertIn('stage=' + stage, logs.output[0])
+            self.assertNotIn('private-detail', logs.output[0])
+
     async def test_nonstreaming_task_and_older_hub_reply(self):
         for events, legacy in [([{'type': 'done', 'text': '任务完成。'}], None), ([], '旧接口。')]:
             frames, _ = await self.run_stream(events, legacy)

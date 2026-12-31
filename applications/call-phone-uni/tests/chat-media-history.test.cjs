@@ -49,3 +49,11 @@ test('connected calls expose one transcript card and the actual end time', () =>
   assert.equal(rows[1].text, '通话结束 · 10005');
   assert.equal(callMessages({ ...call, connectedAt: undefined, outcome: 'cancelled' }, String).length, 1);
 });
+
+test('saving a new call preserves older local transcripts beyond the former limit', () => {
+  let data=Array.from({length:205},(_,i)=>({id:String(i),baseUrl:'local',agentId:'a',endedAt:i}));
+  const history=load('call-history',{getStorageSync:()=>data,setStorageSync:(_,value)=>{data=value;}});
+  assert.equal(history.saveCallRecord({id:'next',baseUrl:'local',agentId:'a',endedAt:206}),true);
+  assert.equal(history.loadCallRecords({baseUrl:'local',agentId:'a'}).length,206);
+  assert.equal(data[0].id,'0');
+});

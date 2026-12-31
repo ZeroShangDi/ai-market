@@ -1,6 +1,6 @@
 """Per-call playback arbitration. No knowledge of tasks or message delivery."""
 import asyncio
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from uuid import uuid4
 from time import monotonic
 
@@ -18,13 +18,23 @@ class CallPlayback(FrameProcessor):
         super().__init__()
         self.greeting = greeting
         self.pending = OrderedDict()
-        self.seen = deque(maxlen=128)
+        self.seen = set()
+        self.changed = asyncio.Event()
         # Pending context is independent of playback. An interruption may drop audio.
         self.context_updates = OrderedDict()
-        self.waiting = False
+        self._waiting = False
         self.user = self.bot = self.generating = False
         self.ready_at = monotonic() + 2
         self.loop_task = None
+
+    @property
+    def waiting(self):
+        return self._waiting
+
+    @waiting.setter
+    def waiting(self, value):
+        self._waiting = value
+        self.changed.set()
 
     def enqueue(self, text, key=None, context_text=None):
         key = key or str(uuid4())
@@ -37,7 +47,8 @@ class CallPlayback(FrameProcessor):
             if len(self.context_updates) > 128:
                 self.context_updates.popitem(last=False)
         self.pending[key] = TTSSpeakFrame(text, append_to_context=not context_text)
-        self.seen.append(key)
+        self.seen.add(key)
+        self.changed.set()
         return True
 
     def take_context(self):
@@ -47,10 +58,11 @@ class CallPlayback(FrameProcessor):
 
     def withdraw(self, key):
         # A cancel may overtake a slow enqueue request.
+        self.changed.set()
         self.pending.pop(key, None)
         self.context_updates.pop(key, None)
         if key not in self.seen:
-            self.seen.append(key)
+            self.seen.add(key)
 
     def observe(self, frame):
         now = monotonic()
@@ -75,6 +87,10 @@ class CallPlayback(FrameProcessor):
             self.generating = False
             self.ready_at = now + 1.2
 
+        else:
+            return
+        self.changed.set()
+
     def next_speech(self):
         if self.waiting or self.user or self.bot or self.generating or monotonic() < self.ready_at:
             return None
@@ -91,10 +107,20 @@ class CallPlayback(FrameProcessor):
 
     async def drain(self):
         while True:
-            await asyncio.sleep(.1)
+            self.changed.clear()
             frame = self.next_speech()
             if frame:
                 await self.push_frame(frame)
+                continue
+            # A single deadline protects quiet time. Only media events or a
+            # queue change wake an idle or busy call.
+            if (self.pending or self.greeting) and not (self.waiting or self.user or self.bot or self.generating):
+                try:
+                    await asyncio.wait_for(self.changed.wait(), max(0, self.ready_at - monotonic()))
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await self.changed.wait()
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)

@@ -118,7 +118,11 @@ class HubDialogue(FrameProcessor):
                                     continue
                                 event = json.loads(line)
                                 if event.get("type") == "error":
-                                    stage = "hub_error"
+                                    stage = {
+                                        "VOICE_MODEL_FAILED": "hub_model",
+                                        "VOICE_ROUTE_FAILED": "hub_route",
+                                        "VOICE_OUTCOME_UNKNOWN": "outcome_unknown",
+                                    }.get(event.get("error"), "hub_error")
                                     raise RuntimeError("hub stream failed")
                                 text = str(event.get("text", ""))
                                 if event.get("type") == "done":
@@ -148,7 +152,8 @@ class HubDialogue(FrameProcessor):
                     type(error).__name__, getattr(getattr(error, "response", None), "status_code", None), stage, started,
                 )
                 self.connection.send_app_message({
-                    "type": "voice", "state": "warning", "message": "这次语音回复中断，可以继续说话",
+                    "type": "voice", "state": "warning",
+                    "message": "操作结果待核实，请查看原会话" if stage == "outcome_unknown" else "这次语音回复中断，可以继续说话",
                 })
             finally:
                 if self.playback:

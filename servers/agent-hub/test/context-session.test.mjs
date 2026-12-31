@@ -32,5 +32,5 @@ test('automatic live calls cannot replay expired client-side context', async () 
   }]));
   await chat.voiceTurn('第一轮','a');
   await chat.voiceTurn('第二轮','a',undefined,undefined,'call',[{role:'user',content:'已过期'}]);
-  assert.deepEqual(messages.slice(1).map(m=>m.content),['第一轮','好的','第二轮']);
+  assert.deepEqual(messages.slice(1).map(m=>m.content),['第二轮'], 'without an authenticated record store, never import another call or client replay');
 });

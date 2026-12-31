@@ -15,15 +15,7 @@ export function createVoiceTranscriber(baseUrl: string, hostToken: string): Voic
     if (!response.ok) throw new Error(`Voice delivery ${response.status}`);
   };
   return {
-    async speak(callId, text, noticeId, contextText) {
-      const body = { callId, text, noticeId, contextText };
-      try { await playback(body); }
-      catch (error) {
-        // Only retry a lost transport acknowledgement with the same idempotency key.
-        if (!noticeId || !(error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError'))) throw error;
-        await playback(body);
-      }
-    },
+    speak: (callId, text, noticeId, contextText) => playback({callId, text, noticeId, contextText}),
     withdraw: (callId, noticeId) => playback({ callId, noticeId, cancel: true }),
     async transcribe(buffer, mime) {
       const response = await fetch(`${baseUrl.replace(/\/$/, '')}/transcribe`, {

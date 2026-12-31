@@ -99,3 +99,32 @@ class SessionSpeechTests(unittest.IsolatedAsyncioTestCase):
                 await client.post('/speak/session', json=data)
                 self.assertFalse(playback.take_context())
                 self.assertFalse(playback.pending)
+
+    async def test_delivery_wakes_on_state_change_without_polling(self):
+        import asyncio
+        playback = CallPlayback('')
+        playback.waiting = True
+        playback.ready_at = 0
+        delivered = asyncio.Event()
+        frames = []
+
+        async def capture(frame):
+            frames.append(frame.text)
+            delivered.set()
+
+        playback.push_frame = capture
+        worker = asyncio.create_task(playback.drain())
+        try:
+            playback.enqueue('结果', 'notice', '结果')
+            await asyncio.sleep(0)
+            self.assertFalse(frames)
+            playback.waiting = False
+            await asyncio.wait_for(delivered.wait(), 1)
+            for i in range(150):
+                playback.withdraw(str(i))
+            playback.enqueue('结果', 'notice', '结果')
+            self.assertFalse(playback.pending)
+            self.assertEqual(frames, ['结果'])
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)

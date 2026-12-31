@@ -102,3 +102,19 @@ test('voice stream emits before completion, keeps selected agent, authenticates 
     assert.deepEqual(await legacy.json(), { ok: true, text: '第一句。第二句。' });
   } finally { release(); await hub.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+test('voice failure exposes only a structured category in streaming and JSON responses', async t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(),'voice-errors-'));
+  const hub = createHubServer({dataDir,hostToken:'test-token',port:0,voiceTurn:async()=>{
+    throw Object.assign(new Error('private-detail'),{code:'OUTCOME_UNKNOWN'});
+  }});
+  t.after(async()=>{await hub.stop();fs.rmSync(dataDir,{recursive:true,force:true});});
+  const {baseUrl}=await hub.start();
+  for (const stream of [true,false]) {
+    const response=await fetch(baseUrl+'/api/voice/turn',{method:'POST',headers:{Authorization:'Bearer test-token'},
+      body:JSON.stringify({text:'test',stream})});
+    const body=await response.json();
+    assert.equal(body.error,'VOICE_OUTCOME_UNKNOWN');
+    assert.doesNotMatch(JSON.stringify(body),/private-detail/);
+  }
+});
