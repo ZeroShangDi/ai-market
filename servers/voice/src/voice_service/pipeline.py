@@ -65,6 +65,25 @@ class HubDialogue(FrameProcessor):
         self.hub_token = hub_token
         self.agent = agent
 
+    @staticmethod
+    def history(messages):
+        # Bound the transport without losing the opening user turn on overflow.
+        rows = [{"role": m["role"], "content": m["content"][:1500]}
+                for m in messages if m.get("role") in ("user", "assistant")
+                and isinstance(m.get("content"), str) and m["content"].strip()]
+        first = next((i for i, row in enumerate(rows) if row["role"] == "user"), 0)
+        rows = rows[first:]
+        if not rows:
+            return []
+        budget = 24000 - len(rows[0]["content"])
+        tail = []
+        for row in reversed(rows[1:]):
+            budget -= len(row["content"])
+            if budget < 0 or len(tail) >= 255:
+                break
+            tail.append(row)
+        return [rows[0], *reversed(tail)]
+
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM and isinstance(frame, LLMContextFrame):
@@ -74,15 +93,14 @@ class HubDialogue(FrameProcessor):
             text = messages[-1]["content"].strip()
             if not text:
                 return
-            history = [{"role": item["role"], "content": item["content"][:1500]}
-                       for item in messages[-12:-1] if item.get("role") in ("user", "assistant")
-                       and isinstance(item.get("content"), str)]
+            history = self.history(messages[:-1])
             frame.context.set_messages(history + [{"role": "user", "content": text}])
             self.connection.send_app_message({"type": "transcript", "role": "user", "text": text[:6000]})
             self.connection.send_app_message({"type": "voice", "state": "thinking"})
             if self.playback:
                 self.playback.waiting = True
             started = False
+            stage = "request"
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=90), trust_env=False) as client:
                     async with client.stream(
@@ -91,6 +109,7 @@ class HubDialogue(FrameProcessor):
                         json={"text": text, "history": history, "agent": self.agent, "stream": True, "callId": self.call_id},
                     ) as response:
                         response.raise_for_status()
+                        stage = "decode"
                         complete = False
                         if response.headers.get("content-type", "").startswith("application/x-ndjson"):
                             async for line in response.aiter_lines():
@@ -98,6 +117,7 @@ class HubDialogue(FrameProcessor):
                                     continue
                                 event = json.loads(line)
                                 if event.get("type") == "error":
+                                    stage = "hub_error"
                                     raise RuntimeError("hub stream failed")
                                 text = str(event.get("text", ""))
                                 if event.get("type") == "done":
@@ -112,6 +132,7 @@ class HubDialogue(FrameProcessor):
                                         started = True
                                     await self.push_frame(TextFrame(text=text), direction)
                             if not complete:
+                                stage = "missing_done"
                                 raise RuntimeError("hub stream incomplete")
                         else:
                             # Older hubs can still return the complete JSON reply.
@@ -122,8 +143,8 @@ class HubDialogue(FrameProcessor):
                                 await self.push_frame(TextFrame(text=answer), direction)
             except Exception as error:
                 logging.getLogger("uvicorn.error").warning(
-                    "voice_turn_failed exception=%s status=%s",
-                    type(error).__name__, getattr(getattr(error, "response", None), "status_code", None),
+                    "voice_turn_failed exception=%s status=%s stage=%s started=%s",
+                    type(error).__name__, getattr(getattr(error, "response", None), "status_code", None), stage, started,
                 )
                 self.connection.send_app_message({
                     "type": "voice", "state": "warning", "message": "这次语音回复中断，可以继续说话",

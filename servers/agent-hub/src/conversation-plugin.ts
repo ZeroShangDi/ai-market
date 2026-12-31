@@ -26,7 +26,7 @@ interface ConversationPlugin {
     onAccepted?: () => Promise<void>;
     onPrompt?: HandleAgentPrompt;
     notify?: (text: string) => Promise<void>;
-  }): Promise<{ text: string; backend: string; target: 'direct' | 'agent' }>;
+  }): Promise<{ text: string; speech?: string; backend: string; target: 'direct' | 'agent' }>;
 }
 
 /** Load the managed policy package without adding capability-specific branches to transports. */

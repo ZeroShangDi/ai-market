@@ -11,7 +11,9 @@ export function cleanForSpeech(text: string): string {
     .replace(/^\s*>\s?/gm, '')
     .replace(/(?:https?:\/\/|www\.)\S+/gi, '')
     .replace(/\[\d{1,3}\]/g, '')
-    .replace(/[*_~|]/g, '')
+    .replace(/^\s*(?:[•●▪◆▶]|\d+[、）])\s*/gm, '')
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D`*_~|【】「」『』]/gu, '')
+    .replace(/[→⇒]/g, '到')
     .replace(/\s+/g, ' ')
     .trim();
   if (value.length > 1200) {

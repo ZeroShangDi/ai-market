@@ -64,3 +64,8 @@ test('truncated model stream fails without retry or repeating spoken text', asyn
     assert.deepEqual(chunks, ['半句']); assert.equal(count, 1);
   } finally { globalThis.fetch = original; }
 });
+
+test('voice cleanup keeps quantities and removes decorative markup', async () => {
+  const { cleanForSpeech } = await import('../dist/skills.js');
+  assert.equal(cleanForSpeech('  • 【**结果**】✅ 3.5%→4%'), '结果 3.5%到4%');
+});

@@ -149,9 +149,13 @@ export function createHubServer(options: HubOptions) {
         if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
         const history: CallHistory = [];
         if (typeof body.callId === 'string' && body.callId && Array.isArray(body.history)) {
-          for (const row of body.history.slice(-11)) {
+          let remaining = 24000;
+          for (const row of body.history.slice(0, 256)) {
             if ((row?.role === 'user' || row?.role === 'assistant') && typeof row.content === 'string') {
-              history.push({ role: row.role, content: row.content.slice(0, 1500) });
+              const content = Array.from(row.content as string).slice(0, 1500);
+              remaining -= content.length;
+              if (remaining < 0) break;
+              history.push({ role: row.role, content: content.join('') });
             }
           }
         }

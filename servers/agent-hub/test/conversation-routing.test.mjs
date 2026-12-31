@@ -220,3 +220,36 @@ test('barge-in during routing prevents a stale dispatch', async () => {
   chat.attach({ send: () => assert.fail('cancelled') });
   await assert.rejects(chat.voiceTurn('执行任务', 'a', undefined, abort.signal, 'first'), { name: 'AbortError' });
 });
+
+test('voice capability and opening questions do not dispatch and reflect available backends', async () => {
+  for (const enabled of [true, false]) {
+    const requests = [];
+    const direct = new LlmDialogue({ complete: async rows => { requests.push(rows); return '答复'; } });
+    const agent = enabled ? {name:'cmb', reply:assert.fail, read:assert.fail} : null;
+    const chat = new ChatService(new AgentRegistry([{id:'a', dialogue:direct, agent}]), null, router);
+    const history = [{role:'user', content:'早上好'}];
+    for (const text of ['你能调用哪些工具？','你还记得我第一句话是什么吗？']) {
+      await chat.voiceTurn(text,'a',undefined,undefined,'call',history);
+    }
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0][0].content.includes('支持只读查询'), enabled);
+    assert.equal(requests[1][1].content, '早上好');
+  }
+});
+
+test('an invalid long spoken summary keeps the original chat result without rerunning work', async () => {
+  const raw = '回执'.repeat(100);
+  const spoken = [], done = Promise.withResolvers();
+  let runs = 0;
+  const agent = {name:'cmb',reply:async()=>{runs++;return raw;}};
+  const dialogue = {name:'llm',summarize:async text=>text===raw ? raw : '正在处理。'};
+  const chat = new ChatService(new AgentRegistry([{id:'a',dialogue,agent}]),
+    {speak:async(id,text)=>spoken.push([id,text])},router);
+  chat.attach({send:async text=>done.resolve(text)});
+  await chat.voiceTurn('执行任务','a',undefined,undefined,'call');
+  assert.equal(await done.promise,raw);
+  assert.equal(runs,1);
+  assert.equal(spoken.length,1);
+  assert.equal(spoken[0][0],'call');
+  assert.ok(spoken[0][1].length < 80);
+});

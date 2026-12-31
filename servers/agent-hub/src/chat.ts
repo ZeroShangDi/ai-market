@@ -57,8 +57,12 @@ export class ChatService {
     if (route?.target === 'agent' && this.link && entry.agent && typeof callId === 'string' && callId) {
       const plugin = loadConversationPlugin();
       const speak = async (value: string, noticeId = randomUUID()) => {
-        try { await this.transcriber?.speak?.(callId, cleanForSpeech(value), noticeId); }
-        catch { /* The paired conversation remains available after hangup. */ }
+        if (!this.transcriber?.speak) {
+          console.warn('voice_notice_unavailable');
+          return;
+        }
+        try { await this.transcriber.speak(callId, cleanForSpeech(value), noticeId); }
+        catch { console.warn('voice_notice_delivery_failed'); }
       };
       const link = this.link;
       let acknowledged = false;
@@ -80,15 +84,15 @@ export class ChatService {
           });
         }
       });
-      const deliver = async (value: string) => {
-        await Promise.all([acknowledged && speak(value), this.reply(value, {
+      const deliver = async (value: string, speech = value) => {
+        if (!acknowledged) acknowledge(cleanForSpeech(speech));
+        await Promise.all([acknowledged && speak(speech), this.reply(value, {
           target: 'agent', backend: entry.agent!.name, reason: route.reason
         }, entry.id)]);
       };
-      void work.then(result => deliver(result.text), error => {
+      void work.then(result => deliver(result.text, result.speech), error => {
         const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
         const value = '这次任务没能正常返回结果。' + detail;
-        acknowledge(value);
         return deliver(value);
       }).catch(() => console.warn('task_delivery_failed'));
       return receipt;
