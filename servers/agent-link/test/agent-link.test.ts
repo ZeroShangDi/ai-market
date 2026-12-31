@@ -1,3 +1,4 @@
+import sqlite from 'node-sqlite3-wasm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -124,9 +125,9 @@ describe('agent-link', () => {
     }
     for (const remaining of [1,0]) {
       await link.stop();
-      const data = JSON.parse(fs.readFileSync(file,'utf8'));
-      data.messages = data.messages.slice(0,remaining);
-      fs.writeFileSync(file,JSON.stringify(data));
+      const db = new sqlite.Database(file + '.sqlite');
+      try { db.run('DELETE FROM messages WHERE seq > ?', [remaining]); }
+      finally { db.close(); }
       link = createPhoneLink({dataDir,agentName:'dsh',port:0,host:'127.0.0.1'});
       started = await link.start();
       const status = await fetch(started.baseUrl+'/api/host/status',{headers:{Authorization:'Bearer '+started.hostToken}});

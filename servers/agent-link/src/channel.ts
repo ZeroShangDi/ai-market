@@ -107,7 +107,6 @@ export class Channel {
     }
     if (this.rows.filter(r => r.state !== 'done').length >= 100) throw problem('QUEUE_FULL');
     const row: Row = { ...turn, id: randomUUID(), at: Date.now(), state: 'queued' };
-    this.rows = this.rows.filter(r => r.state !== 'done' || r.at > Date.now() - 7 * 86400000);
     this.rows.push(row);
     try { this.save(); } catch (e) { this.rows.pop(); throw e; }
     this.emit({ type: 'received', requestId: row.requestId });
