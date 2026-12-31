@@ -247,6 +247,44 @@ test('task sessions isolate roots and resolve chained continuations after restar
   });
 });
 
+test('six independent Codex task windows can all be accepted before any completes', {timeout: 10000}, async () => {
+  const messages = new Map();
+  const tasks = Array.from({length: 6}, (_, i) => 'task-' + i);
+  await fixture(async config => {
+    const dialogue = new ControllerDialogue({...config, provider: 'codex'});
+    const ready = Promise.withResolvers(), gate = Promise.withResolvers();
+    const accepted = new Set();
+    const pending = tasks.map(id => dialogue.reply(id, [], {
+      task: {id, sessionMode: 'new'},
+      onQueued: () => ready.resolve(false),
+      onAccepted: async () => {
+        accepted.add(id);
+        if (accepted.size === tasks.length) ready.resolve(true);
+        await gate.promise;
+      }
+    }));
+    const allAccepted = await ready.promise;
+    gate.resolve();
+    const replies = await Promise.all(pending);
+    assert.equal(allAccepted, true);
+    assert.equal(messages.size, tasks.length);
+    assert.deepEqual(replies, tasks.map(id => 'done ' + id));
+  }, request => {
+    if (request.action === 'session.create') {
+      const id = 'session-' + messages.size;
+      messages.set(id, undefined);
+      return {id};
+    }
+    if (request.action === 'session.prepare') return {prepared: true};
+    if (request.action === 'session.send') {
+      messages.set(request.sessionId, request.body.text);
+      return {status: 'ok'};
+    }
+    const text = messages.get(request.sessionId);
+    return {messages: [], waitingForInput: false, answer: {text: 'done ' + text, fingerprint: text || 'empty', complete: true}};
+  });
+});
+
 test('rechecks transient terminal status without accepting a different turn', async()=>{
   for(const fingerprint of ['same','other']){
     let reads=0;

@@ -19,11 +19,11 @@ async function assess(direct, data, signal, instructions = skill) {
   return {decision:'hold', evidence:'未取得有效验收结论。'};
 }
 
-async function checkAssignment({direct, signal, criteria, goal, result, resume, trace, isQuestion, answerQuestion, assignment, member, exchanges, availableFiles, downstream}) {
+async function checkAssignment({direct, signal, criteria, goal, result, resume, trace, isQuestion, answerQuestion, assignment, member, sessionMode, exchanges, availableFiles, downstream}) {
   for (let round=0; ; round++) {
     if (!result?.trim() || await isQuestion(result) !== false) return {result};
     signal?.throwIfAborted();
-    const data = {assignment,member,goal,criteria,downstream,exchanges,result,availableFiles:availableFiles?.(result)};
+    const data = {assignment,member,sessionMode,goal,criteria,downstream,exchanges,result,availableFiles:availableFiles?.(result)};
     const verdict = await assess(direct,data,signal,followUp);
     signal?.throwIfAborted();
     if (verdict.decision === 'pass') return {result};

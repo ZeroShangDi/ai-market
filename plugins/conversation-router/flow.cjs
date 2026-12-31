@@ -366,7 +366,16 @@ async function plan(turn, direct, mode, signal, onText) {
   // Completed task IDs stay in the index. Avoid conditioning the model on
   // transport records or sequences of self-generated receipt messages.
   const assignedWork = assigned && canPlan;
-  const preferredTool = choosing ? 'call_agent' : assignedWork ? 'plan_work' : undefined;
+  const singleAssignment = turn.coordinator && !discuss && !scopeDecision.stop && intent.target !== 'read' &&
+    limit.required.length === 1 && !choosing;
+  if (singleAssignment) {
+    delete dispatch.function.parameters.properties.message;
+    dispatch.function.description = '你已选好执行者，系统自动打开对应会话。只写发进这个会话的工作消息，成员直接在这里回复用户。';
+    dispatch.function.parameters.properties.prompt.description =
+      '以用户第一人称写给当前执行者。只写任务、必要数据、交付要求及限制。禁止写打开或继续会话、联系用户、安排成员。要问用户就说“在这里问我”。';
+    dispatch.function.parameters.required.push('prompt');
+  }
+  const preferredTool = choosing || singleAssignment ? 'call_agent' : assignedWork ? 'plan_work' : undefined;
   const applicable = preferredTool ? tools.filter(t => t.function.name === preferredTool) : tools;
   if (choosing) {
     // The transport owns the verbatim reply. Expose only the executor fields.
@@ -385,7 +394,12 @@ async function plan(turn, direct, mode, signal, onText) {
   let reply = streaming ? await direct.streamRequest(messages, available, provisional ? async () => {} : onText, signal)
     : await direct.request(messages, available, signal);
   // Never interpret textual imitations of tool calls as executable arguments.
-  if (!streaming && available && !reply.tool_calls?.length && hasToolMarkup(reply.content)) {
+  if (singleAssignment && !reply.tool_calls?.length) {
+    signal?.throwIfAborted();
+    reply = await direct.request([...messages, { role:'system', content:
+      '本轮明确指定执行成员，尚未派发。使用 call_agent 交给指定成员，不要代做。缺少必要信息时返回 {"state":"needs_input","text":"要问用户的问题"}。'
+    }], available, signal);
+  } else if (!streaming && available && !reply.tool_calls?.length && hasToolMarkup(reply.content)) {
     const retry = [messages[0], messages.at(-1)];
     retry[0] = { ...retry[0], content: retry[0].content +
       '\n只能通过原生 function calling 返回工具调用，正文禁止输出任何工具标记。尚未执行。' };
@@ -435,6 +449,13 @@ async function plan(turn, direct, mode, signal, onText) {
   const calls = reply.tool_calls ?? [];
   if (!Array.isArray(calls) || calls.length > 1) throw new Error('工具调用格式或数量无效');
   if (!calls.length) {
+    if (singleAssignment) {
+      let clarification;
+      try { clarification = JSON.parse(reply.content); } catch { /* No confirmed dispatch. */ }
+      const question = clarification?.state === 'needs_input' && typeof clarification.text === 'string' &&
+        !hasToolMarkup(clarification.text) && clarification.text.trim();
+      return {...base,target:'direct',reason:'fc-clarify',answer:question || '这项工作还没发给指定成员。'};
+    }
     if (!discuss && turn.coordinator && intent.query === 'status' && !streaming) {
       const current = inspectWork(scope,turn,archived,{}).recent.filter(row=>!row.historical && row.assignment);
       if (current.length) {
@@ -823,7 +844,7 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       if (metadata.task) await trace('delegation',text);
       raw = await agent.reply(text, turn.attachments, metadata);
       const answerQuestion = async question => {
-        const responsibility = {member:route.member || turn.boundId, goal:route.criteria, title:route.title, clarification:
+        const responsibility = {member:route.member || route.agentId || turn.boundId, goal:route.criteria, title:route.title, clarification:
           route.clarification && (route.assignment || turn.text).includes(route.clarification)
             ? route.clarification : undefined};
         const answer = await decide(direct,turn.text,question,signal,route.facts || userFacts(turn),responsibility);
@@ -865,8 +886,8 @@ async function run({ turn, liveCall = false, route, direct, agent, notify, onAcc
       if (metadata.task && route.criteria?.trim() && typeof raw === 'string') {
         const checked = await checkAssignment({
           direct, signal, criteria:route.criteria, goal:text, result:raw, trace, exchanges, availableFiles:turn.availableFiles,
-          downstream:route.downstream,
-          assignment:route.assignment || turn.text, member:route.member || turn.boundId,
+          downstream:route.downstream, sessionMode:metadata.task.sessionMode,
+          assignment:route.assignment || turn.text, member:route.member || route.agentId || turn.boundId,
           isQuestion:needsClarification, answerQuestion, resume:message=>{
             task.status = '我请对方补上遗漏的部分了。';
             return resume(message);

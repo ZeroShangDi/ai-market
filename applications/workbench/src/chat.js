@@ -303,6 +303,11 @@
         return sections.join('')+'<strong class="chat-choice-question">'+escape(question)+'</strong>';
       }
     }
+    // Only format escaped result prose. Keep code, user input, task details
+    // and the underlying copy payload verbatim.
+    if (isResult(row) && !tokens.length && !text.includes('`')) {
+      return escape(text).replace(/\*\*([^*\r\n]+)\*\*/gu, '<strong>$1</strong>');
+    }
     return highlightTokens(text, tokens);
   }
   function highlightTokens(text, tokens) {

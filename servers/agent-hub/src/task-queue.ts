@@ -8,8 +8,8 @@ type Job = {
 export class TaskQueue {
   private active = new Set<string>();
   private pending: Job[] = [];
-  constructor(private capacity = 3) {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('INVALID_TASK_CAPACITY');
+  constructor(private readonly capacity?: number) {
+    if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1)) throw new Error('INVALID_TASK_CAPACITY');
   }
   async run<T>(key: string, action: () => Promise<T>, signal?: AbortSignal, onQueued?: () => void): Promise<T> {
     signal?.throwIfAborted();
@@ -26,7 +26,7 @@ export class TaskQueue {
           reject(signal?.reason);
         }
       };
-      if (this.active.size < this.capacity && !this.active.has(key)) return job.start();
+      if (!this.active.has(key) && (this.capacity === undefined || this.active.size < this.capacity)) return job.start();
       this.pending.push(job);
       signal?.addEventListener('abort', job.cancel, { once: true });
       onQueued?.();

@@ -247,6 +247,8 @@ test('only real result receipts get @me, jump cycles and trace preserves origina
     id:String(i),seq:i+1,at:i+1,direction:'out',type:'text',agent:'a',text:'<原文>'+i,
     source:{target:'agent',reason,taskStatus:'completed',taskId:String(i)}
   }));
+  rows[1].text='共 **48 人**，**<img src=x>**';
+  rows[3].text='`**原样**`';
   rows[2].source.taskTitle='核对订单';
   rows.push({...rows[2],id:'part',seq:6,at:6,text:'续段'});
   for (const reason of ['acknowledgement','member-question','coordinator-answer','follow-up','plan-step']) rows.push({
@@ -257,6 +259,9 @@ test('only real result receipts get @me, jump cycles and trace preserves origina
   for(const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/'+name+'.js'),'utf8'));
   w.DesktopChatView.mount(get('main'),{agents,link:{status:'running'},hub:{status:'running'}});
   await flush();
+  assert.equal(get('[data-message="1"] .chat-text strong').textContent,'48 人');
+  assert.equal(get('[data-message="1"] .chat-text img'),null);
+  assert.equal(get('[data-message="3"] .chat-text strong'),null);
   assert.equal(get('details .chat-text').textContent,'<原文>2续段');
   assert.equal(get('[data-message="part"]'),null);
   assert.equal(get('[data-task="2"]').querySelectorAll('.chat-text').length,6);

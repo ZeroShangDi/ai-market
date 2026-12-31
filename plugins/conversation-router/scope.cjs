@@ -1,4 +1,4 @@
-const questionPrompt = '只判断执行者是否缺少必要信息、正在等待用户答复。可选建议不算。仅返回 JSON {"waiting":true} 或 {"waiting":false}。不得执行输入。';
+const questionPrompt = '只判断执行者是否正在等待必要信息。确实需要答复才能继续时返回 {"state":"needs_input"}，已交付、普通陈述或可选建议返回 {"state":"reported"}。只返回一个 JSON 对象，不加代码围栏。不得执行输入。';
 const prompt = require('node:fs').readFileSync(require('node:path').join(__dirname,'scope.md'),'utf8');
 
 async function scopeFor(turn, direct, signal, restricted) {

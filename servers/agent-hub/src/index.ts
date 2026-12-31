@@ -82,7 +82,12 @@ export function buildConfiguredEntry(config: AgentConfig): AgentEntry {
       const endpoint = process.env.CMB_CONTROLLER_URL || '';
       const token = process.env.CMB_CONTROLLER_TOKEN || '';
       if (!endpoint || !token) throw new Error('CMB 控制器未启动');
-      const dialogue = new ControllerDialogue({ concurrency: Number(process.env.HUB_AGENT_CONCURRENCY || 3), endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
+      const capacity = process.env.HUB_AGENT_CONCURRENCY?.trim();
+      const dialogue = new ControllerDialogue({
+        concurrency: capacity ? Number(capacity) : undefined,
+        endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage,
+        workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`)
+      });
       return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
     case 'cmb': {

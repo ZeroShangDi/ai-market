@@ -1515,3 +1515,38 @@ test('unavailable or malformed clarification verdict keeps the original evidence
     assert.equal(writes,1);
   }
 });
+
+test('a named assignment cannot be replaced by a direct result or dispatched twice', async () => {
+  const router = await import('../../../plugins/conversation-router/flow.cjs');
+  const turn = { coordinator:true, text:'请 Alpha 另开窗口核对', attachments:[],
+    directory:[{id:'a',name:'Alpha',ready:true,execute:true,taskSessions:true,read:true}] };
+  for (const retry of ['call','direct','clarify']) {
+    let attempts = 0;
+    const request = modelFixture(async (_, tools) => {
+      assert.deepEqual(tools.map(t => t.function.name), ['call_agent']);
+      assert.ok(tools[0].function.parameters.required.includes('prompt'));
+      assert.equal(tools[0].function.parameters.properties.message, undefined);
+      if (++attempts === 2) {
+        if (retry === 'call') return {tool_calls:[call('call_agent',{agentId:'a',sessionMode:'new',prompt:'核对总数'})]};
+        if (retry === 'clarify') return {content:'{"state":"needs_input","text":"要核对哪一份？"}'};
+      }
+      return {content:'{"state":"reported","text":"已经完成"}'};
+    }, {members:['a']});
+    const result = await router.plan(turn,{request},'auto');
+    assert.equal(attempts,2);
+    assert.equal(result.reason,retry === 'call' ? 'fc-call' : 'fc-clarify');
+    if (retry === 'direct') assert.match(result.answer,/还没发/);
+    if (retry === 'clarify') assert.equal(result.answer,'要核对哪一份？');
+  }
+});
+
+test('clarification states distinguish reported work, questions and invalid output', async () => {
+  for (const [content,expected] of [['{"state":"reported"}',false],['{"state":"needs_input"}',true],
+      ['{"waiting":#####}',undefined]]) {
+    let requests = 0;
+    const check = protocol.questionCheck({ request:async () => { requests++; return {content}; } });
+    assert.equal(await check('成员原文'), expected);
+    assert.equal(await check('成员原文'), expected);
+    assert.equal(requests,1);
+  }
+});
