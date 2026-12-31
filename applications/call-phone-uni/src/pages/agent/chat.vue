@@ -473,7 +473,9 @@ function mergeCallHistory() {
   const known = new Set(messages.value.map(item => item.id));
   for (const record of loadCallRecords(binding)) {
     for (const item of callMessages(record, callEndTime)) {
-      if (!known.has(item.id)) messages.value.push(item);
+      if (known.has(item.id)) continue;
+      known.add(item.id);
+      messages.value.push(item);
     }
   }
   messages.value.sort((a, b) => a.time - b.time);

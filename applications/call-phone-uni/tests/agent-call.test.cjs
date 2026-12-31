@@ -119,3 +119,12 @@ test('call preserves ordered local turns and groups assistant speech chunks', as
   assert.equal('token' in page.records[0], false);
   assert.deepEqual(Array.from(page.records[0].turns, row => row.text), ['问','答。','追问']);
 });
+
+test('same event is ignored but identical words in a different turn remain', async () => {
+  const page = callPage(async () => {});
+  await page.load();
+  page.emit('connected');
+  for (const eventId of ['a','a','b']) page.emit(JSON.stringify({type:'transcript',role:'user',text:'好',eventId}));
+  page.hide();
+  assert.equal(page.records[0].turns.length,2);
+});
