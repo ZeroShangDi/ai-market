@@ -312,3 +312,55 @@ test('a native job can finish within its original unfinished turn', async () => 
   assert.equal(result.answer.text, 'report');
   assert.equal(reads, 2);
 });
+
+test('running task continuation queues before native acceptance and reuses one window', {timeout:10000}, async()=>{
+  const sent=[], accepted=[], gate=Promise.withResolvers(), ready=Promise.withResolvers();
+  let created=0, queued=0;
+  await fixture(async config=>{
+    const backend=new ControllerDialogue(config);
+    const first=backend.reply('原任务',[],{task:{id:'a',sessionMode:'new'},
+      onAccepted:async()=>{accepted.push('a');ready.resolve();await gate.promise;}});
+    await ready.promise;
+    const next=backend.reply('补充',[],{task:{id:'b',sessionMode:'continue',parent:'a'},
+      onQueued:()=>queued++,onAccepted:async()=>{accepted.push('b');}});
+    try {
+      assert.equal(queued,1);
+      assert.deepEqual(accepted,['a']);
+      assert.deepEqual(sent,['s1']);
+    } finally {gate.resolve();}
+    await Promise.all([first,next]);
+    assert.deepEqual(accepted,['a','b']);
+    assert.deepEqual(sent,['s1','s1']);
+    assert.equal(created,1);
+  },req=>{
+    if(req.action==='session.create') return {id:'s'+ ++created};
+    if(req.action==='session.prepare') return {prepared:true};
+    if(req.action==='session.send'){sent.push(req.sessionId);return {status:'ok'};}
+    return {messages:[],waitingForInput:false,answer:{text:'ok',fingerprint:String(sent.length),complete:true,failed:false}};
+  });
+});
+
+test('after confirmed stop and failed original turn, resume sends only to the bound task window', {timeout:10000}, async()=>{
+  const ready=Promise.withResolvers(), writes=[];
+  let stopped=false, resumed=false;
+  await fixture(async config=>{
+    const backend=new ControllerDialogue(config);
+    const signal=new AbortController().signal;
+    const first=backend.reply('run',[],{signal,task:{id:'a',sessionMode:'new'},onAccepted:async()=>ready.resolve()});
+    await ready.promise;
+    assert.equal(await backend.stopTurn(signal),true);
+    await assert.rejects(first,/未完成/);
+    assert.equal(await backend.stopTurn(signal),false);
+    const result=await backend.reply('resume',[],{task:{id:'b',sessionMode:'continue',parent:'a'}});
+    assert.equal(result,'done');
+    assert.deepEqual(writes,['create','stop:s1','send:s1']);
+  },req=>{
+    if(req.action==='session.create'){writes.push('create');return {id:'s1',initialMessageSent:true};}
+    if(req.action==='session.stop'){writes.push('stop:'+req.sessionId);stopped=true;return {status:'accepted'};}
+    if(req.action==='session.prepare') return {prepared:true};
+    if(req.action==='session.send'){writes.push('send:'+req.sessionId);resumed=true;return {status:'ok'};}
+    return {messages:[],waitingForInput:false,answer:resumed
+      ? {text:'done',fingerprint:'two',complete:true,failed:false}
+      : {fingerprint:'one',complete:false,failed:stopped}};
+  });
+});

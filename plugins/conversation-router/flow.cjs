@@ -756,6 +756,10 @@ async function executeTurn({ turn, liveCall = false, route, direct, agent, notif
   if (route?.target === 'agent') {
     if (turn.query || turn.allowExecution === false) throw new Error('本轮禁止执行任务');
     if (!agent) throw unavailable('桌面 Agent 尚未就绪，无法执行这次查询或任务');
+    const bindTask = agent.taskSessions && turn.taskId && mode === 'auto' && (route.reason === 'fc-call' || turn.broadcast);
+    if (route.sessionMode === 'continue' && (!bindTask || !route.parentTask)) {
+      return {target:'direct', backend:'router', failed:true, text:'无法绑定原任务，未发送补充，请查看原会话。'};
+    }
     const notice = () => {
       if (liveCall) return receipt(turn, direct, mode);
       if (route.report) return notification({
@@ -783,11 +787,15 @@ async function executeTurn({ turn, liveCall = false, route, direct, agent, notif
       const text = mode === 'auto' && (route.reason === 'fc-call' || turn.broadcast)
         ? delegationText(turn, route.delegation) : turn.text;
       const metadata = {
-        ...(agent.taskSessions && turn.taskId && mode === 'auto' && (route.reason === 'fc-call' || turn.broadcast)
+        ...(bindTask
           ? { task: { id: turn.taskId, sessionMode: route.sessionMode || 'new', parent: route.parentTask } } : {}),
         fromVoice: turn.fromVoice, needsSearch: route.needsSearch, needsTask: route.needsTask,
         onQueued: () => {
           task.status = '这项还在排队。';
+          if (liveCall && notify) {
+            task.status = route.sessionMode === 'continue' ? '补充已排队，轮到后才会发送到原会话。' : '任务已排队，尚未发送。';
+            queuedNotice = Promise.resolve().then(() => notify(task.status,'queued')).catch(() => {});
+          }
           if (managed && notify) queuedNotice = Promise.resolve().then(() => notify('这项还在排队。','queued')).catch(() => {});
         },
         onAccepted: async () => {
@@ -801,7 +809,7 @@ async function executeTurn({ turn, liveCall = false, route, direct, agent, notif
           }
           task.status = '对方已经接手，还没发回结果。';
           await onAccepted?.();
-          if (!managed && notify && !signal?.aborted) {
+          if (!managed && !queuedNotice && notify && !signal?.aborted) {
             try {
               const value = liveCall ? await notice() : (mode === 'agent' ? '已接收，正在处理。' : route.notification);
               if (value && !signal?.aborted) await notify(value);

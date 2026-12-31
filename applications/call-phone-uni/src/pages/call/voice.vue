@@ -100,6 +100,7 @@ let callId = '';
 let connectionTimer: ReturnType<typeof setTimeout> | undefined;
 
 let tickTimer: ReturnType<typeof setInterval> | undefined;
+let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let h5pc: RTCPeerConnection | undefined;
 let h5stream: MediaStream | undefined;
 let h5audio: HTMLAudioElement | undefined;
@@ -183,7 +184,7 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
       if (event.startsWith('{')) {
         try {
           const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; eventId?: string; state?: string };
-          if (payload.type === 'voice' && payload.state === 'warning') activity.value = '这次未能处理，请再说一次';
+          if (payload.type === 'voice' && payload.state === 'warning') activity.value = '本轮未收到完整回复，请先查看原会话';
           if (payload.type === 'activity') activity.value = payload.state === 'speaking' ? '正在回复' : payload.state === 'thinking' ? '正在思考' : '正在聆听';
           if (payload.type === 'transcript' && payload.text) receiveTranscript(payload.role, payload.text, payload.eventId);
           return;
@@ -244,8 +245,15 @@ async function startH5Call(url: string) {
     };
     h5pc.onconnectionstatechange = () => {
       if (ended || !h5pc) return;
-      if (h5pc.connectionState === 'connected') markConnected();
-      else if (['failed', 'closed', 'disconnected'].includes(h5pc.connectionState)) failCall('语音连接已断开');
+      if (h5pc.connectionState === 'connected') {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = undefined;
+        markConnected();
+      } else if (h5pc.connectionState === 'disconnected' && connectedAt) {
+        disconnectTimer ??= setTimeout(() => {
+          if (!ended && h5pc && h5pc.connectionState !== 'connected') failCall('语音连接已断开');
+        }, 12000);
+      } else if (['failed', 'closed', 'disconnected'].includes(h5pc.connectionState)) failCall('语音连接已断开');
     };
     const channel = h5pc.createDataChannel('chat');
     channel.onmessage = event => {
@@ -253,7 +261,7 @@ async function startH5Call(url: string) {
         const envelope = JSON.parse(event.data);
         const data = envelope.type === 'app-message' ? envelope.data : envelope;
         if (data.type === 'transcript') receiveTranscript(data.role, data.text, data.eventId);
-        if (data.type === 'voice' && data.state === 'warning') activity.value = '这次未能处理，请再说一次';
+        if (data.type === 'voice' && data.state === 'warning') activity.value = '本轮未收到完整回复，请先查看原会话';
         if (data.type === 'voice' && data.state === 'error') failCall('电脑语音服务处理失败');
       } catch {}
     };
@@ -282,6 +290,8 @@ async function startH5Call(url: string) {
 }
 
 function closeH5Call() {
+  clearTimeout(disconnectTimer);
+  disconnectTimer = undefined;
   h5stream?.getTracks().forEach((track) => track.stop());
   h5stream = undefined;
   h5pc?.close();

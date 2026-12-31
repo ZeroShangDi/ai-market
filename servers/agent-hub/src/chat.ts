@@ -316,9 +316,10 @@ export class ChatService {
           acknowledge('处理已中断，结果待核实。');
           throw error;
         }
+        if (error?.code === 'OUTCOME_UNKNOWN') return deliver('执行结果待核实，请先查看原会话，避免重复提交。', 'interrupted');
         const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
         const value = '这次任务没能正常返回结果。' + detail;
-        return deliver(value, error?.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed');
+        return deliver(value, 'failed');
       }).finally(() => { this.active.delete(turn.taskId); link.finishVoiceTask?.(turn.taskId); }).catch(() => console.warn('task_delivery_failed'));
       return receipt;
     }

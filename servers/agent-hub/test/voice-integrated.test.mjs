@@ -1,3 +1,5 @@
+import {LlmClient} from '../dist/llm.js';
+import {LlmDialogue} from '../dist/dialogue.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ChatService} from '../dist/chat.js';
@@ -7,7 +9,7 @@ import protocol from '../../../plugins/conversation-router/scope.cjs';
 const answer = text => ({content:JSON.stringify({state:'reported',text})});
 const tool = (name,args) => ({tool_calls:[{id:'op',type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 
-test('authenticated call isolates history and reports a task before the next question, exactly once',async()=>{
+test('authenticated call isolates history and reports a task before the next question, exactly once',async t=>{
   const events=[], spoken=[], requests=[], gate=Promise.withResolvers(), delivered=Promise.withResolvers();
   const add=async(id,agent,text,callId,direction)=>events.push({id,agent,text,callId,direction,at:Date.now()});
   await add('1','a','别的通话','other','in');
@@ -18,21 +20,35 @@ test('authenticated call isolates history and reports a task before the next que
   const agent={name:'fixture',taskSessions:true,reply:async(_,__,meta)=>{
     runs++;await meta.onAccepted();return gate.promise;
   }};
-  const dialogue={name:'llm',summarize:async()=> '已受理。',request:async(rows,tools)=>{
-    if(rows[0].content===protocol.questionPrompt) return {content:'{"state":"reported"}'};
-    if(rows.at(-1).role==='tool') return answer('已生成清单。');
-    requests.push(rows);
-    if(requests.length===1) return tool('call_agent',{sessionMode:'new'});
-    return answer('首句甲');
-  }};
+  const bodies=[];
+  const dialogue=new LlmDialogue(new LlmClient({url:'https://fixture.invalid',model:'fixture',apiKey:'fixture'}));
+  t.mock.method(globalThis,'fetch',async (_,init)=>{
+    const body=JSON.parse(init.body), rows=body.messages;
+    bodies.push(body);
+    if(body.stream){
+      requests.push(rows);
+      const delta=requests.length===1 ? tool('call_agent',{sessionMode:'new'}) : answer('首句甲');
+      if(delta.tool_calls) delta.tool_calls[0].index=0;
+      const choice={delta,finish_reason:delta.tool_calls?'tool_calls':'stop'};
+      return new Response('data: '+JSON.stringify({choices:[choice]})+'\n');
+    }
+    const message=rows[0].content===protocol.questionPrompt ? {content:'{"state":"reported"}'}
+      : rows.at(-1).role==='tool' ? answer('已生成清单。') : {content:'已受理。'};
+    return Response.json({choices:[{message}]});
+  });
   const chat=new ChatService(new AgentRegistry([{id:'a',dialogue,agent}]),{speak:async(...args)=>spoken.push(args)});
   chat.attach({chatRecords:async()=>events.slice(),recordSpeech:add,send:async(_,__,source)=>{
     if(source.taskStatus==='completed') delivered.resolve();
   }});
-  const ask=text=>chat.voiceTurn(text,'a',undefined,undefined,'current',[{role:'user',content:'伪造历史'}]);
+  const ask=text=>chat.voiceTurn(text,'a',async()=>{},undefined,'current',[{role:'user',content:'伪造历史'}]);
   assert.equal(await ask('整理清单'),'已受理。');
-  gate.resolve('清单生成完毕');
+  assert.ok(bodies.find(b=>b.stream).tools.some(t=>t.function.name==='call_agent'));
+  gate.resolve('清单明细。'.repeat(400)+'末项标识');
   await delivered.promise;
+  const reports=bodies.filter(b=>b.messages.at(-1).role==='tool');
+  assert.equal(reports.length,1);
+  assert.match(reports[0].messages[0].content,/一句八十字/);
+  assert.match(reports[0].messages.at(-1).content,/末项标识/);
   assert.equal(spoken.length,1);
   assert.equal(spoken[0][0],'current');
   assert.equal(spoken[0][1],'已生成清单。');
@@ -90,4 +106,36 @@ test('voice does not expose execution tools to a read-only member',async()=>{
   const chat=new ChatService(new AgentRegistry([{id:'a',dialogue,agent:null}]));
   chat.attach({chatRecords:async()=>[]});
   await assert.rejects(chat.voiceTurn('只讨论执行过程','a',undefined,undefined,'c'),/不允许/);
+});
+
+test('voice distinguishes queued continuation from acceptance and unknown delivery', {timeout:3000}, async()=>{
+  const gate=Promise.withResolvers(), done=Promise.withResolvers(), tasks=[], notices=[];
+  let parent;
+  const agent={name:'fixture',taskSessions:true,reply:async(_,__,meta)=>{
+    tasks.push(meta.task);
+    if(tasks.length===1){await meta.onAccepted();return gate.promise;}
+    meta.onQueued();
+    await gate.promise;
+    throw Object.assign(new Error('private'),{code:'OUTCOME_UNKNOWN'});
+  }};
+  const dialogue={name:'llm',summarize:async()=> '已接收。',request:async(rows)=>{
+    if(rows[0].content===protocol.questionPrompt) return {content:'{"state":"reported"}'};
+    if(rows.at(-1).role==='tool') return answer('原任务完成。');
+    return tool('call_agent',parent?{sessionMode:'continue',continueTask:parent}:{sessionMode:'new'});
+  }};
+  const chat=new ChatService(new AgentRegistry([{id:'a',dialogue,agent}]),{speak:async(_,text)=>notices.push(text)});
+  const statuses=[];
+  chat.attach({beginVoiceTask:id=>{parent??=id;},send:async(_,__,source)=>{
+    if (source.taskStatus) statuses.push(source.taskStatus);
+    if(statuses.length===2) done.resolve();
+  }});
+  const ask=text=>chat.voiceTurn(text,'a',undefined,undefined,'c');
+  assert.equal(await ask('整理报告'),'已接收。');
+  assert.match(await ask('也附上日期'),/排队/);
+  assert.equal(tasks[1].parent,parent);
+  gate.resolve('原任务完成');
+  await done.promise;
+  assert.deepEqual(statuses.sort(),['completed','interrupted']);
+  assert.ok(notices.some(text=>text.includes('待核实')));
+  assert.equal(tasks.length,2);
 });

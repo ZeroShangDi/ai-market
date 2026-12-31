@@ -103,3 +103,13 @@ test('lost stop receipt reports uncertainty without a second command',async()=>{
   assert.equal(result.uncertain,true);
   assert.equal(count,1);
 });
+
+test('a continuation without adapter session support cannot fall through to a new conversation', async()=>{
+  let sends=0;
+  const result=await plugin.run({liveCall:true,turn:call(new Map(),'next'),mode:'auto',
+    direct:{name:'llm'},agent:{name:'legacy',reply:async()=>{sends++;}},
+    route:{target:'agent',reason:'fc-call',sessionMode:'continue',parentTask:'prior'}});
+  assert.equal(sends,0);
+  assert.equal(result.failed,true);
+  assert.match(result.speech,/未发送补充/);
+});

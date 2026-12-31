@@ -4,12 +4,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
-function callPage(permission, lanHost = '', advertisedLanHost = '') {
+function callPage(permission, lanHost = '', advertisedLanHost = '', h5) {
   let load, hide, events;
   const records = [], routes = [], listeners = [];
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
   let source = fs.readFileSync(path.join(__dirname, '../src/pages/call/voice.vue'), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
-  source = source.replace(/\/\/ #ifdef H5[\s\S]*?\/\/ #endif/g, '');
+  source = h5 ? source.replace(/\/\/ #ifndef H5[\s\S]*?\/\/ #endif/g, '') : source.replace(/\/\/ #ifdef H5[\s\S]*?\/\/ #endif/g, '');
   source += '\nexports.callControls = { toggleMute, toggleSpeaker };';
   const exports = {};
   const modules = {
@@ -33,7 +33,7 @@ function callPage(permission, lanHost = '', advertisedLanHost = '') {
     }
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
-    { exports, require: id => modules[id], uni: { navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval });
+    { exports, require: id => modules[id], uni: { navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval, ...h5 });
   return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, routes, listeners, actions: exports.callControls };
 }
 
@@ -127,4 +127,92 @@ test('same event is ignored but identical words in a different turn remain', asy
   for (const eventId of ['a','a','b']) page.emit(JSON.stringify({type:'transcript',role:'user',text:'好',eventId}));
   page.hide();
   assert.equal(page.records[0].turns.length,2);
+});
+
+test('Vue renders one folded call and end time after replay and re-entry', async t => {
+  const page = callPage(async () => {});
+  await page.load();
+  page.emit('connected');
+  for (const [eventId,role,text] of [['1','user','问'],['2','assistant','答'],['2','assistant','答']])
+    page.emit(JSON.stringify({type:'transcript',eventId,role,text}));
+  page.hide();
+
+  const dom = new (require('jsdom').JSDOM)('<div id="app"></div>');
+  for (const key of ['window','document','Element','SVGElement']) global[key] = dom.window[key];
+  t.after(() => {
+    dom.window.close();
+    for (const key of ['window','document','Element','SVGElement']) delete global[key];
+  });
+  const vue = require('vue');
+  const {parse,compileScript} = require('@vue/compiler-sfc');
+  let saved;
+  const storage = {getStorageSync:()=>structuredClone(saved),setStorageSync:(_,rows)=>{saved=structuredClone(rows);}};
+  function load(file) {
+    const filename = path.join(__dirname,'../src',file);
+    let code = fs.readFileSync(filename,'utf8');
+    if (file.endsWith('.vue')) {
+      const {descriptor} = parse(code,{filename});
+      code = compileScript(descriptor,{id:'call',inlineTemplate:true,templateOptions:{
+        compilerOptions:{isCustomElement:name=>['view','text','image'].includes(name)}
+      }}).content;
+    }
+    const exports = {};
+    const compiled = ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}});
+    new Function('exports','require','uni',compiled.outputText)(exports,id=>{
+      if (id==='vue') return vue;
+      if (id.endsWith('.vue')) return () => null;
+      if (id==='@/modules/chat-interactions' || id==='@/modules/chat-mentions') return {};
+      return load((id.startsWith('@/') ? id.slice(2) : path.join(path.dirname(file),id))+'.ts');
+    },storage);
+    return exports;
+  }
+  const Chat = load('components/chat/ChatMessage.vue').default;
+  const {chatTime} = load('components/chat/format.ts');
+  const history = load('modules/call-history.ts');
+  const record = page.records[0];
+  for (let i=0;i<2;i++) {
+    assert.ok(history.saveCallRecord(record));
+    const rows = history.loadCallRecords(record).flatMap(r=>history.callMessages(r,chatTime));
+    const app = vue.createApp({render:()=>rows.map(message=>vue.h(Chat,{key:message.id,message,peer:{name:'成员',color:'#000'}}))});
+    app.mount('#app');
+    assert.equal(document.querySelector('#app').children.length,2);
+    assert.equal(document.querySelector('.system-tip').textContent,'通话结束 · '+chatTime(record.endedAt));
+    const tap = async () => {
+      document.querySelector('.call-heading').dispatchEvent(new window.Event('tap',{bubbles:true}));
+      await vue.nextTick();
+    };
+    assert.equal(document.querySelector('.call-turns'),null);
+    await tap();
+    assert.deepEqual([...document.querySelectorAll('.call-turns .text')].map(x=>x.textContent),['我：问','成员：答']);
+    await tap();
+    assert.equal(document.querySelector('.call-turns'),null);
+    await tap();
+    app.unmount();
+  }
+});
+
+test('H5 tolerates brief disconnect and ends once on sustained loss without redial',async()=>{
+  const timers=new Map();
+  const pc={iceGatheringState:'complete',createDataChannel:()=>({}),createOffer(){},setLocalDescription(){},setRemoteDescription(){},close(){}};
+  const page=callPage(async()=>{},'','',{
+    URL, Audio:class {pause(){}}, RTCPeerConnection:class {constructor(){return pc;}},
+    navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[],getAudioTracks:()=>[]})}},
+    fetch:async()=>({ok:true,json:async()=>({})}),
+    setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id)
+  });
+  await page.load();
+  const change=state=>{pc.connectionState=state;pc.onconnectionstatechange();};
+  try {
+    change('connected');
+    change('disconnected');
+    assert.ok(timers.has(12000));
+    change('connected');
+    assert.equal(timers.size,0);
+    assert.equal(page.records.length,0);
+    change('disconnected');
+    timers.get(12000)();
+    assert.equal(page.records[0].outcome,'failed');
+    assert.equal(page.counters.sessions,1);
+  } finally {page.hide();}
+  assert.equal(page.records.length,1);
 });
