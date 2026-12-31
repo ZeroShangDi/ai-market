@@ -45,6 +45,7 @@ export interface ChatMessage {
   time: number;
   text?: string;
   src?: string;
+  turns?: import('../modules/voice/transcript').VoiceTranscript[];
   duration?: number;
   name?: string;
   size?: number;

@@ -62,8 +62,14 @@
       </view>
 
       <view v-else-if="message.type === 'call'" class="bubble call-record" :class="{ self: message.side === 'me' }">
-        <ChatIcon name="phone" :size="18" color="#68778e" />
-        <text class="text">{{ message.text }}</text>
+        <view class="call-heading" @tap.stop="expandedCall = expandedCall === message.id ? '' : message.id">
+          <ChatIcon name="phone" :size="18" color="#68778e" />
+          <text class="text">{{ message.text }}</text>
+          <text v-if="message.turns?.length">{{ expandedCall === message.id ? '收起' : '展开' }}</text>
+        </view>
+        <view v-if="expandedCall === message.id && message.turns?.length" class="call-turns">
+          <text v-for="(turn, i) in message.turns" :key="i" class="text">{{ turn.role === 'user' ? '我' : peer.name }}：{{ turn.text }}</text>
+        </view>
       </view>
 
       <view v-else-if="message.type === 'video'" class="msg-video" @tap="$emit('play-video', message)">
@@ -98,6 +104,8 @@
 </template>
 
 <script setup lang="ts">
+import { ref } from 'vue';
+const expandedCall = ref('');
 import { questionSummary, questionTitle } from '@/modules/chat-interactions';
 import ChatAvatar from './ChatAvatar.vue';
 import ChatIcon from './ChatIcon.vue';
@@ -209,7 +217,9 @@ function voiceWidth(duration: number): string {
   gap: 8px;
   justify-content: space-between;
 }
-.call-record { gap: 8px; }
+.call-record, .call-turns { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.call-heading { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #465974; }
+.call-turns { border-top: 1px solid #bbcde9; padding-top: 8px; overflow-wrap: anywhere; }
 .call-record .text { font-size: 13px; }
 .duration {
   font-size: 13px;

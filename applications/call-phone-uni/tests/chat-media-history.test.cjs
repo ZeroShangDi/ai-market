@@ -38,3 +38,14 @@ test('call storage failure is explicit and does not throw into call cleanup', ()
   assert.equal(history.saveCallRecord({ id: 'one' }), false);
   assert.equal(history.loadCallRecords({ agentId: 'a', baseUrl: 'b' }).length, 0);
 });
+
+test('connected calls expose one transcript card and the actual end time', () => {
+  const { callMessages } = load('call-history');
+  const call = { id: 'one', outcome: 'completed', startedAt: 1, connectedAt: 5, duration: 10,
+    endedAt: 10005, turns: [{ role: 'user', text: '你好' }] };
+  const rows = callMessages(call, String);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].turns[0].text, '你好');
+  assert.equal(rows[1].text, '通话结束 · 10005');
+  assert.equal(callMessages({ ...call, connectedAt: undefined, outcome: 'cancelled' }, String).length, 1);
+});

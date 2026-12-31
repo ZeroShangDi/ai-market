@@ -152,7 +152,8 @@ import { promptState } from '@/services/prompt-store';
 import { reconcileInteractions } from '@/modules/chat-interactions';
 import { agentAvatar } from '@/modules/agent-avatar';
 import { applyReadReceipts } from '@/modules/read-receipts';
-import { loadCallRecords, callRecordText } from '@/modules/call-history';
+import { chatTime as callEndTime } from '@/components/chat/format';
+import { loadCallRecords, callMessages } from '@/modules/call-history';
 import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media';
 import { chatHistory } from '@/modules/chat-history';
 import { createDraftDelivery, MAX_ATTACHMENT_SIZE, type DraftAttachment } from '@/modules/chat-draft';
@@ -471,7 +472,9 @@ function mergeCallHistory() {
   if (!binding) return;
   const known = new Set(messages.value.map(item => item.id));
   for (const record of loadCallRecords(binding)) {
-    if (!known.has(record.id)) messages.value.push({ id: record.id, type: 'call', side: 'me', text: callRecordText(record), time: record.startedAt, duration: record.duration });
+    for (const item of callMessages(record, callEndTime)) {
+      if (!known.has(item.id)) messages.value.push(item);
+    }
   }
   messages.value.sort((a, b) => a.time - b.time);
 }

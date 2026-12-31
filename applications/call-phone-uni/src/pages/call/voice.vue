@@ -75,6 +75,15 @@ const speaker = ref(true);
 const seconds = ref(0);
 const errorText = ref('');
 const transcript = ref('');
+const turns: import('@/modules/voice/transcript').VoiceTranscript[] = [];
+function receiveTranscript(role: unknown, value: unknown) {
+  if (ended || typeof value !== 'string' || !value.trim()) return;
+  transcript.value = value;
+  if (role !== 'user' && role !== 'assistant') return;
+  const previous = turns[turns.length - 1];
+  if (role === 'assistant' && previous?.role === role) previous.text += value;
+  else turns.push({ role, text: value });
+}
 const activity = ref('');
 let ended = false;
 let attempt = 0;
@@ -109,7 +118,7 @@ onLoad(async (options = {}) => {
     errorText.value = '未找到配对的 Agent';
     return;
   }
-  callBinding = binding;
+  callBinding = { baseUrl: binding.baseUrl, agentId: binding.agentId };
   startedAt = Date.now();
   callId = `call-${startedAt}-${Math.random().toString(36).slice(2, 10)}`;
   try {
@@ -171,7 +180,7 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
           const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; state?: string };
           if (payload.type === 'voice' && payload.state === 'warning') activity.value = '这次未能处理，请再说一次';
           if (payload.type === 'activity') activity.value = payload.state === 'speaking' ? '正在回复' : payload.state === 'thinking' ? '正在思考' : '正在聆听';
-          if (payload.type === 'transcript' && payload.text) transcript.value = payload.text;
+          if (payload.type === 'transcript' && payload.text) receiveTranscript(payload.role, payload.text);
           return;
         } catch {
           // Fall through to connection events.
@@ -238,7 +247,7 @@ async function startH5Call(url: string) {
       try {
         const envelope = JSON.parse(event.data);
         const data = envelope.type === 'app-message' ? envelope.data : envelope;
-        if (data.type === 'transcript') transcript.value = data.text || '';
+        if (data.type === 'transcript') receiveTranscript(data.role, data.text);
         if (data.type === 'voice' && data.state === 'warning') activity.value = '这次未能处理，请再说一次';
         if (data.type === 'voice' && data.state === 'error') failCall('电脑语音服务处理失败');
       } catch {}
@@ -316,7 +325,7 @@ function hangup(goBack = true) {
     const endedAt = Date.now();
     const duration = connectedAt ? Math.max(0, Math.floor((endedAt - connectedAt) / 1000)) : 0;
     const saved = saveCallRecord({
-      ...callBinding, id: callId, startedAt, connectedAt, endedAt, duration,
+      ...callBinding, id: callId, turns: turns.slice(), startedAt, connectedAt, endedAt, duration,
       outcome: errorText.value ? 'failed' : connectedAt ? 'completed' : 'cancelled'
     });
     if (!saved) uni.showToast({ title: '通话记录保存失败', icon: 'none' });

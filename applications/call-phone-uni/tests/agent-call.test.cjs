@@ -22,7 +22,7 @@ function callPage(permission, lanHost = '', advertisedLanHost = '') {
     '@/services/logger': { logger: { info() {}, warn() {} } },
     '@/services/agent-link': {
       AgentLinkError: class extends Error {},
-      findBinding: id => ({ agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }),
+      findBinding: id => ({ token: 'test-only', agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }),
       requestVoiceSession: async (_binding, preferLan) => {
         counters.sessions++;
         return {
@@ -106,4 +106,16 @@ test('an established LAN call failure does not redial', async () => {
   page.emit('error');
   assert.equal(page.counters.sessions, 1);
   assert.equal(page.records.length, 1);
+});
+
+test('call preserves ordered local turns and groups assistant speech chunks', async () => {
+  const page = callPage(async () => {});
+  await page.load();
+  page.emit('connected');
+  for (const [role, text] of [['user','问'],['assistant','答'],['assistant','。'],['user','追问']]) {
+    page.emit(JSON.stringify({type:'transcript',role,text}));
+  }
+  page.hide();
+  assert.equal('token' in page.records[0], false);
+  assert.deepEqual(Array.from(page.records[0].turns, row => row.text), ['问','答。','追问']);
 });
