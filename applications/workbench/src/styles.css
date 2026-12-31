@@ -261,8 +261,10 @@ h1, h2, h3, p { margin: 0; }
 .diag-item .dot { width: 6px; height: 6px; }
 .diag-spacer { flex: 1; }
 .diag-detail { display: none; padding: 10px 36px 14px; background: var(--panel-soft); border-top: 1px solid var(--line); font-size: 11.5px; }
+.diag-detail div > span:first-child { flex: none; }
+.diag-detail div > span:nth-child(2) { margin-left: auto; overflow-wrap: anywhere; }
 .diag-detail.open { display: block; }
-.diag-detail div { display: flex; justify-content: space-between; padding: 5px 0; color: var(--ink-2); }
+.diag-detail div { display: flex; align-items: center; gap: 12px; padding: 5px 0; color: var(--ink-2); }
 
 /* ---------- modal / drawer ---------- */
 .modal { position: fixed; inset: 0; background: rgba(18, 22, 31, .34); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; z-index: 40; }

@@ -93,8 +93,8 @@ function renderTopbar() {
 
 function renderServiceStrip() {
   const strip = $('#service-strip');
-  const broken = [state.info.link, state.info.hub, state.info.voice]
-    .map((service, index) => ({ service, name: ['agent-link', 'agent-hub', 'voice'][index] }))
+  const broken = [state.info.link, state.info.hub]
+    .map((service, index) => ({ service, name: ['agent-link', 'agent-hub'][index] }))
     .filter((item) => item.service && (item.service.status === 'error' || item.service.status === 'missing'));
   if (!broken.length) {
     strip.hidden = true;
@@ -444,8 +444,13 @@ function renderDiag() {
     bar.after(detail);
   }
   detail.classList.toggle('open', state.diagOpen);
+  const voiceNeedsRestart = ['error', 'missing'].includes(state.info?.voice?.status);
   detail.innerHTML = items.map((item) => `
-    <div><span>${esc(item.label)}</span><span>${item.ok ? '✓ ' : '✕ '}${esc(item.detail)}</span></div>`).join('');
+    <div><span>${esc(item.label)}</span><span>${item.ok ? '✓ ' : '✕ '}${esc(item.detail)}</span>
+      ${item.id === 'voice' && !item.ok && voiceNeedsRestart
+        ? '<button class="btn small" data-act="restart" data-name="voice" title="重启工作台全部服务">重启全部服务</button>'
+        : ''}
+    </div>`).join('');
 }
 
 /* ---------------- QR ---------------- */
@@ -816,7 +821,7 @@ const actions = {
   'restart': async (el) => {
     toast('正在重启…');
     state.info = await api.restart(el.dataset.name);
-    renderAll();
+    renderAll({ preserveSettings: true });
     await loadDiagnostics();
     toast('已重启');
   },
