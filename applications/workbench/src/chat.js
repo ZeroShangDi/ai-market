@@ -146,10 +146,13 @@
     const member = agents().find(a => a.id === group.member) || agent();
     const details = group.events.map(row => {
       const name = traceLabels.get(row.source.reason);
+      const stop = group.active && row.agent === GROUP && row.source.memberId &&
+        row.source.reason === 'acknowledgement' && row.source.taskStatus === 'processing'
+        ? '<button type="button" class="btn ghost" data-chat-stop-group="' + escape(row.id) + '">停止任务</button>' : '';
       return `<section><div class="chat-task-caption"><small>${escape(name)}</small>
         <time>${escape(timeText(row.at))}</time>
         <button type="button" data-chat-copy="${escape(row.id)}" aria-label="复制${escape(name)}">${icon('copy')}</button></div>
-        <div class="chat-text">${inlineText(row)}</div></section>`;
+        <div class="chat-text">${inlineText(row)}</div>${stop}</section>`;
     }).join('');
     const state = group.state ? `<span class="chat-stage" data-stage="${escape(group.stage || 'processing')}">${escape(group.state)}</span>` : '';
     return `<details class="chat-assignment" data-task="${escape(group.key)}"><summary title="${escape(member?.name)} · ${escape(group.title)}">${avatar(member)}<strong>${escape(group.title)}</strong>${state}</summary>${details}</details>`;
@@ -359,7 +362,7 @@
     const activity = status.activityByAgent?.[selected];
     const thinking = activity?.state === 'thinking' && Date.now() - activity.updatedAt < 120000;
     const latest = rows.filter(m => m.agent === selected && m.source).at(-1);
-    const origin = latest?.source?.target === 'agent' ? '桌面 Agent' : latest ? '快速回复' : ({ agent: '仅 Agent', llm: '仅 LLM', auto: '自动路由' }[info?.settings?.conversationMode] || '自动路由');
+    const origin = latest?.source?.target === 'agent' ? '桌面 Agent' : latest ? '快速回复' : ({ agent: '仅 Agent', llm: '仅 LLM', auto: '智能总控' }[info?.settings?.conversationMode] || '智能总控');
     const meta = root.querySelector('[data-chat-status]');
     meta.className = `chat-peer-state ${view.tone}`;
     meta.textContent = `${a?.surface === 'cli' ? 'CLI' : '桌面'} · ${view.label}`;
@@ -418,6 +421,8 @@
     const a = agents().find(a => a.id === (memberId || row.agent));
     if (row.agent === GROUP && !mine) {
       const name = memberId === '@coordinator' ? '总控' : memberId === '@all' ? '全体' : memberId ? a?.name || memberId : '总控';
+      if (!mine && memberId && row.source?.reason === 'acknowledgement' && row.source.taskStatus === 'processing' && row.source.taskId)
+        body += `<button class="btn ghost" data-chat-stop-group="${escape(row.id)}">停止任务</button>`;
       body = '<small class="chat-member">' + (mine ? '@ ' : '') + escape(name) + '</small>' + body;
     }
     return `<article class="chat-message ${mine ? 'mine' : row.source?.backend === 'router' && row.type === 'text' ? 'receipt' : ''}" data-message="${escape(row.id)}">${avatar(a, mine)}<div class="chat-message-content"><div class="chat-bubble-wrap"><div class="chat-bubble">${body}</div><div class="chat-message-actions"><button data-chat-copy="${escape(row.id)}" aria-label="复制" title="复制">${icon('copy')}</button><div class="chat-meta"><small title="${escape(source)}">${escape(timeText(row.at))} ${row.direction === 'in' ? row.read ? '已读' : '未读' : row.source?.target === 'llm' ? '快速回复' : ''}</small></div></div></div></div></article>`;
@@ -777,6 +782,13 @@
             input.onchange = () => stage(input.files, type === 'image', target); input.click();
           } else if (button.dataset.chatRetry) { urls.delete(button.dataset.chatRetry); renderMessages(); }
           else if (button.dataset.chatSave) { if (await api.chatSaveFile({ id: button.dataset.chatSave, name: button.dataset.name })) window.chatToast('附件已保存'); }
+          else if (button.dataset.chatStopGroup && selected === GROUP) {
+            button.disabled = true;
+            try {
+              if (await api.chatStopGroup(button.dataset.chatStopGroup)) window.chatToast('已请求停止');
+            } catch { window.chatToast('未确认停止，请核对原会话'); }
+            finally { button.disabled = false; }
+          }
           else if (button.dataset.chatCopy) { const row = rows.find(m => m.id === button.dataset.chatCopy); await navigator.clipboard.writeText(label(row)); window.chatToast('已复制'); }
           else if (button.dataset.removeFile && !sending.has(selected)) discard(selected, button.dataset.removeFile);
           else if (button.dataset.draftPreview || button.dataset.chatPreview) {

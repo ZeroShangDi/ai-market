@@ -321,3 +321,31 @@ test('task popover keeps live updates separate from results, files, failures and
   get('[data-chat-agent="a"]').click();
   assert.ok(get('[data-task-panel]').hidden);
 });
+
+test('group stop targets the selected live receipt, never a completed sibling', async t => {
+  const {window:w}=new JSDOM('<main></main>',{runScripts:'outside-only'});
+  t.after(()=>w.close());
+  const agents=['a','b'].map(id=>({id,name:'同名',state:'ready'}));
+  const messages=agents.map(({id},i)=>({
+    id:'receipt-'+id,agent:'@workgroup',seq:i+1,at:Date.now(),direction:'out',text:'已受理',type:'text',
+    source:{memberId:id,target:'agent',backend:'router',taskId:'batch:'+id,reason:'acknowledgement',
+      taskStatus:i?'processing':'completed'}
+  }));
+  const stops=[],alerts=[];
+  w.workbench={chatHistory:async()=>({messages}),chatStatus:async()=>({workgroup:true,agents}),
+    chatSend:async ()=>assert.fail("unexpected message"),
+    chatStopGroup:async id=>{stops.push(id);return true;}};
+  w.chatToast=text=>alerts.push(text);
+  for(const name of ['agent-state','chat']) w.eval(fs.readFileSync(require.resolve('../src/'+name+'.js'),'utf8'));
+  w.DesktopChatView.mount(w.document.querySelector('main'),{agents});
+  await flush();
+  w.document.querySelector('[data-chat-agent="@workgroup"]').click();
+  Object.defineProperty(w, 'crypto', { value: require('node:crypto').webcrypto });
+  assert.equal(w.document.querySelector('[data-chat-progress],[data-chat-task-progress]'),null);
+  const buttons=w.document.querySelectorAll('[data-chat-stop-group]');
+  assert.equal(buttons.length,1);
+  buttons[0].click();
+  await flush();
+  assert.deepEqual(stops,['receipt-b']);
+  assert.deepEqual(alerts,['已请求停止']);
+});

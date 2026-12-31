@@ -13,7 +13,7 @@ interface HubOptions {
   host?: string;
   port?: number;
   version?: string;
-  stopTurn?: (agent: string, id: string) => Promise<boolean>;
+  stopTurn?: (agent: string, id: string, memberId?: string) => Promise<boolean>;
   voiceTurn?: (text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history?: CallHistory) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
@@ -90,7 +90,7 @@ export function createHubServer(options: HubOptions) {
       const token = process.env.LINK_STOP_TOKEN;
       if (!token || !safeEqual(req.headers.authorization || '', 'Bearer ' + token)) return json(res, 401, { ok: false });
       const body = await readBody(req);
-      const ok = await options.stopTurn?.(body.agent, body.id);
+      const ok = await options.stopTurn?.(body.agent, body.id, body.memberId);
       return json(res, ok ? 200 : 409, { ok: Boolean(ok) });
     }
     if (url.pathname === '/api/host/agent-tests' && req.method === 'POST') {

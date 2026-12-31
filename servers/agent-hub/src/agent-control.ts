@@ -153,7 +153,13 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
           await delay(800, undefined, { signal });
           continue;
         }
-        const running = view.tasks?.some(task => !existing.has(task.id) && task.status === 'running');
+        const children = view.tasks?.filter(task => !existing.has(task.id));
+        const running = children?.some(task => task.status === 'running');
+        // A child may have finished before the first observation. Its parent's last answer
+        // alone cannot establish ownership of a final result.
+        if (!waitingForChild && children?.length && !running && view.answer.complete) {
+          throw new AgentControlError('检测到后台任务，尚不能核实最终结果，请查看原会话', 'OUTCOME_UNKNOWN');
+        }
         if (running || waitingForChild) {
           const user = view.messages.filter(row => row.role === 'user').at(-1)?.id;
           if (!waitingForChild) {

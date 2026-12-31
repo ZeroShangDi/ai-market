@@ -10,7 +10,7 @@ function message(text, id = text, agent = 'dsh') {
 function setup({ withAgent = true } = {}) {
   const sent = [];
   const direct = { name: 'llm', reply: async () => '直连回答' };
-  const agent = { name: 'dsh', reply: async () => '桌面回答' };
+  const agent = { name: 'dsh', reply: async (_,files,meta) => { await meta.onAccepted(); return '桌面回答'; } };
   const router = {
     route: async (turn) => ({
       target: turn.text.includes('天气') ? 'agent' : 'direct',

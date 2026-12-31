@@ -1,3 +1,4 @@
+import protocol from '../../plugins/conversation-router/scope.cjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -16,6 +17,10 @@ function historyRecords(rows) {
 }
 
 test('paired phone and desktop share the workgroup, route once and keep private history separate', async () => {
+  // Dialogue, delegation and read turns are scripted independently of their wording.
+  const decisions = ['delegate','answer','answer','delegate','answer','read','read',
+    'delegate','answer','delegate','answer','delegate'];
+  const waiting = [false,false,false,true,false,false,false];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workgroup-'));
   const calls = [], contexts = [];
   let archivedId, archivedAgent = 'a';
@@ -30,26 +35,29 @@ test('paired phone and desktop share the workgroup, route once and keep private 
         return answer.decision === 'decline' ? '已拒绝，未执行' : '异常允许';
       }
       if (text === '查目录') {
+        await meta.onAccepted();
         for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.source?.reason==='acknowledgement');i++) await delay(10);
       }
       if (text === '查长报告') return '开头' + '📁'.repeat(2600) + '。请提供项目名？';
       return '目录为空'; } },
     dialogue: { name: 'llm', request: async (rows, tools) => {
       const last = rows.at(-1);
-      if (rows[0].content.includes('"notify"') && last.content.includes('查目录'))
-        return {content:JSON.stringify({notify:true,text:'正在查目录'})};
-      if (last.role === 'tool') return { content: last.content };
+      if (rows[0].content === protocol.prompt) return {content:JSON.stringify({operation:'plan',members:[]})};
+      if (rows[0].content === protocol.questionPrompt) return {content:JSON.stringify({waiting:waiting.shift()})};
+      if (last.role === 'tool') return { content: JSON.stringify(rows.at(-3).content==='查长报告'?{state:'needs_input'}:{state:'reported',text:last.content}) };
       contexts.push(rows);
-      if (last.content === '回查群发任务') {
+      const decision = decisions.shift();
+      assert.ok(decision, 'unexpected planner request');
+      if (decision === 'read') {
         const ids = tools?.find(t => t.function.name === 'query_agent')?.function.parameters.properties.taskId?.enum;
         if (!ids?.includes(archivedId)) return { content:'缺少任务索引' };
         return { tool_calls:[{ id:'find', type:'function', function:{name:'query_agent',
           arguments:JSON.stringify({agentId:archivedAgent,taskId:archivedId,query:'status'})} }] };
       }
-      if (['查目录','查长报告','测试审批'].includes(last.content) && tools && !tools[0].function.parameters.properties.agentId) return { tool_calls: [{
+      if (decision === 'delegate') return { tool_calls: [{
         id:'c', type:'function', function:{ name:'call_agent', arguments: JSON.stringify({ message:last.content }) }
       }] };
-      return { content:'总控回答' };
+      return { content:'{"state":"reported","text":"总控回答"}' };
     } }
   }));
   const registry = new AgentRegistry(entries);
@@ -118,7 +126,7 @@ test('paired phone and desktop share the workgroup, route once and keep private 
       mentions:['@coordinator'], text:'回查群发任务', type:'text', at:Date.now() });
     const archived = server.messagesAfter(0).at(-1);
     assert.match(archived.text,/目录为空/);
-    assert.doesNotMatch(archived.text,/正在查目录/);
+    assert.doesNotMatch(archived.text,/已接收，正在处理。/);
     assert.equal(calls.length,3);
     await request('desktop/messages',{...group,text:'查长报告',clientId:'fixture-long'});
     for (let i=0;i<100 && !server.messagesAfter(0).some(m=>m.source?.taskStatus==='waiting');i++) await delay(25);
@@ -152,6 +160,7 @@ test('paired phone and desktop share the workgroup, route once and keep private 
     assert.deepEqual(solo.messages.map(row=>row.text),['您好','总控回答']);
     await request('messages',{...group,mentions:['a','b'],text:'@a @b 请检查',clientId:'multi'},token);
     for(let i=0;i<100 && calls.length<7;i++) await delay(25);
+    assert.deepEqual(decisions, []);
     assert.deepEqual(calls.slice(5).sort(),[['a','@a @b 请检查'],['b','@a @b 请检查']]);
   } finally {
     chat.stop();

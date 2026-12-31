@@ -30,11 +30,16 @@ export class DesktopChat {
 
   async history() { return (await this.request('desktop/messages')).json(); }
   async status() { return (await this.request('desktop/link/status')).json(); }
-  async send(input: { agent: string; mentions?: string[]; text?: string; clientId: string; type?: string; attachments?: unknown[]; duration?: number }) {
+  async send(input: { agent: string; query?: 'status' | 'history'; receiptId?: string; mentions?: string[]; text?: string; clientId: string; type?: string; attachments?: unknown[]; duration?: number }) {
     if (!input || typeof input.clientId !== 'string' || input.clientId.length > 100) throw new Error('无效消息标识');
     if (input.text !== undefined && (typeof input.text !== 'string' || input.text.length > 12000)) throw new Error('消息过长');
-    return (await this.request('desktop/messages', 'POST', { agent: this.agent(input.agent), mentions: input.mentions, text: input.text || '', clientId: input.clientId,
+    return (await this.request(input.query ? 'desktop/query' : 'desktop/messages', 'POST', { query:input.query, receiptId:input.receiptId, agent: this.agent(input.agent), mentions: input.mentions, text: input.text || '', clientId: input.clientId,
       type: input.type, attachments: input.attachments, duration: input.duration })).json();
+  }
+  async stopGroup(receiptId: string) {
+    if (typeof receiptId !== 'string' || !ID.test(receiptId)) throw new Error('无效任务回执');
+    const result = await (await this.request('desktop/group/stop','POST',{receiptId})).json() as {ok?:boolean};
+    if (result?.ok !== true) throw new Error('未确认停止');
   }
   async prompt(input: { agent: string; id: string; kind: string; decision?: string; answers?: unknown[] }) {
     if (!input || !ID.test(input.id)) throw new Error('无效待办');

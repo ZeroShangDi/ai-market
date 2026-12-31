@@ -7,10 +7,5 @@
     "conversation.route",
     "conversation.reply",
     "conversation.read"
-  ],
-  "memberAliases": {
-    "dsh": [
-      "ds"
-    ]
-  }
+  ]
 }
