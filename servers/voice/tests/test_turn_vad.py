@@ -63,3 +63,46 @@ class QuietAudioTests(unittest.TestCase):
         expected = np.concatenate([voice, short, voice, gap[:5120], voice, gap[:5120], tail])
         np.testing.assert_array_equal(compact_quiet_pcm(original), expected)
         np.testing.assert_array_equal(compact_quiet_pcm(voice), voice)
+
+
+class TurnStopTests(unittest.IsolatedAsyncioTestCase):
+    async def strategy(self, provider):
+        import asyncio
+        from pipecat.utils.asyncio.task_manager import TaskManager
+        from voice_service.pipeline import turn_stop_strategy
+
+        strategy = turn_stop_strategy(provider)
+        await strategy.setup(SimpleNamespace(task_manager=TaskManager(loop=asyncio.get_running_loop())))
+        self.addAsyncCleanup(strategy.cleanup)
+        strategy.trigger_user_turn_stopped = AsyncMock()
+        return strategy
+
+    async def test_segmented_waits_for_text_without_extra_half_second(self):
+        import asyncio
+        from unittest.mock import Mock
+        from pipecat.frames.frames import TranscriptionFrame, VADUserStoppedSpeakingFrame
+        from pipecat.services.stt_service import SegmentedSTTService
+
+        strategy = await self.strategy(Mock(spec=SegmentedSTTService))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await asyncio.sleep(0.02)
+        strategy.trigger_user_turn_stopped.assert_not_awaited()
+        await strategy.process_frame(TranscriptionFrame("测试", "user", "", finalized=True))
+        strategy.trigger_user_turn_stopped.assert_awaited_once()
+
+    async def test_streaming_preserves_continuation_window(self):
+        import asyncio
+        from pipecat.frames.frames import TranscriptionFrame, VADUserStoppedSpeakingFrame, VADUserStartedSpeakingFrame
+
+        strategy = await self.strategy(object())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await strategy.process_frame(TranscriptionFrame("第一段", "user", "", finalized=True))
+        await asyncio.sleep(0.02)
+        strategy.trigger_user_turn_stopped.assert_not_awaited()
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await asyncio.sleep(0.55)
+        strategy.trigger_user_turn_stopped.assert_not_awaited()
+        await strategy.process_frame(TranscriptionFrame("接着说", "user", "", finalized=True))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await asyncio.sleep(0.55)
+        strategy.trigger_user_turn_stopped.assert_awaited_once()
