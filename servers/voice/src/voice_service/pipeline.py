@@ -7,7 +7,6 @@ from .turn_vad import TurnVAD
 from .playback import CallPlayback
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair, LLMUserAggregatorParams
-from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.frames.frames import (
@@ -161,11 +160,9 @@ def build_transport_only(connection):
     return worker
 
 
-def turn_stop_strategy(stt):
-    # TurnVAD already protects thinking pauses. Segmented STT finalizes once
-    # per VAD segment, while streaming providers may still send more text.
+def turn_stop_strategy():
     return SpeechTimeoutUserTurnStopStrategy(
-        user_speech_timeout=0.0 if isinstance(stt, SegmentedSTTService) else 0.5,
+        user_speech_timeout=0.6,
         wait_for_transcript=True,
     )
 
@@ -175,7 +172,7 @@ def build_pipeline(connection, identity):
     stt, tts = create_stt(), StreamingPCMService(voice=identity.get("character") or None)
     turns = LLMContextAggregatorPair(LLMContext(messages=[]), user_params=LLMUserAggregatorParams(
         vad_analyzer=TurnVAD(),
-        user_turn_strategies=UserTurnStrategies(stop=[turn_stop_strategy(stt)]),
+        user_turn_strategies=UserTurnStrategies(stop=[turn_stop_strategy()]),
     ))
     playback = CallPlayback("你好，我在。" if os.environ.get("VOICE_GREETING", "1") != "0" else "")
     hub_url = required("VOICE_HUB_URL")
