@@ -21,7 +21,7 @@ async function assess(direct, data, signal, instructions = skill) {
 
 async function checkAssignment({direct, signal, criteria, goal, result, resume, trace, isQuestion, answerQuestion, assignment, member, exchanges, availableFiles, downstream}) {
   for (let round=0; ; round++) {
-    if (!result?.trim() || isQuestion(result)) return {result};
+    if (!result?.trim() || await isQuestion(result) !== false) return {result};
     signal?.throwIfAborted();
     const data = {assignment,member,goal,criteria,downstream,exchanges,result,availableFiles:availableFiles?.(result)};
     const verdict = await assess(direct,data,signal,followUp);

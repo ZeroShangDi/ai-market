@@ -4,6 +4,7 @@ const api = {
   chatHistory: () => ipcRenderer.invoke('workbench:chat:history'),
   chatStatus: () => ipcRenderer.invoke('workbench:chat:status'),
   chatSend: (input: unknown) => ipcRenderer.invoke('workbench:chat:send', input),
+  chatStopGroup: (receiptId: string) => ipcRenderer.invoke('workbench:chat:stop-group', receiptId),
   chatPrompt: (input: unknown) => ipcRenderer.invoke('workbench:chat:prompt', input),
   chatUpload: (input: unknown) => ipcRenderer.invoke('workbench:chat:upload', input),
   chatFile: (id: string) => ipcRenderer.invoke('workbench:chat:file', id),

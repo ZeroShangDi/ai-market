@@ -14,7 +14,7 @@ test('saved optional LLM takes effect through actual local protocol; clear remov
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString()); requests.push({ auth: req.headers.authorization, model: body.model });
     const intent = body.messages.some(m => String(m.content).includes('消息路由器'));
-    const content = intent ? JSON.stringify({ target: 'direct', needsSearch: false, needsTask: false, reason: 'fixture' }) : 'LOCAL-PROTOCOL-OK';
+    const content = intent ? JSON.stringify({ target: 'direct', needsSearch: false, needsTask: false, reason: 'fixture' }) : body.tools?.length ? JSON.stringify({state:'reported',text:'LOCAL-PROTOCOL-OK'}) : 'LOCAL-PROTOCOL-OK';
     res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

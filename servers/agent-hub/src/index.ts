@@ -157,7 +157,7 @@ async function main() {
   let refreshingController = false;
   let link: AgentLinkClient | null = null;
   const hub = createHubServer({
-    stopTurn: (agent, id) => chat.stopTurn(agent, id),
+    stopTurn: (agent, id, memberId) => chat.stopTurn(agent, id, memberId),
     agentTests: process.env.CMB_CONTROLLER_URL && process.env.CMB_CONTROLLER_TOKEN ? new AgentTestManager({ endpoint: process.env.CMB_CONTROLLER_URL, token: process.env.CMB_CONTROLLER_TOKEN }) : undefined,
     dataDir,
     hostToken,

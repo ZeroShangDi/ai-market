@@ -42,10 +42,17 @@ it('real mobile transport shares WS, pairs, waits, resumes, answers and queues o
   }
   const api: any = {};
   let bindings: any[] = [];
+  // The host can receive the write before the socket acknowledgement reaches the phone.
+  let acknowledgeDrain: () => void;
+  const drained = new Promise<void>(resolve => { acknowledgeDrain = resolve; });
+  let waitingForDrain = false;
   let offline = false;
   const uni = {
     showToast: () => {},
-    getStorageSync: () => bindings, setStorageSync: (_, data) => { bindings = data; },
+    getStorageSync: () => bindings, setStorageSync: (_, data) => {
+      bindings = data;
+      if (waitingForDrain && bindings[0]?.pending?.length === 0) acknowledgeDrain();
+    },
     connectSocket({ url }) {
       if (offline) throw new Error('offline');
       const socket = new WebSocket(url);
@@ -93,10 +100,12 @@ it('real mobile transport shares WS, pairs, waits, resumes, answers and queues o
     offline = true;
     expect((await api.sendMessage(binding, 'from-outbox', 'turn2')).id).toBe('pending:turn2');
     expect(bindings[0].pending).toHaveLength(1);
+    waitingForDrain = true;
     offline = false;
     await api.fetchLinkStatus(binding);
     await expect.poll(() => received.length).toBe(2);
     expect(received[1].text).toBe('from-outbox');
+    await drained;
     expect(bindings[0].pending).toHaveLength(0);
     const taskId = received[1].id;
     await post('host/send',{agent:'dsh',text:'accepted',source:{

@@ -600,19 +600,30 @@ export async function waitMessages(
   });
 }
 
+export async function stopGroupTask(binding: AgentLinkBinding, receiptId: string) {
+  const base = bindingBases(currentLinkBinding(binding) || binding)[0];
+  if (!base || binding.agentId !== '@workgroup') throw new AgentLinkError('INVALID_AGENT');
+  // Do not retry this write against an alternate address on uncertain delivery.
+  const result = await chatRequest<{ok:boolean}>(binding,base,'/api/group/stop',{
+    method:'POST',data:{receiptId},timeout:15000
+  });
+  if (result?.ok !== true) throw new AgentLinkError('STOP_UNCONFIRMED');
+}
+
 export async function sendMessage(
   binding: AgentLinkBinding,
   text: string,
   clientId: string,
-  options: { mentions?: string[]; attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
+  options: { query?: 'status'|'history'; receiptId?: string; mentions?: string[]; attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
 ): Promise<{ id: string; seq: number }> {
   const data = {
-    agent: binding.agentId, text, clientId,
+    agent: binding.agentId, text, clientId, ...(options.query ? {query:options.query,receiptId:options.receiptId} : {}),
     ...(binding.agentId === '@workgroup' ? { mentions: options.mentions?.length ? options.mentions : ['@coordinator'] } : {}),
     type: options.type || (options.attachments?.length ? 'file' : 'text'),
     attachments: options.attachments || [],
     ...(options.duration ? { duration: options.duration } : {})
   };
+  if (options.query) return bindingRequest(binding, '/api/query', {method:'POST',data});
   const current = currentChat(binding);
   if (['@workgroup','@coordinator'].includes(binding.agentId) || !current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
   // Never switch a potentially delivered write to a legacy transport. Repeat only with the original ID.

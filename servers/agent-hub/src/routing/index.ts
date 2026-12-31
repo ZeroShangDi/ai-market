@@ -20,6 +20,7 @@ export interface Environment {
 }
 
 export interface Turn {
+  allowExecution?: boolean;
   availableFiles?: (raw: string) => string[];
   collectOutputs?: (raw: string) => void;
   tasks?: Map<string, unknown>;
@@ -27,6 +28,8 @@ export interface Turn {
   boundId?: string;
   origin?: string;
   taskId?: string;
+  query?: 'status' | 'history';
+  queryTask?: {id:string;status:string};
   broadcast?: boolean;
   coordinator?: boolean;
   directory?: Environment[];
@@ -66,7 +69,7 @@ export interface RouteDecision extends TextIntent {
 
 export class RuleTextIntentRouter implements TextIntentRouter {
   async route(text: string): Promise<TextIntent> {
-    return loadConversationPlugin().ruleRoute(text);
+    return loadConversationPlugin().defaultRoute();
   }
 }
 
@@ -75,7 +78,7 @@ export class TurnRouter {
 
   async forMessage(turn: Turn, mode: ConversationMode, hasLlm: boolean) {
     const decision = await this.route(turn, mode, hasLlm);
-    if (decision.target === 'agent' && this.model) {
+    if (decision.target === 'agent' && this.model && hasLlm && mode !== 'agent') {
       const text = await loadConversationPlugin().notification(this.model, turn);
       if (text) return { ...decision, notification: text };
     }
@@ -105,15 +108,13 @@ interface IntentLlm {
   complete(messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>): Promise<string>;
 }
 
-/** Ask the configured model for intent, then fall back to deterministic rules. */
+/** Ask the configured model for intent, never infer an execution from a failed model response. */
 export class LlmTextIntentRouter implements TextIntentRouter {
   private readonly fallback = new RuleTextIntentRouter();
 
   constructor(private readonly llm: IntentLlm) {}
 
   async route(text: string): Promise<TextIntent> {
-    const structural = loadConversationPlugin().ruleRoute(text);
-    if (structural.target !== 'direct' || structural.reason === 'no-tools') return structural;
     try {
       const raw = await this.llm.complete([
         {

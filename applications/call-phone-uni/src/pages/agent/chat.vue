@@ -62,6 +62,8 @@
       <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
         <view v-if="isGroup && message.side === 'other'" class="member-label">
           {{ memberName(message.memberId) }}
+          <text v-if="message.side === 'other' && message.memberId && message.origin?.reason === 'acknowledgement' && message.origin.taskId && message.origin.taskStatus === 'processing'"
+            role="button" class="stop-member-task" @tap="confirmGroupStop(message.id)">停止任务</text>
         </view>
         <ChatMessage
           :message="message"
@@ -140,7 +142,7 @@
 
     <view v-if="menuVisible" class="menu-mask" @tap="closeMenu">
       <view class="menu-sheet" @tap.stop>
-        <view class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
+        <view v-if="!isGroup" class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
           <AppIcon name="unbind" :size="20" color="#d92d20" />
           <text>解绑设备</text>
         </view>
@@ -186,6 +188,7 @@ import {
   bindingConnection,
   removeDesktopBindings,
   sendMessage,
+  stopGroupTask,
   unbindAgent,
   updateBinding,
   waitMessages,
@@ -307,6 +310,22 @@ const holding = ref(false);
 const menuVisible = ref(false);
 const runningTurn = ref('');
 const queuedTurn = ref('');
+function confirmGroupStop(receiptId: string) {
+  const binding = remote.value;
+  if (!binding || !isGroup.value) return;
+  uni.showModal({
+    title:'停止这条回执对应的任务？',confirmText:'请求停止',
+    success:async choice=>{
+      if (!choice.confirm || disposed || remote.value !== binding) return;
+      try {
+        await stopGroupTask(binding,receiptId);
+        if (!disposed) uni.showToast({title:'已请求停止',icon:'none'});
+      } catch {
+        if (!disposed) uni.showToast({title:'未确认停止，请核对原会话',icon:'none'});
+      }
+    }
+  });
+}
 async function stopTurn() {
   const target = runningTurn.value || queuedTurn.value;
   if (!remote.value || !target) return;
@@ -365,7 +384,7 @@ const latestOrigin = computed<MessageOrigin | undefined>(() => {
 
 const routeLabel = computed(() => {
   const origin = latestOrigin.value;
-  return origin ? originText(origin) : '自动路由';
+  return origin ? originText(origin) : '智能总控';
 });
 
 
@@ -1258,6 +1277,7 @@ function back() {
   padding-bottom: env(safe-area-inset-bottom);
 }
 .member-label { font-size: 12px; margin: 8px 48px 0; color: #506483; }
+.stop-member-task { color: #ad3838; padding: 8px 12px; }
 .member-label.mine { text-align: right; }
 .mention-list { max-height: 190px; background: white; color: #165fc6; }
 .mention-list view { padding: 10px 16px; font-size: 15px; }

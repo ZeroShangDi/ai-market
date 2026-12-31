@@ -76,7 +76,6 @@ export class ControllerDialogue implements DialogueBackend {
       const created = await this.control.createSession('手机陪伴', text);
       this.sessionId = created.id;
       initialMessageSent = created.initialMessageSent;
-      if (initialMessageSent) await meta.onAccepted?.();
       fs.mkdirSync(path.dirname(this.config.sessionFile), { recursive: true, mode: 0o700 });
       fs.writeFileSync(this.config.sessionFile, JSON.stringify({ id: this.sessionId, workspace: this.config.workspace }), { mode: 0o600 });
     }
@@ -87,10 +86,12 @@ export class ControllerDialogue implements DialogueBackend {
     if (!initialMessageSent) {
       meta.signal?.throwIfAborted();
       await this.control.sendMessage(this.sessionId, text, ids);
-      await meta.onAccepted?.();
     }
     this.current = meta.signal;
-    try { return (await waitForReply(this.control, this.sessionId, before?.answer.fingerprint, meta.signal, meta.onPrompt, before)).answer.text; }
+    try {
+      await meta.onAccepted?.();
+      return (await waitForReply(this.control, this.sessionId, before?.answer.fingerprint, meta.signal, meta.onPrompt, before)).answer.text;
+    }
     finally { this.current = undefined; }
   }
 }

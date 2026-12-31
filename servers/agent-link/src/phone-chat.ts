@@ -19,7 +19,7 @@ interface Access {
   respond(owner: string, agent: string, input: any): boolean;
 }
 
-export function phoneChat(access: Access, token: string) {
+export function phoneChat(access: Access, stop: (agent:string,id:string)=>Promise<boolean>) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 65536 });
   const channels = new Map<string, Channel>();
   const peers = new Map<WebSocket, { owner: string; agents: Set<string>; flush(): void }>();
@@ -153,12 +153,8 @@ export function phoneChat(access: Access, token: string) {
         if (type === 'cancel') {
           if (channel.cancel(msg.requestId)) return reply({ ok: true });
           const current = running.get(agent);
-          if (!token || !current || channel.status().running !== msg.requestId) throw problem('NOT_RUNNING');
-          const response = await fetch('http://127.0.0.1:34200/api/host/stop-turn', {
-            method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ agent, id: current.id }), signal: AbortSignal.timeout(10000)
-          });
-          if (!response.ok) throw problem('STOP_UNCONFIRMED');
+          if (!current || channel.status().running !== msg.requestId) throw problem('NOT_RUNNING');
+          if (!await stop(agent,current.id)) throw problem('STOP_UNCONFIRMED');
           return reply({ ok: true });
         }
         throw problem('INVALID_MESSAGE');

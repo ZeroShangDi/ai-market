@@ -64,11 +64,11 @@ it('ignores duplicate or late processing notices only for the same window, task 
   let link = createPhoneLink(options);
   try {
     let {baseUrl,hostToken} = await link.start();
-    const send = async (taskId: string, taskStatus: string, memberId='a', agent='@workgroup') => {
+    const send = async (taskId: string, taskStatus: string, memberId='a', agent='@workgroup', recovery=false) => {
       const response = await fetch(baseUrl + '/api/host/send', {
         method:'POST', headers:{Authorization:'Bearer ' + hostToken,'Content-Type':'application/json'},
         body:JSON.stringify({agent,text:taskStatus,source:{target:'agent',taskId,memberId,taskStatus,
-          reason:taskStatus === 'processing' ? 'acknowledgement' : 'fc-call'}})
+          reason:recovery ? 'restart-recovery' : taskStatus === 'processing' ? 'acknowledgement' : 'fc-call'}})
       });
       expect(response.status).toBe(200);
       return response.json();
@@ -77,6 +77,7 @@ it('ignores duplicate or late processing notices only for the same window, task 
       const result = await send(status,status);
       const late = await send(status,'processing');
       expect(late.id).toBe(result.id);
+      expect((await send(status,'interrupted','a','@workgroup',true)).id).toBe(result.id);
     }
     const first = await send('new','processing');
     expect((await send('new','processing')).id).toBe(first.id);
@@ -84,6 +85,7 @@ it('ignores duplicate or late processing notices only for the same window, task 
     await link.stop();
     link = createPhoneLink(options);
     ({baseUrl,hostToken} = await link.start());
+    expect((await send('new','interrupted','a','@workgroup',true)).id).toBe(completed.id);
     expect((await send('new','processing')).id).toBe(completed.id);
     await send('new','processing','b');
     await send('new','processing','a','a');
@@ -97,8 +99,121 @@ it('ignores duplicate or late processing notices only for the same window, task 
     expect(link.messagesAfter(0).map(m=>m.text)).toEqual([
       'completed','failed','interrupted','waiting','processing','completed','processing','processing'
     ]);
+    const notice = await send('new','interrupted','b','@workgroup',true);
+    expect((await send('new','interrupted','b','@workgroup',true)).id).toBe(notice.id);
+    expect(link.messagesAfter(0).at(-1)?.source).toMatchObject({memberId:'b',taskStatus:'interrupted'});
+    expect(link.messagesAfter(0).length).toBe(9);
   } finally {
     await link.stop();
     fs.rmSync(dataDir,{recursive:true,force:true});
   }
+});
+
+it('dedicated query endpoint preserves intent and refuses invalid operations without enqueueing', async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'read-only-'));
+  const link=createPhoneLink({dataDir:dir,port:0,host:'127.0.0.1',agents:[{id:'a',name:'A',icon:'a'}]});
+  try {
+    const {baseUrl,hostToken}=await link.start();
+    const send=(query:string)=>fetch(baseUrl+'/api/desktop/query',{method:'POST',
+      headers:{Authorization:'Bearer '+hostToken,'Content-Type':'application/json'},
+      body:JSON.stringify({agent:'@workgroup',mentions:['@all'],query})});
+    expect((await send('run')).status).toBe(400);
+    expect(link.messagesAfter(0)).toHaveLength(0);
+    expect((await send('status')).status).toBe(200);
+    expect(link.messagesAfter(0)).toMatchObject([{query:'status',recipients:['a']}]);
+  } finally {await link.stop();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+it('phone and desktop stop only the execution identified by a live group receipt',async()=>{
+  const {createServer}=await import('node:http');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'group-stop-'));
+  const requests:unknown[]=[];
+  const hub=createServer(async(req,res)=>{
+    if (req.headers.authorization!=='Bearer stop-secret'||req.url!=='/api/host/stop-turn') {
+      res.writeHead(401).end();return;
+    }
+    let text='';
+    for await(const chunk of req) text+=chunk;
+    requests.push(JSON.parse(text));
+    res.end(JSON.stringify({ok:requests.length===1}));
+  });
+  await new Promise<void>(resolve=>hub.listen(0,'127.0.0.1',resolve));
+  const previous=[process.env.LINK_STOP_TOKEN,process.env.LINK_HUB_PORT];
+  process.env.LINK_STOP_TOKEN='stop-secret';
+  process.env.LINK_HUB_PORT=String((hub.address() as {port:number}).port);
+  const link=createPhoneLink({dataDir:dir,port:0,host:'127.0.0.1',agents:[{id:'a',name:'A',icon:'a'}]});
+  try {
+    const {baseUrl,hostToken,payload}=await link.start();
+    const post=(path:string,body:unknown,token=hostToken)=>fetch(baseUrl+'/api/'+path,{
+      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)
+    });
+    const url=new URL(payload);
+    const {token}=await (await post('pair/claim',{code:url.searchParams.get('c'),secret:url.searchParams.get('s'),deviceName:'mobile'})).json();
+    const receipt=async(agent:string,memberId:string,taskStatus='processing')=>{
+      const response=await post('host/send',{agent,text:'accepted',source:{target:'agent',taskId:'batch:'+memberId,memberId,
+        reason:taskStatus==='processing'?'acknowledgement':'fc-call',taskStatus}});
+      return {receiptId:(await response.json()).id};
+    };
+    const a=await receipt('@workgroup','a'), b=await receipt('@workgroup','b'), privateRow=await receipt('a','a');
+    expect((await post('group/stop',a,'bad')).status).toBe(401);
+    expect((await post('desktop/group/stop',a,token)).status).toBe(401);
+    expect((await post('group/stop',{...a,memberId:'b'},token)).status).toBe(400);
+    expect((await post('desktop/group/stop',privateRow)).status).toBe(409);
+    await receipt('@workgroup','b','completed');
+    expect((await post('group/stop',b,token)).status).toBe(409);
+    expect(requests).toEqual([]);
+    expect((await post('group/stop',a,token)).status).toBe(200);
+    expect((await post('desktop/group/stop',a)).status).toBe(409);
+    expect(requests).toEqual(Array(2).fill({agent:'@workgroup',id:'batch:a',memberId:'a'}));
+  } finally {
+    for (const [i,key] of ['LINK_STOP_TOKEN','LINK_HUB_PORT'].entries()) {
+      if(previous[i]===undefined) delete process.env[key]; else process.env[key]=previous[i];
+    }
+    await link.stop();
+    hub.closeAllConnections();
+    await new Promise<void>(resolve=>hub.close(()=>resolve()));
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+it('receipt queries bind the server task and refuse foreign windows, members and reused client ids',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'receipt-query-'));
+  const link=createPhoneLink({dataDir:dir,port:0,host:'127.0.0.1',agents:['a','b'].map(id=>({id,name:id,icon:id}))});
+  try {
+    const {baseUrl,hostToken}=await link.start();
+    const post=(route:string,data:unknown)=>fetch(baseUrl+'/api/'+route,{method:'POST',
+      headers:{Authorization:'Bearer '+hostToken,'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const receipt=async(id:string)=>(await (await post('host/send',{agent:'@workgroup',text:'处理中',
+      source:{target:'agent',taskId:id,taskStatus:'processing',memberId:'a',reason:'acknowledgement'}})).json()).id;
+    const first=await receipt('batch:a'),second=await receipt('later:a');
+    const query={agent:'@workgroup',mentions:['a'],clientId:'check',query:'status',receiptId:first};
+    for(const mentions of [['b'],['@all'],['@coordinator']])
+      expect((await post('desktop/query',{...query,mentions})).ok).toBe(false);
+    expect((await post('desktop/query',{...query,agent:'a',mentions:undefined})).status).toBe(409);
+    expect((await post('desktop/messages',{...query,text:'执行'})).status).toBe(400);
+    expect((await post('desktop/query',{...query,queryTask:{id:'bogus'}})).status).toBe(200);
+    expect((await post('desktop/query',{...query,receiptId:second})).status).toBe(409);
+    expect(link.messagesAfter(0).filter(m=>m.direction==='in')).toMatchObject([
+      {query:'status',queryTask:{id:'batch:a',status:'processing'},mentions:['a']}
+    ]);
+  } finally {await link.stop();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+it('bounded history search stays host-only and excludes the requesting input',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'context-host-'));
+  const link=createPhoneLink({dataDir:dir,port:0,host:'127.0.0.1',agents:[{id:'a',name:'A',icon:'a'}]});
+  try {
+    const {baseUrl,hostToken}=await link.start();
+    const post=(path:string,body:unknown,token=hostToken)=>fetch(baseUrl+'/api/'+path,{
+      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)
+    });
+    for(const text of ['代号一','更正为二','查询代号']) await post('desktop/messages',{agent:'a',text});
+    const pathName='host/chat-records';
+    const query={keyword:'代号',hits:1,following:2,spanMs:900000,before:3};
+    expect((await post(pathName,query,'wrong')).status).toBe(401);
+    expect((await post(pathName,{...query,hits:500})).status).toBe(400);
+    const response=await post(pathName,query);
+    expect(response.status).toBe(200);
+    expect((await response.json()).messages.map((m:any)=>m.text)).toEqual(['代号一','更正为二']);
+  } finally {await link.stop();fs.rmSync(dir,{recursive:true,force:true});}
 });

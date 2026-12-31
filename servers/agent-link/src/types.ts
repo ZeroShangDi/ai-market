@@ -61,6 +61,8 @@ export interface ReplySource {
 }
 
 export interface StoredMessage {
+  query?: 'status' | 'history';
+  queryTask?: { id:string; status:NonNullable<ReplySource['taskStatus']> };
   id: string;
   seq: number;
   direction: MessageDirection;

@@ -125,3 +125,22 @@ test('工作群按配对桌面选择成员，私聊不携带群指派', async ()
   assert.equal(requests[3].data.mentions[0],'@all');
   assert.equal(api.findBinding('codex',first.baseUrl).name,first.name);
 });
+
+test('停止群任务只传回执，响应丢失时不换地址重试',async()=>{
+  const {api,requests}=client(request=>request.fail({errMsg:'NETWORK_ERROR'}));
+  const group={...first,agentId:'@workgroup',altBaseUrl:'https://desktop.example.com'};
+  await assert.rejects(api.stopGroupTask(first,'r1'));
+  await assert.rejects(api.stopGroupTask(group,'r2'));
+  assert.equal(requests.length,1);
+  assert.match(requests[0].url,/\/api\/group\/stop$/);
+  assert.deepEqual({...requests[0].data},{receiptId:'r2'});
+});
+
+test('从群任务回执查进度使用只读路径及原成员',async()=>{
+  const {api,requests}=client();
+  await api.sendMessage({...first,agentId:'@workgroup'},'','check',{query:'status',mentions:['a'],receiptId:'specific'});
+  assert.equal(requests.length,1);
+  assert.match(requests[0].url,/\/api\/query$/);
+  assert.equal(requests[0].data.receiptId,'specific');
+  assert.deepEqual([...requests[0].data.mentions],['a']);
+});

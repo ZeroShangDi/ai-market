@@ -132,7 +132,7 @@ async function startAll(): Promise<void> {
             window.webContents.send('workbench:info-changed', info());
           }
         },
-        stopToken,
+        stopToken, hubPort,
         port: settings.network.port,
         dataDir: linkDataDir,
         publicUrl: settings.network.publicUrl,
@@ -452,6 +452,13 @@ app.whenReady().then(async () => {
   chatHandler('history', () => chat.history());
   chatHandler('status', () => chat.status());
   chatHandler('send', input => chat.send(input));
+  chatHandler('stop-group', async receiptId => {
+    const choice = await dialog.showMessageBox(window!, {type:'question', message:'停止这条回执对应的任务？',
+      buttons:['取消','请求停止'],defaultId:0,cancelId:0});
+    if (choice.response !== 1) return false;
+    await chat.stopGroup(receiptId);
+    return true;
+  });
   chatHandler('prompt', input => chat.prompt(input));
   chatHandler('upload', input => chat.upload(input));
   chatHandler('file', id => chat.file(id));

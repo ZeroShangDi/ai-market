@@ -1,3 +1,6 @@
+function planningError(message) {
+  return Object.assign(new Error(message), {code:'ROUTE_UNAVAILABLE'});
+}
 // A plan is a bounded DAG: one step per environment, references only to earlier steps.
 const { sessionFields } = require('./session.cjs');
 const assignmentFields = {
@@ -30,17 +33,17 @@ function planTool(ids, parents) {
 
 function validateSteps(steps, ids, required) {
   const seen = new Set();
-  if (!Array.isArray(steps) || steps.length < 2 || steps.length > ids.length) throw Error('任务规划数量无效');
+  if (!Array.isArray(steps) || steps.length < 2 || steps.length > ids.length) throw planningError('任务规划数量无效');
   for (const step of steps) {
     if (!step || !ids.includes(step.agentId) || seen.has(step.agentId) ||
         Object.keys(step).some(key => !Object.hasOwn(assignmentFields,key) && !['agentId','prompt','after','sessionMode','continueTask'].includes(key)) ||
         typeof step.prompt !== 'string' || !step.prompt.trim() || step.prompt.length > 800 ||
         (Object.hasOwn(step,'after') && (!Array.isArray(step.after) || step.after.some(id=>!seen.has(id)) ||
-          new Set(step.after).size !== step.after.length))) throw Error('任务规划成员或依赖无效');
+          new Set(step.after).size !== step.after.length))) throw planningError('任务规划成员或依赖无效');
     validateAssignment(step);
     seen.add(step.agentId);
   }
-  if (required.some(id=>!seen.has(id))) throw Error('任务规划遗漏指定成员');
+  if (required.some(id=>!seen.has(id))) throw planningError('任务规划遗漏指定成员');
 }
 
 async function executeSteps(steps, dispatch, verify, completed = []) {
@@ -59,7 +62,7 @@ async function executeSteps(steps, dispatch, verify, completed = []) {
       }
       checking = false;
       const result = await dispatch(agentId,prompt,inputs.map(({agentId,text})=>({agentId,text})), {sessionMode, parentTask, title:step.title, criteria:step.criteria, clarification:step.clarification});
-      const accepted = !result.waiting && !result.failed && Boolean(result.text?.trim());
+      const accepted = !result.uncertain && !result.waiting && !result.failed && Boolean(result.text?.trim());
       return {agentId,taskId:result.taskId,text:result.text,deliveredFiles:result.deliveredFiles,userAnswers:result.userAnswers,accepted,clarification:result.clarification,waiting:result.waiting,status:result.waiting?'等待答复':accepted?'已返回':'未通过前置验收'};
     }).catch(()=>({agentId,status:checking ? '前置核对失败，未派发' : '执行结果未能核实'}));
     jobs.set(agentId,job);
@@ -87,11 +90,11 @@ async function reviewDependencies(steps, live, review) {
     running:running.map(({agentId,title})=>({agentId,title}))
   });
   if (!Array.isArray(advice?.dependencies) || !Array.isArray(advice?.independent))
-    throw Error('任务规划依赖核对失败');
+    throw planningError('任务规划依赖核对失败');
   const byId = new Map(steps.map(step=>[step.agentId,step]));
   for (const {producer,consumer} of advice.dependencies) {
     const step = byId.get(consumer);
-    if (!step || !byId.has(producer) || producer === consumer) throw Error('任务规划依赖无效');
+    if (!step || !byId.has(producer) || producer === consumer) throw planningError('任务规划依赖无效');
     step.after = [...new Set([...(step.after || []), producer])];
   }
   for (const id of advice.independent) {
