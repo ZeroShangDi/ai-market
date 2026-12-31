@@ -69,3 +69,22 @@ test('voice cleanup keeps quantities and removes decorative markup', async () =>
   const { cleanForSpeech } = await import('../dist/skills.js');
   assert.equal(cleanForSpeech('  • 【**结果**】✅ 3.5%→4%'), '结果 3.5%到4%');
 });
+
+test('control receipts reject a negative or mismatched native acknowledgement without retry', async () => {
+  const { AgentControlClient } = await import('../dist/agent-control.js');
+  const control = new AgentControlClient({endpoint:'http://local', token:'test',agentId:'deepseek'});
+  const saved = globalThis.fetch;
+  try {
+    for (const value of [{ok:false},{accepted:false},{status:'denied'},{status:'rejected'},{sessionId:'wrong',status:'accepted'}]) {
+      let writes = 0;
+      globalThis.fetch = async () => { writes++; return Response.json(value); };
+      await assert.rejects(control.stopSession('bound'));
+      await assert.rejects(control.sendMessage('bound','补充日期'));
+      assert.equal(writes,2);
+    }
+    globalThis.fetch = async () => Response.json({});
+    await assert.rejects(control.stopSession('bound'), {code:'OUTCOME_UNKNOWN'});
+    globalThis.fetch = async () => Response.json({status:'accepted'});
+    await control.stopSession('bound');
+  } finally { globalThis.fetch = saved; }
+});

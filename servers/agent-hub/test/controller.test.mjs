@@ -184,7 +184,7 @@ test('stop targets only the active turn and waits for the provider response', as
     if (request.action === 'session.stop') {
       assert.equal(request.sessionId, 's1');
       stopped = true;
-      return {};
+      return { status: 'accepted' };
     }
     running();
     return { answer: { fingerprint: 'one', complete: false, failed: stopped } };

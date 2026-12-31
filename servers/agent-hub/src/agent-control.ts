@@ -49,8 +49,20 @@ export class AgentControlClient implements AgentControl {
     let value: any;
     try { value = await response.json(); }
     catch { throw new AgentControlError(write ? '返回结果无法核对，请检查原会话；不会自动重发' : '控制器返回了无效结果', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'); }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new AgentControlError('控制器回执无效', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
+    }
     if (!response.ok || value.error) throw new AgentControlError(value.error || '控制器不可用', value.code || (write && response.status >= 500 ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'));
     if (['unknown', 'blocked', 'failed'].includes(value.status)) throw new AgentControlError(value.message || '操作结果待核对', value.status === 'unknown' ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
+    if (action === 'session.stop' || action === 'session.send') {
+      if (value.sessionId !== undefined && value.sessionId !== sessionId) {
+        throw new AgentControlError('回执与当前会话不匹配，请核对原会话', 'OUTCOME_UNKNOWN');
+      }
+      if (value.ok === false || value.accepted === false || value.success === false ||
+          ['denied', 'rejected', 'refused', 'error'].includes(value.status)) {
+        throw new AgentControlError('控制器未受理本次操作');
+      }
+    }
     return value;
   }
   getStatus(): Promise<AgentStatus> { return this.call('agent.status'); }
@@ -68,7 +80,14 @@ export class AgentControlClient implements AgentControl {
     const payload = 'answers' in response ? { answers: response.answers } : { decision: response.decision };
     await this.call('session.respond', { requestId, operationId: randomUUID(), ...payload }, sessionId);
   }
-  async stopSession(sessionId: string): Promise<void> { await this.call('session.stop', {}, sessionId); }
+  async stopSession(sessionId: string): Promise<void> {
+    const receipt = await this.call('session.stop', {}, sessionId);
+    if (receipt.status === 'accepted' || receipt.status === 'stopped' ||
+        receipt.ok === true || receipt.accepted === true || receipt.success === true) return;
+    // Codex turn/interrupt returns an empty successful RPC result.
+    if (['codex', 'codex-cli'].includes(this.config.agentId) && !Object.keys(receipt).length) return;
+    throw new AgentControlError('未收到可核验的停止回执，请检查原会话', 'OUTCOME_UNKNOWN');
+  }
   async upload(sessionId: string, attachment: { buffer: Buffer; name: string; mime: string }): Promise<string> {
     const result = await this.call('session.upload', { id: randomUUID(), name: attachment.name, data: attachment.buffer.toString('base64') }, sessionId);
     if (!result.id) throw new AgentControlError('控制器未返回附件标识');
