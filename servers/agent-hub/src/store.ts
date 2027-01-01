@@ -1,3 +1,4 @@
+import copyText from './resources/store.json';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -48,7 +49,7 @@ export class TaskStore {
     const prompt = String(input.prompt || '').trim();
     if (!prompt) throw new Error('EMPTY_PROMPT');
     const now = Date.now();
-    const title = String(input.title || prompt).trim().slice(0, 80) || '未命名任务';
+    const title = String(input.title || prompt).trim().slice(0, 80) || copyText.untitled;
     const task: Task = {
       id: randomUUID(),
       title,

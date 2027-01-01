@@ -1,3 +1,4 @@
+import copyText from './resources/agent-control.json';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -44,24 +45,24 @@ export class AgentControlClient implements AgentControl {
     }); } catch {
       signal?.throwIfAborted();
       const write = action !== 'session.read' && action !== 'agent.status';
-      throw new AgentControlError(write ? '操作结果待核对，请检查原会话；不会自动重发' : '读取控制器失败，请检查连接', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
+      throw new AgentControlError(write ? copyText.writeUnknown : copyText.readFailed, write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
     }
     const write = action !== 'session.read' && action !== 'agent.status';
     let value: any;
     try { value = await response.json(); }
-    catch { throw new AgentControlError(write ? '返回结果无法核对，请检查原会话；不会自动重发' : '控制器返回了无效结果', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'); }
+    catch { throw new AgentControlError(write ? copyText.writeUnverified : copyText.badResult, write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'); }
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new AgentControlError('控制器回执无效', write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
+      throw new AgentControlError(copyText.invalidReceipt, write ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
     }
-    if (!response.ok || value.error) throw new AgentControlError(value.error || '控制器不可用', value.code || (write && response.status >= 500 ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'));
-    if (['unknown', 'blocked', 'failed'].includes(value.status)) throw new AgentControlError(value.message || '操作结果待核对', value.status === 'unknown' ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
+    if (!response.ok || value.error) throw new AgentControlError(value.error || copyText.unavailable, value.code || (write && response.status >= 500 ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED'));
+    if (['unknown', 'blocked', 'failed'].includes(value.status)) throw new AgentControlError(value.message || copyText.unknown, value.status === 'unknown' ? 'OUTCOME_UNKNOWN' : 'CONTROL_FAILED');
     if (action === 'session.stop' || action === 'session.send') {
       if (value.sessionId !== undefined && value.sessionId !== sessionId) {
-        throw new AgentControlError('回执与当前会话不匹配，请核对原会话', 'OUTCOME_UNKNOWN');
+        throw new AgentControlError(copyText.mismatch, 'OUTCOME_UNKNOWN');
       }
       if (value.ok === false || value.accepted === false || value.success === false ||
           ['denied', 'rejected', 'refused', 'error'].includes(value.status)) {
-        throw new AgentControlError('控制器未受理本次操作');
+        throw new AgentControlError(copyText.rejected);
       }
     }
     return value;
@@ -69,7 +70,7 @@ export class AgentControlClient implements AgentControl {
   getStatus(): Promise<AgentStatus> { return this.call('agent.status'); }
   async createSession(title: string, firstMessage: string): Promise<AgentSession> {
     const result = await this.call('session.create', { id: randomUUID(), title, firstMessage });
-    if (typeof result.id !== 'string' || !result.id) throw new AgentControlError('未返回有效会话标识，创建结果待核对', 'OUTCOME_UNKNOWN');
+    if (typeof result.id !== 'string' || !result.id) throw new AgentControlError(copyText.missingSession, 'OUTCOME_UNKNOWN');
     return result;
   }
   async prepareSession(sessionId: string): Promise<void> { await this.call('session.prepare', {}, sessionId); }
@@ -87,11 +88,11 @@ export class AgentControlClient implements AgentControl {
         receipt.ok === true || receipt.accepted === true || receipt.success === true) return;
     // Codex turn/interrupt returns an empty successful RPC result.
     if (['codex', 'codex-cli'].includes(this.config.agentId) && !Object.keys(receipt).length) return;
-    throw new AgentControlError('未收到可核验的停止回执，请检查原会话', 'OUTCOME_UNKNOWN');
+    throw new AgentControlError(copyText.stopUnknown, 'OUTCOME_UNKNOWN');
   }
   async upload(sessionId: string, attachment: { buffer: Buffer; name: string; mime: string }): Promise<string> {
     const result = await this.call('session.upload', { id: randomUUID(), name: attachment.name, data: attachment.buffer.toString('base64') }, sessionId);
-    if (!result.id) throw new AgentControlError('控制器未返回附件标识');
+    if (!result.id) throw new AgentControlError(copyText.missingFile);
     return result.id;
   }
 }
@@ -126,7 +127,7 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
         signal?.throwIfAborted();
         // Only retry observation of a submitted turn. Never reissue a write.
         if (baseline === undefined || !(error instanceof AgentControlError) || error.code !== 'CONTROL_FAILED') throw error;
-        if (++failedReads > 12) throw new AgentControlError('无法核实已提交任务的结果，请检查原会话', 'OUTCOME_UNKNOWN');
+        if (++failedReads > 12) throw new AgentControlError(copyText.resultMissing, 'OUTCOME_UNKNOWN');
         await delay(Math.min(10000, 500 * 2 ** failedReads), undefined, { signal });
         continue;
       }
@@ -140,7 +141,7 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
         // Do not let a queued follow-up consume the old turn's reply.
         if (baseline === undefined && view.answer?.complete === false) baseline = '';
         const prompt = view.pendingInput;
-        if (!prompt || !onPrompt) throw new AgentControlError(view.inputReason || 'Agent 等待人工回答或权限确认，请在原会话处理', 'NEEDS_USER_INPUT');
+        if (!prompt || !onPrompt) throw new AgentControlError(view.inputReason || copyText.pending, 'NEEDS_USER_INPUT');
         if (pending?.error) throw pending.error;
         if (!pending) {
           const item = { id: prompt.id, cancel: new AbortController(), error: undefined as unknown };
@@ -160,14 +161,14 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
       } else if (baseline === undefined) {
         if (!view.busy && view.ready !== false) return view;
         if (view.busy) deadline = Date.now() + timeoutMs;
-        if (Date.now() >= deadline) throw new AgentControlError('会话仍在加载，尚未提交消息', 'SESSION_NOT_READY');
+        if (Date.now() >= deadline) throw new AgentControlError(copyText.loading, 'SESSION_NOT_READY');
       } else if (view.answer.fingerprint !== baseline) {
         // The bridge can briefly report interruption before the final snapshot arrives.
         // Re-read only the same turn. Never resend or accept a later turn as its result.
         if (failedTurn !== undefined && failedTurn !== view.answer.fingerprint)
-          throw new AgentControlError('原执行回合结果待核实', 'OUTCOME_UNKNOWN');
+          throw new AgentControlError(copyText.previousUnknown, 'OUTCOME_UNKNOWN');
         if (view.answer.failed) {
-          if (failedTurn !== undefined) throw new AgentControlError('Agent 本轮执行未完成');
+          if (failedTurn !== undefined) throw new AgentControlError(copyText.failed);
           failedTurn = view.answer.fingerprint;
           await delay(800, undefined, { signal });
           continue;
@@ -177,7 +178,7 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
         // A child may have finished before the first observation. Its parent's last answer
         // alone cannot establish ownership of a final result.
         if (!waitingForChild && children?.length && !running && view.answer.complete) {
-          throw new AgentControlError('检测到后台任务，尚不能核实最终结果，请查看原会话', 'OUTCOME_UNKNOWN');
+          throw new AgentControlError(copyText.backgroundUnknown, 'OUTCOME_UNKNOWN');
         }
         if (running || waitingForChild) {
           const user = view.messages.filter(row => row.role === 'user').at(-1)?.id;
@@ -187,7 +188,7 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
             followDeadline = Date.now() + 30 * 60 * 1000;
           }
           if ((owner && owner !== user) || Date.now() > followDeadline) {
-            throw new AgentControlError('后台任务的最终结果待核实，请查看原会话', 'OUTCOME_UNKNOWN');
+            throw new AgentControlError(copyText.finalUnknown, 'OUTCOME_UNKNOWN');
           }
           // A running tool may finish inside the same native turn. Only a completed
           // interim reply requires a different follow-up fingerprint.
@@ -198,7 +199,7 @@ async function waitForView(control: AgentControl, sessionId: string, baseline?: 
           }
         }
         if (view.answer.complete) {
-          if (!view.answer.text) throw new AgentControlError('Agent 已结束这一轮，没有返回可转发的回复');
+          if (!view.answer.text) throw new AgentControlError(copyText.noReply);
           return view;
         }
       }

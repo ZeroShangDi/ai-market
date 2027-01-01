@@ -1,3 +1,4 @@
+import copyText from './resources/skills.json';
 /** Conservative TTS guard: style belongs to the skill; this only removes things a voice should not read. */
 export function cleanForSpeech(text: string): string {
   let value = text
@@ -13,7 +14,7 @@ export function cleanForSpeech(text: string): string {
     .replace(/\[\d{1,3}\]/g, '')
     .replace(/^\s*(?:[•●▪◆▶]|\d+[、）])\s*/gm, '')
     .replace(/[\p{Extended_Pictographic}\uFE0F\u200D`*_~|【】「」『』]/gu, '')
-    .replace(/[→⇒]/g, '到')
+    .replace(/[→⇒]/g, copyText.range)
     .replace(/\s+/g, ' ')
     .trim();
   if (value.length > 1200) {

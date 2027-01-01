@@ -1,3 +1,4 @@
+import {narrate,narrated} from './event-model.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -38,11 +39,11 @@ test('fast backend confirms read only after a successful HTTP response; rejected
 
 test('classification and acknowledgement do not mark read; uncertain or unconfigured backend stays unread', async () => {
   const router = new TurnRouter(new LlmTextIntentRouter({ complete: async () => '{"target":"agent","needsSearch":false,"needsTask":true,"reason":"task"}' }), {complete: async () => JSON.stringify({notify:true,text:"模型提示"})});
-  const { chat, reads, sent } = setup({ name: 'llm', reply: async () => 'unused' }, { name: 'cmb', reply: async () => { throw new Error('unknown'); } }, router);
+  const { chat, reads, sent } = setup({ name: 'llm', summarize:narrate, reply: async () => 'unused' }, { name: 'cmb', reply: async () => { throw new Error('unknown'); } }, router);
   await chat.handle(incoming);
   assert.deepEqual(reads, []);
   assert.equal(sent.length,1);
-  assert.match(sent[0].text,/没能接通/);
+  assert.equal(narrated(sent[0].text).kind,'not_dispatched'); assert.equal(narrated(sent[0].text).accepted,false);
   assert.notEqual(sent[0].source?.taskStatus,'processing');
   const missing = setup(new UnconfiguredDialogue(), null);
   await missing.chat.handle(incoming); assert.deepEqual(missing.reads, []);

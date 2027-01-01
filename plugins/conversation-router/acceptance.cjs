@@ -16,7 +16,7 @@ async function assess(direct, data, signal, instructions = skill) {
         (result.decision !== 'repair' || (typeof result.request === 'string' && result.request.trim() &&
           result.request.length <= 800 && !/^(?:\s*[{`]|\s*<)/u.test(result.request)))) return result;
   } catch { signal?.throwIfAborted(); }
-  return {decision:'hold', evidence:'未取得有效验收结论。'};
+  return {decision:'hold', evidence:'noVerdict'};
 }
 
 async function checkAssignment({direct, signal, criteria, goal, result, resume, trace, isQuestion, answerQuestion, assignment, member, sessionMode, exchanges, availableFiles, downstream}) {
@@ -58,11 +58,11 @@ async function acceptDelivery({owner, outcomes, review, dispatch, trace, signal}
     item.assessment = verdict.evidence;
     if (item.waiting && verdict.decision !== 'repair') return;
     if (verdict.decision === 'pass') {
-      item.status = '验收通过';
+      item.status = 'passed';
       return;
     }
     item.accepted = false;
-    item.status = '未通过验收';
+    item.status = 'failed';
     if (verdict.decision !== 'repair' || round >= maxRepairs || !item.taskId) return;
     await trace(verdict.evidence);
     item.waiting = false;
@@ -70,13 +70,13 @@ async function acceptDelivery({owner, outcomes, review, dispatch, trace, signal}
     try {
       const result = await dispatch(owner, verdict.request, [], {sessionMode:'continue',parentTask:item.taskId});
       Object.assign(item, {taskId:result.taskId,text:result.text,waiting:result.waiting,
-        status:result.waiting?'等待答复':'返工未取得可核实结果'});
+        status:result.waiting?'waiting':'repairUnverified'});
       if (result.waiting || result.failed || !result.text?.trim()) return;
-      item.status = '返工已返回，待复验';
+      item.status = 'recheck';
       item.accepted = true;
     } catch {
       signal?.throwIfAborted();
-      item.status = '返工结果未知';
+      item.status = 'repairUnknown';
       return;
     }
   }

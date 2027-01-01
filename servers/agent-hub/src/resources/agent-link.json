@@ -1,0 +1,12 @@
+{
+  "checkFailed": "消息处理检查点无法读取，已停止接收以避免重复执行",
+  "unavailable": "手机暂时无法接收确认，请在原会话处理",
+  "noAnswer": "未收到用户的有效答复",
+  "inbox": "inbox {0}",
+  "setAgents": "setAgents failed {0}",
+  "readReceipt": "read receipt {0}",
+  "activity": "activity {0}",
+  "send": "send failed {0}: {1}",
+  "upload": "upload failed {0}",
+  "download": "download failed {0}"
+}

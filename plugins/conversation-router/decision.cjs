@@ -18,8 +18,8 @@ async function decide(direct, message, question, signal, facts = [], responsibil
     if (choice.kind === 'fact' && typeof choice.answer === 'string' &&
         choice.answer.trim() && choice.answer.length <= 120 && [message,...facts].some(text=>text.includes(choice.answer)))
       return choice.answer;
-    if (choice.kind === 'local')
-      return '在原任务范围和现有权限内，按项目已有约定选择可逆实现。涉及用户决定或授权时暂停，保留原生待办。';
+    if (choice.kind === 'local' && typeof choice.answer === 'string' && choice.answer.trim() && choice.answer.length <= 240)
+      return choice.answer.trim();
   } catch { /* Uncertain decisions stay with the user. */ }
 }
 module.exports = { decide };

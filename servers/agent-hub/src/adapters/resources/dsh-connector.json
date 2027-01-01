@@ -1,0 +1,6 @@
+{
+  "notReady": "DSH connector is not ready",
+  "connection": "DSH connector {0}",
+  "noSession": "DSH did not create a session",
+  "timeout": "DSH reply timed out"
+}

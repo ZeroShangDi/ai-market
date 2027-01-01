@@ -1,3 +1,4 @@
+import {isEvent,narrate,narrated} from './event-model.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TurnRouter, RuleTextIntentRouter, LlmTextIntentRouter } from '../dist/routing/index.js';
@@ -93,20 +94,20 @@ test('short audio transcription enters text intent without forwarding the origin
 
 test('short audio without ASR is rejected instead of being silently sent to a desktop agent', async () => {
   const sent = [], activity = [];
-  const backend = { name: 'cmb', reply: async () => { throw new Error('must not execute'); } };
+  const backend = { name: 'cmb', summarize:narrate, reply: async () => { throw new Error('must not execute'); } };
   const chat = new ChatService(new AgentRegistry([{ id: 'codex', name: 'Codex', icon: '', dialogue: backend, agent: backend }]), null, router);
   chat.attach({ send: async text => sent.push(text), setActivity: async (id, state) => activity.push(state), download: async () => ({ buffer: Buffer.from('audio'), mime: 'audio/webm' }) });
   await chat.handle({ id: 'a', agent: 'codex', direction: 'in', type: 'audio', text: '', attachments: [{ id: 'file', name: 'voice.webm', mime: 'audio/webm' }] });
-  assert.match(sent[0], /语音识别服务未配置/);
+  assert.deepEqual(sent.map(narrated),[{kind:'media_unavailable'}]);
   assert.deepEqual(activity, []);
 });
 
 test('Agent-only never invokes a model or emits a speculative notification', async()=>{
   const {runMessage,createRouter}=await import('../dist/routing/index.js');
   const notes=[];
-  let models=0;
+  let models=0, dispatched=0;
   const model={complete:async()=>{models++;return '{"notify":true,"text":"模型提示"}';}};
-  const {result}=await runMessage(createRouter(model),{mode:'agent',turn:turn('整理项目'),
+  const {result}=await runMessage(createRouter(model),{mode:'agent',onDispatched:()=>{dispatched++;},turn:turn('整理项目'),
     direct:{name:'llm'},agent:{name:'ds',reply:async(_,files,meta)=>{
       assert.deepEqual(notes,[]);
       await meta.onAccepted();
@@ -115,7 +116,7 @@ test('Agent-only never invokes a model or emits a speculative notification', asy
     }},notify:async text=>notes.push(text)});
   assert.equal(result.text,'done');
   assert.equal(models,0);
-  assert.deepEqual(notes,['已接收，正在处理。']);
+  assert.deepEqual(notes,[]); assert.equal(dispatched,1);
 });
 
 test('automatic legacy adapter only emits valid model notifications after acceptance',async()=>{
@@ -134,7 +135,7 @@ test('automatic legacy adapter only emits valid model notifications after accept
 test('a call returns a generated receipt, preserves pending input and delivers after hangup', async () => {
   const sent = [], spoken = [], abort = new AbortController();
   const promptOpened = Promise.withResolvers(), answer = Promise.withResolvers(), delivered = Promise.withResolvers();
-  const direct = { name: 'llm', summarize: async text => text === '完成' ? '导出功能已加好。' : '我去安排导出功能。' };
+  const spokenPrompt=Promise.withResolvers(); const direct={name:'llm',summarize:async(text,sys)=>isEvent(sys)?narrate(text):text==='完成'?'导出功能已加好。':assert.fail()};
   let runs = 0;
   const agent = { name: 'cmb', async reply(text, files, meta) {
     runs++;
@@ -144,14 +145,14 @@ test('a call returns a generated receipt, preserves pending input and delivers a
     return '完成';
   } };
   const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: direct, agent }]), {
-    async speak(call, text) { spoken.push([call, text]); if (abort.signal.aborted) throw Error('gone'); }
+    async speak(call, text) { spoken.push([call, text]); spokenPrompt.resolve(); if (abort.signal.aborted) throw Error('gone'); }
   }, new TurnRouter({route:async()=>({target:'agent',needsTask:true,needsSearch:false,reason:'semantic'})}));
   chat.attach({ requestPrompt: () => {promptOpened.resolve();return answer.promise;}, send: async (text, files, source, id) => {
     sent.push([id, text]); delivered.resolve();
   } });
-  assert.equal(await chat.voiceTurn('给项目增加导出功能', 'a', undefined, abort.signal, 'call-a'), '我去安排导出功能。');
+  const receipt=narrated(await chat.voiceTurn('给项目增加导出功能','a',undefined,abort.signal,'call-a')); assert.equal(receipt.kind,'accepted'); assert.equal(receipt.task,'给项目增加导出功能');
   await promptOpened.promise;
-  assert.match(spoken[0][1], /文件格式/);
+  await spokenPrompt.promise; assert.equal(spoken[0][0],'call-a'); assert.deepEqual(narrated(spoken[0][1]),{kind:'pending',type:'question',question:'文件格式？'});
   abort.abort();
   answer.resolve({ answers: { format: ['csv'] } });
   await delivered.promise;
@@ -164,13 +165,13 @@ test('voice task failure reaches the original call and chat without replay', asy
   const failed = Promise.withResolvers(), delivered = Promise.withResolvers(), spoken = [];
   let runs = 0;
   const agent = { name: 'cmb', async reply(text,files,meta) { runs++; await meta.onAccepted(); return failed.promise; } };
-  const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: { name: 'unconfigured' }, agent }]),
-    { speak: async (id, text) => spoken.push([id, text]) }, router);
+  const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: { name: 'llm',summarize:narrate }, agent }]),
+    { speak: async (id, text) => spoken.push([id, text]) }, new TurnRouter({route:async()=>({target:'agent',reason:'semantic'})}));
   chat.attach({ send: async text => delivered.resolve(text) });
   await chat.voiceTurn('执行任务', 'a', undefined, undefined, 'call-b');
   failed.reject(Error('private details'));
   const message = await delivered.promise;
-  assert.match(message, /没能正常/);
+  assert.deepEqual(narrated(message),{kind:'execution_failed'});
   assert.deepEqual(spoken, [['call-b', message]]);
   assert.equal(runs, 1);
 });
@@ -178,7 +179,7 @@ test('voice task failure reaches the original call and chat without replay', asy
 test('early failure prevents a late model receipt from contradicting the error', async () => {
   const router = new TurnRouter({route:async()=>({target:'agent',needsTask:true,needsSearch:false,reason:'semantic'})});
   const model = Promise.withResolvers(), sent = [];
-  const direct = { name: 'llm', summarize: () => model.promise };
+  const direct = { name: 'llm', summarize: input=>JSON.parse(input).kind==='accepted'?model.promise:narrate(input) };
   const agent = { name: 'cmb', reply: async () => { throw Error('offline'); } };
   const chat = new ChatService(new AgentRegistry([{ id: 'a', dialogue: direct, agent }]), null, router);
   chat.attach({ send: async text => sent.push(text) });
@@ -186,7 +187,7 @@ test('early failure prevents a late model receipt from contradicting the error',
   model.resolve('正在处理。');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /没能接通|无法确认执行结果/);
+  assert.equal(narrated(sent[0]).kind,'not_dispatched'); assert.equal(narrated(sent[0]).accepted,false);
   assert.doesNotMatch(sent[0], /offline/);
 });
 
@@ -257,7 +258,7 @@ test('voice capability and opening questions do not dispatch and reflect availab
       await chat.voiceTurn(text,'a',undefined,undefined,'call',history);
     }
     assert.equal(requests.length, 2);
-    assert.equal(requests[0][0].content.includes('支持只读查询'), enabled);
+    const facts=JSON.parse(requests[0][0].content.split('\n').at(-1)); assert.equal(facts.canRead,enabled); assert.equal(facts.canDelegate,enabled);
     assert.equal(requests[1][1].content, '早上好');
   }
 });
@@ -267,16 +268,16 @@ test('an invalid long spoken summary keeps the original chat result without reru
   const spoken = [], done = Promise.withResolvers();
   let runs = 0;
   const agent = {name:'cmb',reply:async(_,__,meta)=>{runs++;await meta.onAccepted();return raw;}};
-  const dialogue = {name:'llm',summarize:async text=>text===raw ? raw : '正在处理。'};
+  let summaries=0; const dialogue={name:'llm',summarize:async text=>{if(text===raw){summaries++;return raw;}return narrate(text);}};
   const chat = new ChatService(new AgentRegistry([{id:'a',dialogue,agent}]),
     {speak:async(id,text)=>spoken.push([id,text])},new TurnRouter({route:async()=>({target:'agent'})}));
   chat.attach({send:async text=>done.resolve(text)});
   await chat.voiceTurn('执行任务','a',undefined,undefined,'call');
   assert.equal(await done.promise,raw);
   assert.equal(runs,1);
-  assert.equal(spoken.length,1);
-  assert.equal(spoken[0][0],'call');
-  assert.ok(spoken[0][1].length < 80);
+  assert.equal(summaries,1);
+  assert.deepEqual(spoken,[]);
+
 });
 
 test('a prompt from a previous native turn does not acknowledge a queued voice write',async()=>{
@@ -302,4 +303,28 @@ test('live call without a provider acceptance event returns only its actual answ
   assert.equal(await chat.voiceTurn('查看项目','dev',undefined,undefined,'call-x'),'实际结果');
   assert.deepEqual(sent,['实际结果']);
   assert.deepEqual(spoken,[]);
+});
+
+test('without a model a failed call retains the task binding without invented speech or replay', async () => {
+  const failed = Promise.withResolvers(), finished = Promise.withResolvers();
+  const messages = [], errors = [];
+  let runs = 0, taskId;
+  const agent = {name:'cmb', async reply(_, files, meta) {
+    runs++;
+    await meta.onAccepted();
+    return failed.promise;
+  }};
+  const chat = new ChatService(new AgentRegistry([{id:'a', dialogue:{name:'unconfigured'}, agent}]),
+    {speak:async (...args)=>messages.push(args)}, router);
+  chat.status.on('unavailable', event=>errors.push(event));
+  chat.attach({beginVoiceTask:id=>{taskId=id;},finishVoiceTask:id=>finished.resolve(id),
+    send:async (...args)=>messages.push(args)});
+  assert.equal(await chat.voiceTurn('执行任务','a',undefined,undefined,'call-b'),'');
+  failed.reject(Error('private details'));
+  assert.ok(taskId);
+  assert.equal(await finished.promise,taskId);
+  assert.deepEqual(errors,[{kind:'execution_failed',origin:'a',
+    source:{target:'agent',memberId:'a',taskId,taskStatus:'failed'}}]);
+  assert.deepEqual(messages,[]);
+  assert.equal(runs,1);
 });

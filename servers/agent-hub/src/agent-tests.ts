@@ -1,3 +1,4 @@
+import copyText from './resources/agent-tests.json';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AgentControlClient, waitForReply, waitForSession, type AgentControl } from './agent-control.js';
@@ -48,7 +49,7 @@ export class AgentTestManager {
       report.status = 'passed';
     } catch (error: any) {
       report.status = error.code === 'NEEDS_USER_INPUT' || error.code === 'OUTCOME_UNKNOWN' ? 'attention' : error.code === 'UNSUPPORTED' ? 'unsupported' : 'failed';
-      report.error = error.message || '测试未完成';
+      report.error = error.message || copyText.incomplete;
       for (const step of report.steps) if (step.status === 'pending') step.status = 'skipped';
     } finally { report.finishedAt = Date.now(); this.active.delete(report.agentId); }
   }

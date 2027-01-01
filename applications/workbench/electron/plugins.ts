@@ -1,3 +1,4 @@
+import copyText from './resources/plugins.json';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,23 +39,14 @@ export function connectorState(repoRoot: string, agentId: string, connected: boo
     version: version ? String(version) : null,
     hostReady: installed,
     connected: installed && connected,
-    detail: installed ? '连接器已就绪' : '未检测到连接器'
+    detail: installed ? copyText.ready : copyText.missing
   };
 }
 
 /** 一套提示词，按宿主名称替换称呼；复制到 Agent 对话里即可。 */
 export function connectorPrompt(agentName: string): string {
-  return [
-    `请帮我给 ${agentName} 安装「统子哥连接器」，让本机 统子哥 能把手机消息转交给你。`,
-    '',
-    '要求：',
-    '1. 先读取 统子哥 提供的连接器目录（统子哥 → Agent 详情 → 连接器），确认安装说明和版本。',
-    '2. 按说明把连接器加入当前宿主的插件/MCP 列表，只授予消息收发所需的最小权限。',
-    '3. 安装完成后重启宿主，并在 统子哥 的 Agent 详情里确认状态变成「已连接」。',
-    '4. 不要修改工作目录之外的文件，不要替我登录账号或保存凭据。',
-    '',
-    '如果连接器目录不存在，请直接告诉我缺什么，不要编造安装步骤。'
-  ].join('\n');
+  const skill = path.resolve(__dirname, '../../../plugins/cmb-controller/install.md');
+  return fs.readFileSync(skill, 'utf8').trim().replace('{agent}', () => agentName);
 }
 
 export function pluginRoot(): string {

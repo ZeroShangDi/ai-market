@@ -364,3 +364,79 @@ test('after confirmed stop and failed original turn, resume sends only to the bo
       : {fingerprint:'one',complete:false,failed:stopped}};
   });
 });
+
+test('LLM origin is a per-message native header, including initial sends, tool follow-ups and voice continuation', async () => {
+  const { loadConversationPlugin } = await import('../dist/conversation-plugin.js');
+  const { questionPrompt } = (await import('../../../plugins/conversation-router/scope.cjs')).default;
+  const plugin = loadConversationPlugin();
+  const writes = [], trace = [];
+  let created = 0;
+  await fixture(async config => {
+    const agent = new ControllerDialogue(config);
+    const direct = {name:'llm', request:async rows => {
+      if (rows[0].content === questionPrompt)
+        return {content:JSON.stringify({waiting:rows[1].content === '请提供颜色？'})};
+      return {content:JSON.stringify({kind:'fact',answer:'蓝色'})};
+    }};
+    const delegate = (taskId, text, fromVoice, parentTask) => plugin.run({
+      agent, direct, mode:'auto',
+      turn:{taskId, text, fromVoice, attachments:[], trace:async (kind,value) => trace.push([kind,value])},
+      route:{target:'agent',reason:'fc-call',sessionMode:parentTask?'continue':'new',parentTask}
+    });
+    await delegate('first','按蓝色制作\n保留原格式',false);
+    await delegate('next','增加日期',true,'first');
+    await delegate('another','只读检查',true);
+    await plugin.run({agent,direct,mode:'agent',turn:{text:'直接输入',fromVoice:true,attachments:[]},
+      route:{target:'agent',reason:'agent'}});
+    assert.deepEqual(trace.filter(([kind])=>kind==='delegation').map(([,text])=>text),
+      ['按蓝色制作\n保留原格式','增加日期','只读检查']);
+    const supplement = writes[1][2].match(/^\[Workbench:LLM mid=([a-f0-9-]{36})\]\n蓝色$/);
+    assert.ok(supplement);
+    assert.equal(new Set(['first', 'next', 'another', supplement[1]]).size, 4);
+    assert.deepEqual(writes,[
+      ['create','s1','[Workbench:LLM mid=first]\n按蓝色制作\n保留原格式'],
+      ['send','s1',`[Workbench:LLM mid=${supplement[1]}]\n蓝色`],
+      ['send','s1','[Workbench:LLM:Voice mid=next]\n增加日期'],
+      ['create','s2','[Workbench:LLM:Voice mid=another]\n只读检查'],
+      ['send','s2','[Workbench:LLM:Voice mid=another]\n只读检查'],
+      ['create','s3','直接输入'],
+      ['send','s3','直接输入']
+    ]);
+  }, req => {
+    if (req.action === 'session.create') {
+      const id='s'+ ++created;
+      writes.push(['create',id,req.body.firstMessage]);
+      return {id, initialMessageSent:created===1};
+    }
+    if (req.action === 'session.prepare') return {prepared:true};
+    if (req.action === 'session.send') {
+      writes.push(['send',req.sessionId,req.body.text]);
+      return {status:'ok'};
+    }
+    return {messages:[],waitingForInput:false,answer:{text:writes.length===1?'请提供颜色？':'完成',fingerprint:String(writes.length),complete:true,failed:false}};
+  });
+});
+
+test('native window titles share daily numbering across agents, groups and restarts',async()=>{
+  const titles=[];
+  await fixture(async config=>{
+    const send=(provider,id,group,parent)=>new ControllerDialogue({...config,provider,
+      sessionFile:path.join(config.workspace,provider+'.json')}).reply('body',[],{
+      task:{id,sessionMode:parent?'continue':'new',parent},sessionSubject:id,taskGroup:group});
+    await send('one','alpha');
+    await send('one','beta','g1');
+    await send('two','gamma','g1');
+    await send('one','delta','g2');
+    await send('one','again',undefined,'alpha');
+    await send('two','more','g1');
+    assert.deepEqual(titles,['S1 · alpha','T1 · S2 · beta','T1 · S3 · gamma','T2 · S4 · delta','T1 · S5 · more']);
+    const {sessionTitle}=await import('../dist/session-title.js');
+    const tomorrow=new Date(); tomorrow.setDate(tomorrow.getDate()+1);
+    assert.equal(sessionTitle('next','g',config.workspace,tomorrow),'T1 · S1 · next');
+  },req=>{
+    if(req.action==='session.create'){titles.push(req.body.title);return {id:'s'+titles.length};}
+    if(req.action==='session.prepare')return {prepared:true};
+    if(req.action==='session.send')return {status:'ok'};
+    return {messages:[],waitingForInput:false,answer:{text:'ok',fingerprint:crypto.randomUUID(),complete:true,failed:false}};
+  });
+});

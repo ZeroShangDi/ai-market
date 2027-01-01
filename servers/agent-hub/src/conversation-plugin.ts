@@ -12,7 +12,7 @@ interface ConversationPlugin {
     | { error: 'INVALID_MENTIONS' | 'MENTION_REQUIRED' | 'MULTIPLE_MENTIONS' | 'UNKNOWN_MEMBER' };
   hasLlmConfiguration(model: { url?: string; model?: string; key?: string; hasKey?: boolean }): boolean;
   normalizeMode(mode: unknown, hasLlm: boolean): ConversationMode;
-  promptSpeech(prompt: import('./agent-control.js').AgentPrompt): string;
+  describeEvent(model: DialogueBackend, event: Record<string, unknown>, voice?: boolean, signal?: AbortSignal): Promise<string>;
   directPrompt: string;
   voicePrompt: string;
   intentPrompt: string;
@@ -31,6 +31,7 @@ interface ConversationPlugin {
     agent: DialogueBackend | null;
     onText?: (text: string) => Promise<void>;
     signal?: AbortSignal;
+    onNoticeUnavailable?: () => void;
     onDispatched?: () => (() => Promise<boolean>) | void;
     onAccepted?: () => Promise<void>;
     onPrompt?: HandleAgentPrompt;

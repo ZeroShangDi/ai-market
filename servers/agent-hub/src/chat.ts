@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+import copyText from './resources/chat.json';
 import { ModelRequestError } from './llm.js';
 import { ContextSession } from './context-session.js';
 import { randomUUID } from 'node:crypto';
@@ -21,7 +23,13 @@ interface ActivityLease {
 }
 
 /** Chat envelope adapter. Media is downloaded and forwarded to the dialogue backend. */
+type StatusSnapshot = {tasks?: Array<{title:string; status:string}>; status?:string; archived?:boolean};
+
 export class ChatService {
+  readonly status = new EventEmitter<{ unavailable: [event: {
+    kind: string; origin?: string; source?: ReplySource; status?: number; agentAvailable?: boolean;
+    snapshot?: StatusSnapshot;
+  }] }>();
   // One paired user's automatic conversations. Keep only bounded, completed exchanges in memory.
   private readonly recent: Array<CallHistory[number] & { at: number; id?: string }> = [];
 
@@ -37,7 +45,7 @@ export class ChatService {
     const describe = (m: IncomingMessage) => ({
         id:m.id, text: m.text, at: m.at, window: m.agent, role: m.direction === 'in' ? 'user' as const : 'assistant' as const,
         content: JSON.stringify({ at: m.at, window: m.agent, media: m.media, mentions: m.mentions,
-          sender: m.direction === 'in' ? '用户' : m.source?.memberId || (m.source?.target === 'agent' ? m.agent : '总控'),
+          sender: m.direction === 'in' ? 'user' : m.source?.memberId || (m.source?.target === 'agent' ? m.agent : 'coordinator'),
           reason: m.source?.reason, task: m.source?.taskId, status: m.source?.taskStatus, text: m.text })
       });
     const records = prior?.map(describe);
@@ -73,8 +81,8 @@ export class ChatService {
     for (const { id } of this.agents.list()) {
       for (const [origin, tasks] of this.ledgers.get(this.agents.get(id)) || []) {
         for (const [key, value] of tasks) {
-          const task = value as { assignment?:string; title: string; status: string; finished?: boolean; result?: string };
-          index.push({ id: key, agentId: id, origin, assignment:task.assignment, title: task.title, status: task.status, finished: task.finished, result: task.result });
+          const task = value as { root?:string; groupId?:string; assignment?:string; title: string; status: string; finished?: boolean; result?: string };
+          index.push({ id: key, agentId: id, origin, root:task.root, groupId:task.groupId, assignment:task.assignment, title: task.title, status: task.status, finished: task.finished, result: task.result });
         }
       }
     }
@@ -151,6 +159,25 @@ export class ChatService {
 
   stop(): void { this.lifetime.abort(); }
 
+  async describeEvent(kind: string, agent?: string, voice = false, facts: Record<string, unknown> = {}) {
+    if (agent && !['@coordinator','@workgroup'].includes(agent) && !this.agents.has(agent)) throw new Error('UNKNOWN_EVENT_BINDING');
+    const id = agent && this.agents.has(agent) ? agent :
+      this.agents.list().find(item => item.state === 'ready' && (this.agents.get(item.id).dialogue.request || this.agents.get(item.id).dialogue.summarize))?.id;
+    if (!id || this.mode === 'agent' || this.agents.get(id).dialogue.name==='unconfigured') throw new Error('NO_EVENT_MODEL');
+    return loadConversationPlugin().describeEvent(this.agents.get(id).dialogue, {kind,...facts}, voice, this.lifetime.signal);
+  }
+
+  private async reportEvent(kind: string, origin?: string, source?: ReplySource, facts: Record<string, unknown> = {}) {
+    let text: string;
+    try { text = await this.describeEvent(kind, origin, false, facts); }
+    catch {
+      this.status.emit('unavailable', {kind, origin, source, agentAvailable:typeof facts.agentAvailable === 'boolean' ? facts.agentAvailable : undefined});
+      console.warn('event_response_unavailable', kind);
+      return;
+    }
+    await this.reply(text, source, origin);
+  }
+
   async routeText(text: string) {
     const turn = { kind: 'text' as TurnKind, text, fromVoice: false, attachments: [] };
     const entry = this.agents.get();
@@ -159,7 +186,7 @@ export class ChatService {
 
   private checkTarget(entry: AgentEntry) {
     if (this.agents.get(entry.id) !== entry || (entry.state && entry.state !== 'ready')) {
-      throw new Error('当前 Agent 已变更或不可用，请重新选择');
+      throw new Error(copyText.changed);
     }
   }
 
@@ -168,10 +195,10 @@ export class ChatService {
     lifetime: AbortSignal, onAccepted?: () => Promise<void>) {
     const attempts = new Map<string, number>();
     return async (agentId: string, prompt: string, inputs: Array<{agentId: string; text: string}>,
-      session: { sessionMode: 'new' | 'continue'; parentTask?: string; title?: string; criteria?: string }) => {
+      session: { groupId?: string; sessionMode: 'new' | 'continue'; parentTask?: string; title?: string; criteria?: string }) => {
       lifetime.throwIfAborted();
       const target = candidates.get(agentId);
-      if (!target?.agent) throw new Error('成员不可用');
+      if (!target?.agent) throw new Error(copyText.unavailable);
       this.checkTarget(target);
       const plugin = loadConversationPlugin();
       const attempt = (attempts.get(agentId) || 0) + 1;
@@ -187,9 +214,8 @@ export class ChatService {
       try {
         const result = await plugin.run({
           turn: { ...child, text: prompt, fromVoice, attachments, availableFiles: raw=>collectOutputs(target.workspace,raw,started).map(file=>file.name), collectOutputs: raw => { evidence = raw; } },
-          route: { ...session, target:'agent', reply:'text', reason:'fc-call', needsSearch:false, needsTask:true,
-            delegation: { prompt, context: context.map(item =>
-              (candidates.get(item.agentId)?.name || item.agentId) + ' 的反馈：' + item.text).join('\n') } },
+          route: { ...session, groupId:session.groupId || parentId, target:'agent', reply:'text', reason:'fc-call', needsSearch:false, needsTask:true,
+            delegation: { prompt, context: context.length ? JSON.stringify({inputs:context}) : undefined } },
           direct:model.dialogue, agent:target.agent, mode:this.mode, signal, onAccepted,
           onDispatched: () => {
             this.active.set(taskId, {origin, entry:target, signal});
@@ -208,7 +234,7 @@ export class ChatService {
         // Downstream verification and review require the original deliverable.
         return { ...result, taskId, deliveredFiles, text: evidence || result.text };
       } catch (error) {
-        if (this.link) await this.reply('该步骤未取得可核实结果。', {...source,reason:'plan-step',taskStatus:'failed'}, origin);
+        if (this.link) await this.reportEvent('step_unverified', origin, {...source,reason:'plan-step',taskStatus:'failed'}, {member:target.name});
         throw error;
       } finally { this.active.delete(taskId); }
     };
@@ -218,7 +244,7 @@ export class ChatService {
     const coordinator = agentId === '@coordinator';
     const candidates = new Map(this.agents.list().map(item=>[item.id,this.agents.get(item.id)]));
     const model = coordinator ? [...candidates.values()].find(item=>item.dialogue.request) : this.agents.get(agentId);
-    if (!model || (coordinator && this.mode === 'agent')) throw new Error('总控需要可用的对话模型');
+    if (!model || (coordinator && this.mode === 'agent')) throw new Error(copyText.modelRequired);
     let entry = model;
     const origin = coordinator ? '@coordinator' : entry.id;
     const shared = { ...this.context(entry,origin), ...await this.transcript(undefined, undefined, callId, origin), coordinator,
@@ -226,9 +252,9 @@ export class ChatService {
       index: coordinator ? this.taskIndex() : undefined,
       refreshIndex: coordinator ? () => this.taskIndex() : undefined };
     if (callId) await this.link?.recordSpeech?.(shared.taskId, origin, text, callId, 'in');
-    const turn = { kind: 'voice' as TurnKind, text, fromVoice: true, attachments: [], ...shared,
-      dispatchStep: coordinator ? this.stepDispatcher(candidates, model, origin, shared.taskId, text, [], true,
-        this.lifetime.signal) : undefined,
+    const turn = { kind: 'voice' as TurnKind, liveCall:true, text, fromVoice: true, attachments: [], ...shared,
+      dispatchStep: this.stepDispatcher(coordinator ? candidates : new Map([[entry.id,entry]]), model, origin, shared.taskId, text, [], true,
+        this.lifetime.signal),
       // In auto mode the Hub owns the segment. A client replay has no timestamps
       // and could otherwise reintroduce expired turns or bypass the size limit.
       history: this.mode === 'auto' && entry.dialogue.request ? shared.history : callId ? history : [] };
@@ -249,12 +275,12 @@ export class ChatService {
     signal?.throwIfAborted();
     if (coordinator && route?.agentId) {
       const target = candidates.get(route.agentId);
-      if (!target?.agent) throw new Error('成员不可用');
+      if (!target?.agent) throw new Error(copyText.unavailable);
       this.checkTarget(target);
       entry = target;
       const scope = shared.index?.find(task=>task.id===route.taskId && task.agentId===entry.id)?.origin || origin;
       turn.tasks = this.context(entry,scope,turn.taskId).tasks;
-    } else if (coordinator && route?.target === 'agent' && route.reason !== 'fc-plan') throw new Error('总控尚未指定执行成员');
+    } else if (coordinator && route?.target === 'agent' && route.reason !== 'fc-plan') throw new Error(copyText.noTarget);
     if (route?.report || (route && route.target !== 'direct' && !coordinator)) this.checkTarget(entry);
     if (route?.target === 'agent' && route.reason !== 'fc-stop' && this.link && (entry.agent || route.reason === 'fc-plan') && typeof callId === 'string' && callId) {
       const plugin = loadConversationPlugin();
@@ -266,7 +292,8 @@ export class ChatService {
       const link = this.link;
       let acknowledged = false;
       let acknowledge!: (value: string) => void;
-      const receipt = new Promise<string>(resolve => { acknowledge = resolve; });
+      let rejectReceipt!: (reason: unknown) => void;
+      const receipt = new Promise<string>((resolve,reject) => { acknowledge = resolve; rejectReceipt = reject; });
       const executionSignal = AbortSignal.any([this.lifetime.signal]);
       const record = async (suffix: string, value: string) => {
         try { await link.recordSpeech?.(turn.taskId + suffix, origin, value, callId, 'out'); }
@@ -279,23 +306,41 @@ export class ChatService {
         acknowledge(cleanForSpeech(value));
       };
       link.beginVoiceTask?.(turn.taskId, origin);
-      turn.dispatchStep = coordinator ? this.stepDispatcher(candidates, model, origin, shared.taskId, text, [], true,
-        this.lifetime.signal, async () => {
-          await accept('执行成员已接收任务。');
-        }) : undefined;
+      let accepting: Promise<void> | undefined;
+      turn.dispatchStep = this.stepDispatcher(coordinator ? candidates : new Map([[entry.id,entry]]), model, origin, shared.taskId, text, [], true,
+        this.lifetime.signal, () => accepting ??= (async () => {
+          if (!acknowledged && this.mode !== 'agent') {
+            try { await accept(await plugin.describeEvent(model.dialogue, {kind:'accepted',task:text.slice(0,800)}, true, executionSignal)); }
+            catch { if (!acknowledged) { acknowledged = true; acknowledge(''); } }
+          }
+        })());
       const work = plugin.run({
         liveCall: true,
         turn, route, mode: this.mode, direct: model.dialogue, agent: entry.agent,
         signal: executionSignal,
+        onNoticeUnavailable: () => {
+          if (!acknowledged) { acknowledged = true; acknowledge(''); }
+        },
         onDispatched: () => {
+          if (!acknowledged && (this.mode==='agent' || model.dialogue.name==='unconfigured')) {
+            acknowledged = true;
+            acknowledge('');
+          }
+          link.recordDispatch?.(turn.taskId,{taskId:turn.taskId,memberId:entry.id});
           this.active.set(turn.taskId, {origin, entry, signal:executionSignal});
           return () => this.stopTurn(origin, turn.taskId, entry.id);
         },
-        notify: accept,
+        notify: async (value,reason) => {
+          if (!acknowledged) await accept(value);
+          else if (reason==='acknowledgement') await speak(value,turn.taskId+':accepted');
+        },
         onPrompt: (prompt, cancel) => {
           const id = randomUUID();
-          void speak(plugin.promptSpeech(prompt), id);
+          let active = true;
+          if (this.mode !== 'agent') void plugin.describeEvent(model.dialogue, {kind:'pending',type:prompt.kind, question:prompt.kind === 'question' ? prompt.questions[0]?.question : undefined}, true, cancel)
+            .then(value => active && !cancel?.aborted ? speak(value,id) : undefined).catch(()=>{});
           return link.requestPrompt(origin, prompt, cancel).finally(() => {
+            active = false;
             void this.transcriber?.withdraw?.(callId, id).catch(() => {});
           });
         }
@@ -304,22 +349,31 @@ export class ChatService {
         // Older providers may only return a final result. Resolve the call once, without a phantom receipt.
         this.active.delete(turn.taskId);
         await record(':result', value);
-        if (!acknowledged) acknowledge(cleanForSpeech(speech));
-        await Promise.all([acknowledged && speak(speech, turn.taskId + ':result', value.slice(0,1500)), this.reply(value, {
+        if (!acknowledged) {
+          if (speech) acknowledge(cleanForSpeech(speech));
+          else rejectReceipt(new Error('VOICE_SUMMARY_UNAVAILABLE'));
+        }
+        await Promise.all([acknowledged && speech && speak(speech, turn.taskId + ':result', value.slice(0,1500)), this.reply(value, {
           ...(route.reason === 'fc-plan' ? {target:'direct' as const,backend:model.dialogue.name}
             : {target:'agent' as const, memberId:entry.id, backend:entry.agent!.name}), reason: route.reason,
           taskId: turn.taskId, taskStatus: status
         }, origin)]);
       };
-      void work.then(result => { return deliver(result.text, result.uncertain ? 'interrupted' : result.failed ? 'failed' : result.waiting ? 'waiting' : 'completed', result.speech); }, error => {
-        if (this.lifetime.signal.aborted) {
-          acknowledge('处理已中断，结果待核实。');
-          throw error;
-        }
-        if (error?.code === 'OUTCOME_UNKNOWN') return deliver('执行结果待核实，请先查看原会话，避免重复提交。', 'interrupted');
-        const detail = error instanceof AgentControlError ? error.message.slice(0, 160) : '请查看桌面会话。';
-        const value = '这次任务没能正常返回结果。' + detail;
-        return deliver(value, 'failed');
+      void work.then(result => { return deliver(result.text, result.uncertain ? 'interrupted' : result.failed ? 'failed' : result.waiting ? 'waiting' : 'completed', result.speech); }, async error => {
+        if (this.lifetime.signal.aborted) { rejectReceipt(error); return; }
+        const uncertain = error?.code === 'OUTCOME_UNKNOWN';
+        const kind = uncertain ? 'outcome_unknown' : 'execution_failed';
+        const unavailable = (failure:unknown) => {
+          this.status.emit('unavailable',{kind,origin,source:{target:'agent',memberId:entry.id,
+            taskId:turn.taskId,taskStatus:uncertain ? 'interrupted' : 'failed'}});
+          rejectReceipt(failure);
+        };
+        if (this.mode==='agent' || model.dialogue.name==='unconfigured') return unavailable(error);
+        try {
+          const text = await plugin.describeEvent(model.dialogue,
+            {kind}, true, executionSignal);
+          await deliver(text, uncertain ? 'interrupted' : 'failed');
+        } catch (failure) { unavailable(failure); }
       }).finally(() => { this.active.delete(turn.taskId); link.finishVoiceTask?.(turn.taskId); }).catch(() => console.warn('task_delivery_failed'));
       return receipt;
     }
@@ -379,7 +433,7 @@ export class ChatService {
       (!message.mentions.length || (message.mentions.length === 1 && message.mentions[0] === '@coordinator'));
     let selected = message.agent;
     if (broadcast && (!message.recipients?.length || this.mode === 'llm')) {
-      await this.reply(this.mode === 'llm' ? '仅 LLM 模式不能向全体成员派发任务。' : '当前没有可用的工作群成员。', undefined, message.agent);
+      await this.reportEvent(this.mode === 'llm' ? 'llm_only' : 'no_members', message.agent);
       return;
     }
     if ((group || coordinator) && !broadcast) {
@@ -387,21 +441,20 @@ export class ChatService {
       if (coordinator) {
         selected = this.agents.list().find(row => this.agents.get(row.id).dialogue.request)?.id;
         if (!selected || this.mode === 'agent') {
-          const reason = !selected ? '未配置可用的总控模型' : '仅 Agent 模式需要直接 @ 成员';
-          await this.reply(reason + '，请配置模型并切换到智能总控。', undefined, message.agent);
+          await this.reportEvent(!selected ? 'no_model' : 'agent_mode', message.agent);
           return;
         }
       } else {
         const choice = loadConversationPlugin().resolveGroupMention(message.mentions, members);
         if ('error' in choice) {
-          await this.reply('请重新选择一位在线成员。', undefined, message.agent);
+          await this.reportEvent('selectMember',message.agent);
           return;
         }
         selected = choice.agentId;
       }
     }
     if (!broadcast && selected && !this.agents.has(selected)) {
-      await this.reply('此 Agent 已停用，请刷新好友列表。', undefined, message.agent);
+      await this.reportEvent('disabled',message.agent);
       return;
     }
     const recipients = broadcast ? [...new Set(message.recipients)] : [selected];
@@ -415,20 +468,20 @@ export class ChatService {
           attachments.push({ buffer: file.buffer, name: item.name, mime: item.mime || file.mime });
         }
       } catch (error) {
-        await this.reply(`附件下载失败：${(error as Error).message.slice(0, 100)}`, undefined, message.agent);
+        await this.reportEvent('download_failed',message.agent);
         return;
       }
     }
     let media;
     try { media = await prepareMedia(type, text, attachments, this.transcriber); }
     catch (error) {
-      await this.reply((error as Error).message, undefined, message.agent);
+      await this.reportEvent('media_unavailable',message.agent);
       return;
     }
     if (type === 'audio' && media.text && this.link?.recordSpeech) {
       try { await this.link.recordSpeech(message.id, message.agent || this.agents.get().id, media.text); }
       catch {
-        await this.reply('语音转写未能保存，本次未派发。', undefined, message.agent);
+        await this.reportEvent('transcriptFailed',message.agent);
         return;
       }
     }
@@ -442,7 +495,7 @@ export class ChatService {
       try {
         const available = recipients.filter((id): id is string => !!id && this.agents.has(id));
         const model = available.find(id => this.agents.get(id).dialogue.request) ?? available[0];
-        if (!model) throw new Error('群成员已不可用');
+        if (!model) throw new Error(copyText.memberUnavailable);
         broadcastIntent = await loadConversationPlugin().planBroadcast(
           {text:media.text, history:current.history, query:message.query},
           this.agents.get(model).dialogue, this.mode, this.turns.get(message.id)!.signal);
@@ -452,7 +505,7 @@ export class ChatService {
           return;
         }
       } catch (error) {
-        await this.reply('未派发。' + (error as Error).message.slice(0,120),undefined,message.agent);
+        await this.reportEvent('broadcast_not_sent',message.agent);
         return;
       }
     }
@@ -469,7 +522,7 @@ export class ChatService {
       const executionSignal = AbortSignal.any([this.turns.get(message.id)!.signal]);
       const taskId = broadcast ? message.id + ':' + id : message.id;
       if (broadcast && (!id || !this.agents.list().some(row => row.id === id && row.state === 'ready'))) {
-        await this.reply('该成员已离线，未派发。', { memberId: id, target: 'agent', ...(message.query || broadcastIntent?.target === 'read' ? { reason:'member-unavailable' } : { taskId, taskStatus:'failed' as const }) }, message.agent);
+        await this.reportEvent('member_offline',message.agent, { memberId: id, target: 'agent', ...(message.query || broadcastIntent?.target === 'read' ? { reason:'member-unavailable' } : { taskId, taskStatus:'failed' as const }) }, {member:id});
         return;
       }
       let entry = this.agents.get(id);
@@ -481,8 +534,8 @@ export class ChatService {
         ...this.context(entry, origin, taskId), ...transcript,
         coordinator, broadcast, broadcastIntent, index, query:message.query, queryTask:message.queryTask,
         refreshIndex: coordinator ? () => this.taskIndex() : undefined,
-        dispatchStep: coordinator ? this.stepDispatcher(candidates, entry, origin, taskId,
-          media.text, attachments, type === 'audio', this.turns.get(message.id)!.signal, onAccepted) : undefined,
+        dispatchStep: this.stepDispatcher(coordinator ? candidates : new Map([[entry.id,entry]]), entry, origin, taskId,
+          media.text, attachments, type === 'audio', this.turns.get(message.id)!.signal, onAccepted),
         directory: coordinator ? [...candidates.values()].map(item => this.environment(item)) : undefined,
         kind: (type === 'audio' ? 'voice' : type) as TurnKind,
         text: media.text,
@@ -497,7 +550,7 @@ export class ChatService {
           turn: { ...turn, attachments, availableFiles: (raw:string)=>collectOutputs(entry.workspace,raw,received).map(file=>file.name), collectOutputs: (raw:string) => { outputEvidence = raw; } }, checkTarget: () => this.checkTarget(entry), mode: this.mode,
           selectAgent: (agentId, key) => {
             const target = candidates.get(agentId);
-            if (!coordinator || !target?.agent) throw new Error('当前成员无法接收任务');
+            if (!coordinator || !target?.agent) throw new Error(copyText.cannotReceive);
             this.checkTarget(target);
             entry = target;
             member.memberId = agentId;
@@ -507,6 +560,7 @@ export class ChatService {
           },
           direct: entry.dialogue, agent: coordinator ? null : entry.agent, onAccepted,
           onDispatched: () => {
+            handedOff = true;
             this.active.set(taskId, {origin, entry, signal:executionSignal});
             this.link?.recordDispatch?.(message.id, {taskId, ...member});
             this.link?.releaseSlot?.(message.id);
@@ -515,13 +569,12 @@ export class ChatService {
           signal: executionSignal,
           onPrompt: this.link ? ((prompt, cancel) => this.link!.requestPrompt(origin, group ? { ...prompt, title: entry.name + ' · ' + prompt.title } : prompt, cancel)) : undefined,
           notify: (text,reason='acknowledgement') => {
-            handedOff = true;
             return this.reply(text, { ...member, target: 'agent', backend: 'router', reason,
               taskId, taskStatus: 'processing' }, origin);
           }
         });
         this.remember(entry, turn.text, result.text, message.id);
-        const source: ReplySource = { ...(result.target === 'agent' ? member : {}), target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
+        const source: ReplySource = { ...(result.target === 'agent' || route?.target === 'read' ? member : {}), target: result.target, backend: result.backend, ...(route?.reason ? { reason: route.reason } : {}) };
         if ((broadcast && route?.target === 'agent') || handedOff || route?.reason === 'fc-call' || route?.reason === 'fc-plan') Object.assign(source, { taskId, taskStatus: result.uncertain ? 'interrupted' : result.failed ? 'failed' : result.waiting ? 'waiting' : 'completed' });
         if (route?.reply === 'voice') await this.replyWithVoice(result.text, source, origin);
         else await this.reply(result.text, source, origin);
@@ -529,7 +582,6 @@ export class ChatService {
           await this.deliverOutputs(entry, outputEvidence, started, source, origin);
       } catch (error) {
         this.lifetime.signal.throwIfAborted();
-        const detail = error instanceof Error ? error.message.slice(0, 120) : '';
         console.warn('chat_turn_failed', {
           category: error instanceof ModelRequestError ? 'model' : error instanceof AgentControlError ? 'agent'
             : (error as {code?:string}).code === 'INVALID_TOOL_ARGUMENTS' ? 'routing' : 'processing',
@@ -537,22 +589,23 @@ export class ChatService {
           accepted: handedOff
         });
         const tracked = turn.tasks.has(taskId);
-        if (!tracked && (error as {code?:string}).code === 'INVALID_TOOL_ARGUMENTS') {
-          const notice = '本轮委派参数校验未通过，没有发送给 Agent。';
-          this.remember(entry, turn.text, notice, message.id);
-          await this.reply(notice, broadcast ? { ...member, target: 'agent', taskId, taskStatus: 'failed' } : undefined, origin);
+        const code = (error as {code?:string}).code;
+        const uncertain = code === 'OUTCOME_UNKNOWN' || handedOff;
+        const kind = uncertain ? 'outcome_unknown' : code === 'INVALID_TOOL_ARGUMENTS' ? 'invalid_tool_arguments'
+          : code === 'NEEDS_USER_INPUT' ? 'pending' : 'not_dispatched';
+        if (error instanceof ModelRequestError) {
+          this.status.emit('unavailable',{kind:'model_failed',origin,status:error.status});
           return;
         }
-        const notice = (error instanceof AgentControlError && error.code === 'NEEDS_USER_INPUT') || (error as {code?:string}).code === 'ROUTE_UNAVAILABLE' ? detail
-          : tracked || handedOff || (error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN')
-            ? '暂时无法确认执行结果，请先查看原任务，避免重复提交。'
-            : error instanceof ModelRequestError && error.status === 402
-              ? '模型服务要求付费，请检查模型账户的余额或额度。'
-              : error instanceof ModelRequestError ? error.message
-              : coordinator ? '这次没能处理你的消息，请稍后再试。'
-              : '这次没能接通，请稍后再试。';
-        await this.reply(notice,
-          broadcast || (member.memberId && coordinator) || handedOff || tracked ? { ...member, target: 'agent', taskId, taskStatus: error instanceof AgentControlError && error.code === 'OUTCOME_UNKNOWN' ? 'interrupted' : 'failed' } : undefined, origin);
+        if (code === 'ROUTE_UNAVAILABLE' && error instanceof Error &&
+            ['NO_PROGRESS_RESPONSE','NO_EVENT_MODEL','NO_EVENT_RESPONSE','REPORT_UNAVAILABLE'].includes(error.message)) {
+          this.status.emit('unavailable',{kind:error.message,origin,...('snapshot' in error ? {snapshot:error.snapshot as StatusSnapshot} : {})});
+          return;
+        }
+        await this.reportEvent(kind, origin,
+          broadcast || (member.memberId && coordinator) || handedOff || tracked
+            ? { ...member, target:'agent', taskId, taskStatus:uncertain ? 'interrupted':'failed' } : undefined,
+          {reason:(error as {planReason?:string}).planReason,accepted:handedOff,mode:this.mode,agentAvailable:!!entry.agent});
       } finally {
         this.active.delete(taskId);
       }
@@ -573,19 +626,19 @@ export class ChatService {
         await link.send('', [attachment.id], source, origin);
         delivered.push(output.name);
       } catch {
-        await this.reply('有附件未能送达，请在原会话查看。', { ...source, reason: 'attachment-error' }, origin);
+        await this.reportEvent('attachment_failed', origin, { ...source, reason: 'attachment-error' });
       }
     }
     return delivered;
   }
 
   private async reply(text: string, source?: ReplySource, agent?: string): Promise<void> {
-    if (!this.link) throw new Error('agent-link is not attached');
+    if (!this.link) throw new Error(copyText.linkMissing);
     await this.link.send(loadConversationPlugin().excerpt(text, 4000), [], source, agent);
   }
 
   private async replyWithVoice(text: string, source?: ReplySource, agent?: string): Promise<void> {
-    if (!this.link) throw new Error('agent-link is not attached');
+    if (!this.link) throw new Error(copyText.linkMissing);
     if (!this.transcriber) {
       await this.reply(text, source, agent);
       return;

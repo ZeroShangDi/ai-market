@@ -1,0 +1,258 @@
+{
+  "call_agent": {
+    "type": "function",
+    "function": {
+      "name": "call_agent",
+      "description": "单人执行，无独立复核。需要独立验收时用 plan_work。系统自动填入原文 message，建议省略；如传入须逐字相同。短确认需用 prompt 写清已确认的任务。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "请省略。任务改写只填 prompt，前文只填 context。"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "直接发给成员的自然语言消息，保留目标和限制。原话已明确时省略，禁止添加授权",
+            "maxLength": 800
+          },
+          "context": {
+            "type": "string",
+            "description": "仅补充理解本次指代所需的上文，勿传无关信息、凭据或其他任务指令",
+            "maxLength": 1600
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  "broadcast": {
+    "type": "function",
+    "function": {
+      "name": "call_agent",
+      "description": "向已绑定成员发送用户原文",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "query_agent": {
+    "type": "function",
+    "function": {
+      "name": "query_agent",
+      "description": "只读一个明确任务的进度 status 或历史 history。跨任务和并行工作的进度用 inspect_work。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "enum": [
+              "status",
+              "history"
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "stop_task": {
+    "type": "function",
+    "function": {
+      "name": "stop_task",
+      "description": "仅当用户明确要求停止指定运行任务时调用，不能代替审批或用于查询。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "read_chat": {
+    "type": "function",
+    "function": {
+      "name": "read_chat",
+      "description": "仅在用户要回查聊天事实且现有上下文不足时使用。承接上文安排执行时应用 call_agent。只读工作台各窗口保留的聊天记录，按原文关键词查找最近十条，可限定窗口 ID。附同窗口紧邻的后续消息。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "keyword": {
+            "type": "string"
+          },
+          "window": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "keyword"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "inspect_work": {
+    "type": "function",
+    "function": {
+      "name": "inspect_work",
+      "description": "查询一项或多项工作进度，包括同一个成员的并行任务。只读当前范围的在线成员、工作人数、任务数及近期任务摘要。按成员或任务编号筛选，不启动任务。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  "select_session": {
+    "type": "function",
+    "function": {
+      "name": "select_session",
+      "description": "为已指定的成员选择执行窗口。不确定时不调用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionMode": {
+            "type": "string",
+            "description": "独立工作新开窗口。后续补充、修改、追问复用同一任务窗口。",
+            "enum": [
+              "new",
+              "continue"
+            ]
+          },
+          "continueTask": {
+            "type": "string",
+            "description": "continue 时填写同一成员的已有任务 ID，new 时省略。"
+          }
+        },
+        "required": [
+          "sessionMode"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "plan_work": {
+    "type": "function",
+    "function": {
+      "name": "plan_work",
+      "description": "按用户分工派发多人任务，每项填写 title 和 criteria。独立步骤并行，依赖步骤用 after 引用前面的成员 ID。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "deliveryOwner": {
+            "type": "string",
+            "description": "仅共同验收同一已有项目且授权修复时填写。负责实测并在同一窗口接收返工的成员，必须在 steps 中且不设 after，独立核对者也不设 after。依赖步骤仅在验收通过后执行。"
+          },
+          "outline": {
+            "type": "string",
+            "description": "直接说谁做什么。用户已分好工时只补充确实影响进度的依赖，没有新信息就省略。",
+            "maxLength": 160
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "agentId",
+                "prompt",
+                "sessionMode"
+              ],
+              "properties": {
+                "agentId": {
+                  "type": "string"
+                },
+                "prompt": {
+                  "type": "string",
+                  "maxLength": 800
+                },
+                "after": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "steps"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "assignment": {
+    "clarification": {
+      "type": "string",
+      "description": "逐字摘录用户本轮关于该成员向谁提问的原话。保留你、我等代词，不解释，不改写，无则省略。",
+      "maxLength": 160
+    },
+    "title": {
+      "type": "string",
+      "description": "用户可见的具体任务名，尽量十字内，不带成员名或路径",
+      "maxLength": 32
+    },
+    "criteria": {
+      "type": "string",
+      "description": "需跟进时填写该成员的最终交付条件，包含需要核对的具体内容",
+      "maxLength": 500
+    }
+  },
+  "optional": {
+    "agentId": {
+      "type": "string",
+      "description": "当前授权目录中的成员 ID"
+    },
+    "taskId": {
+      "type": "string",
+      "description": "具体任务编号，无法区分时先澄清"
+    },
+    "acknowledgement": {
+      "type": "string",
+      "description": "请写一句给用户的简短受理反馈，点明所安排的事项。系统仅在成员确认接收后展示。不要包含敏感内容、结果、时限或审批承诺。",
+      "maxLength": 80
+    }
+  },
+  "selected": {
+    "description": "你已选好执行者，系统自动打开对应会话。只写发进这个会话的工作消息，成员直接在这里回复用户。",
+    "prompt": {
+      "type": "string",
+      "description": "以用户第一人称写给当前执行者。只写任务、必要数据、交付要求及限制。禁止写打开或继续会话、联系用户、安排成员。要问用户就说“在这里问我”。",
+      "maxLength": 800
+    }
+  },
+  "choice": {
+    "description": "只安排用户选定后的动作。prompt 写动作和限制，context 只放选中的原文。"
+  }
+}

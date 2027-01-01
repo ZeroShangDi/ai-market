@@ -1,3 +1,4 @@
+import copyText from './resources/index.json';
 import { LlmClient } from '../llm.js';
 import { LlmDialogue } from '../dialogue.js';
 import { loadConversationPlugin } from '../conversation-plugin.js';
@@ -40,6 +41,7 @@ export interface Turn {
   kind: TurnKind;
   text: string;
   fromVoice: boolean;
+  liveCall?: boolean;
   attachments: Array<{ name: string; mime: string; size?: number }>;
 }
 
@@ -56,6 +58,7 @@ export interface TextIntentRouter {
 }
 
 export interface RouteDecision extends TextIntent {
+  groupId?: string;
   agentId?: string;
   taskId?: string;
   sessionMode?: 'new' | 'continue';
@@ -165,7 +168,7 @@ export async function runMessage(router: TurnRouter | null, input: MessageInput)
     ?? (router ? await (router.forMessage || router.route).call(router, turn, mode, direct.name !== 'unconfigured') : null);
   input.signal?.throwIfAborted();
   if (route?.agentId) {
-    if (!turn.coordinator || !input.selectAgent) throw new Error('当前窗口不能更换执行成员');
+    if (!turn.coordinator || !input.selectAgent) throw new Error(copyText.restricted);
     const selected = input.selectAgent(route.agentId, route.taskId);
     input = { ...input, agent: selected.agent, turn: { ...turn, tasks: selected.tasks } };
   }

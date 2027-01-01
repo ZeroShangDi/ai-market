@@ -1,3 +1,5 @@
+import {sessionTitle} from './session-title.js';
+import copyText from './resources/dialogue.json';
 import type { LlmClient } from './llm.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import type { CmbAdapter } from './adapters/cmb.js';
@@ -14,6 +16,8 @@ export type CallHistory = Array<{role: 'user' | 'assistant'; content: string}>;
 export interface DialogueMeta {
   systemPrompt?: string;
   onQueued?: () => void;
+  sessionSubject?: string;
+  taskGroup?: string;
   task?: { id: string } & (
     | { sessionMode: 'new'; parent?: never }
     | { sessionMode: 'continue'; parent: string }
@@ -22,6 +26,8 @@ export interface DialogueMeta {
   onText?: (text: string) => Promise<void>;
   signal?: AbortSignal;
   fromVoice?: boolean;
+  /** Set by the router for this turn only. Never a permission or approval. */
+  delegatedBy?: 'llm';
   onAccepted?: () => Promise<void>;
   onPrompt?: HandleAgentPrompt;
   needsSearch?: boolean;
@@ -42,15 +48,14 @@ export interface DialogueBackend {
 export class EchoDialogue implements DialogueBackend {
   readonly name = 'echo';
   async reply(text: string, attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
-    if (meta.fromVoice) text = `[语音转写] ${text}`;
-    return attachments.length ? `收到 ${attachments.length} 个附件：${text.slice(0, 160)}` : `收到：${text.slice(0, 200)}`;
+    return text;
   }
 }
 
 /** No silent desktop fallback when the fast model is missing. */
 export class UnconfiguredDialogue implements DialogueBackend {
   readonly name = 'unconfigured';
-  async reply(): Promise<string> { throw new Error('请先在工作台设置中配置快速模型，普通对话不会自动转发给桌面 Agent'); }
+  async reply(): Promise<string> { throw new Error(copyText.noModel); }
 }
 
 export class LlmDialogue implements DialogueBackend {
@@ -80,7 +85,7 @@ export class CmbDialogue implements DialogueBackend {
   constructor(private readonly cmb: CmbAdapter) {}
 
   async reply(text: string, attachments: DialogueAttachment[] = [], meta: DialogueMeta = {}): Promise<string> {
-    this.sessionId ||= (await this.cmb.createSession({ title: '手机陪伴' })).id;
+    this.sessionId ||= (await this.cmb.createSession({ title: sessionTitle(meta.sessionSubject || text,meta.taskGroup) })).id;
     const ids: string[] = [];
     for (const attachment of attachments) {
       ids.push(await this.cmb.upload(this.sessionId, attachment.buffer, attachment.name, attachment.mime));

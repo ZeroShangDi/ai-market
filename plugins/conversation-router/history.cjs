@@ -1,7 +1,7 @@
 // The transport measures UTF-16 code units. Avoid splitting a surrogate pair at either edge.
 function excerpt(text, limit) {
   if (text.length <= limit) return text;
-  const marker = '\n…（中间内容已省略）…\n';
+  const marker = '\n…\n';
   const head = Math.floor((limit - marker.length) / 2);
   const tail = limit - marker.length - head;
   return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, '') + marker +
@@ -43,7 +43,7 @@ function searchHistory(records, keyword, window) {
     }
   }
   return [...selected].sort(([a],[b]) => a-b).map(([,value]) => value).join('\n') ||
-    '已保留的聊天记录中未找到匹配内容。';
+    '[]';
 }
 
 // Rebuild a read-only view. Never requeue a task or change the live execution ledger.
@@ -51,8 +51,8 @@ function historicalTasks(turn, live, directory) {
   const rows = turn.chatRecords || [];
   const inputs = new Map(rows.filter(row => row.direction === 'in').map(row => [row.id, row]));
   const receipts = new Map();
-  const statuses = { processing:'只有受理记录，当前进度未知', completed:'已返回结果',
-    interrupted:'结果待核实', failed:'未能完成', waiting:'当时等待补充' };
+  const statuses = { processing:'accepted', completed:'complete',
+    interrupted:'unknown', failed:'failed', waiting:'waiting' };
   for (const row of rows) {
     const source = row.source;
     if (row.direction !== 'out' || source?.target !== 'agent' || !source.taskId ||

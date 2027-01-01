@@ -1,3 +1,5 @@
+import copyText from './resources/dsh.json';
+import { formatText } from '../format-text.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -42,7 +44,7 @@ export class DshAdapter {
       }
       let prompt = text.trim();
       if (files.length) {
-        prompt += `\n\n用户附件（本地文件，可直接读取）：\n${files.map((file) => `- ${file}`).join('\n')}`;
+        prompt += '\n'+JSON.stringify({attachments:files});
       }
       const output = await new Promise<string>((resolve, reject) => {
         const child = spawn(this.bin, ['--profile', this.profile, 'headless', prompt], {
@@ -54,7 +56,7 @@ export class DshAdapter {
         let stderr = '';
         const timer = setTimeout(() => {
           child.kill('SIGTERM');
-          reject(new Error('DSH agent timed out'));
+          reject(new Error(copyText.timeout));
         }, this.timeoutMs);
         child.stdout?.on('data', (chunk: Buffer) => {
           stdout += chunk.toString('utf8');
@@ -72,7 +74,7 @@ export class DshAdapter {
           clearTimeout(timer);
           const answer = stdout.trim();
           if (code === 0 && answer) resolve(answer);
-          else reject(new Error(`DSH agent exited ${code}: ${(stderr || stdout).slice(-500)}`));
+          else reject(new Error(formatText(copyText.exited, code, (stderr || stdout).slice(-500))));
         });
       });
       return output;

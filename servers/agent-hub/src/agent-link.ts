@@ -1,3 +1,5 @@
+import { formatText } from './format-text.js';
+import copyText from './resources/agent-link.json';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AgentControlError, type AgentPrompt, type AgentPromptResponse } from './agent-control.js';
@@ -64,6 +66,7 @@ interface Checkpoint {
 }
 
 interface ClientOptions {
+  recoveryNotice?: (agent?: string) => Promise<string>;
   baseUrl: string;
   hostToken: string;
   cursorFile: string;
@@ -108,6 +111,9 @@ export class AgentLinkClient {
     if (!item || item.readOnly) return;
     const refs = item.executions ??= [];
     if (refs.some(row => row.taskId === ref.taskId && row.memberId === ref.memberId)) return;
+    // A voice checkpoint starts with a provisional parent. Replace it with
+    // actual accepted operations, never recover the synthetic parent as work.
+    if (item.voice && refs.length===1 && refs[0].taskId===id && !refs[0].memberId) refs.pop();
     refs.push(ref);
     // The adapter already accepted the work. A storage failure must never trigger a retry.
     try { this.saveCursor(); }
@@ -128,7 +134,9 @@ export class AgentLinkClient {
   }
   private readonly maxConcurrent: number;
 
+  private readonly recoveryNotice?: ClientOptions['recoveryNotice'];
   constructor(options: ClientOptions) {
+    this.recoveryNotice = options.recoveryNotice;
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
     this.hostToken = options.hostToken;
     this.cursorFile = options.cursorFile;
@@ -148,7 +156,7 @@ export class AgentLinkClient {
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
-        throw new Error('消息处理检查点无法读取，已停止接收以避免重复执行', {cause:error});
+        throw new Error(copyText.checkFailed, {cause:error});
     }
   }
 
@@ -255,7 +263,9 @@ export class AgentLinkClient {
       const unresolved: ExecutionRef[] = [];
       for (const ref of item.executions?.length ? item.executions : [{ taskId:item.id }]) {
         try {
-          await this.send('上次处理被中断，结果需要核对。不会自动重新执行，请查看原会话。', [],
+          const text = await this.recoveryNotice?.(item.agent);
+          if (!text?.trim()) { unresolved.push(ref); continue; }
+          await this.send(text, [],
             {target:'agent', reason:'restart-recovery', taskId:ref.taskId, memberId:ref.memberId, taskStatus:'interrupted'}, item.agent, signal);
         } catch {
           unresolved.push(ref);
@@ -273,7 +283,7 @@ export class AgentLinkClient {
         const response = await fetch(`${this.baseUrl}/api/host/inbox?after=${this.cursor}&timeout=20000`, {
           headers: { Authorization: `Bearer ${this.hostToken}` }, signal
         });
-        if (!response.ok) throw new Error(`inbox ${response.status}`);
+        if (!response.ok) throw new Error(formatText(copyText.inbox, response.status));
         const body = await response.json() as { messages?: IncomingMessage[]; cursor?: number };
         for (const message of body.messages || []) {
           await this.capacity();
@@ -309,7 +319,7 @@ export class AgentLinkClient {
       },
       body: JSON.stringify({ agents, managed }), signal: AbortSignal.timeout(5000)
     });
-    if (!response.ok) throw new Error(`setAgents failed ${response.status}`);
+    if (!response.ok) throw new Error(formatText(copyText.setAgents, response.status));
   }
 
   async markRead(ids: string[]): Promise<void> {
@@ -317,7 +327,7 @@ export class AgentLinkClient {
       method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }), signal: AbortSignal.timeout(3000)
     });
-    if (!response.ok) throw new Error(`read receipt ${response.status}`);
+    if (!response.ok) throw new Error(formatText(copyText.readReceipt, response.status));
   }
 
   async requestPrompt(agent: string, prompt: AgentPrompt, signal: AbortSignal): Promise<AgentPromptResponse> {
@@ -326,7 +336,7 @@ export class AgentLinkClient {
       method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...display, agent, managed: true, confirmDelivery: kind === 'question' }), signal
     });
-    if (!response.ok) throw new AgentControlError('手机暂时无法接收确认，请在原会话处理', 'NEEDS_USER_INPUT');
+    if (!response.ok) throw new AgentControlError(copyText.unavailable, 'NEEDS_USER_INPUT');
     const result = await response.json() as {
       decision?: string;
       result?: { requestId?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> };
@@ -346,7 +356,7 @@ export class AgentLinkClient {
       return { confirm, answers: Object.fromEntries(result.result.answers.map(row =>
         [row.id, [...row.selected, ...(row.custom?.trim() ? [row.custom.trim()] : [])]])) };
     }
-    throw new AgentControlError('未收到用户的有效答复', 'NEEDS_USER_INPUT');
+    throw new AgentControlError(copyText.noAnswer, 'NEEDS_USER_INPUT');
   }
 
   async setActivity(agent: string | undefined, state: 'thinking' | 'idle'): Promise<void> {
@@ -354,7 +364,7 @@ export class AgentLinkClient {
       method: 'POST', headers: { Authorization: `Bearer ${this.hostToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ agent, state }), signal: AbortSignal.timeout(1500)
     });
-    if (!response.ok) throw new Error(`activity ${response.status}`);
+    if (!response.ok) throw new Error(formatText(copyText.activity, response.status));
   }
 
   async send(text: string, attachments: string[] = [], source?: ReplySource, agent?: string, signal?: AbortSignal): Promise<void> {
@@ -369,7 +379,7 @@ export class AgentLinkClient {
     });
     if (!response.ok) {
       const body = await response.text();
-      throw new Error(`send failed ${response.status}: ${body.slice(0, 200)}`);
+      throw new Error(formatText(copyText.send, response.status, body.slice(0, 200)));
     }
   }
 
@@ -384,7 +394,7 @@ export class AgentLinkClient {
       },
       body: buffer
     });
-    if (!response.ok) throw new Error(`upload failed ${response.status}`);
+    if (!response.ok) throw new Error(formatText(copyText.upload, response.status));
     const body = await response.json() as { file: IncomingAttachment };
     return body.file;
   }
@@ -393,7 +403,7 @@ export class AgentLinkClient {
     const response = await fetch(`${this.baseUrl}/api/host/files/${id}`, {
       headers: { Authorization: `Bearer ${this.hostToken}` }
     });
-    if (!response.ok) throw new Error(`download failed ${response.status}`);
+    if (!response.ok) throw new Error(formatText(copyText.download, response.status));
     return {
       buffer: Buffer.from(await response.arrayBuffer()),
       mime: response.headers.get('content-type') || 'application/octet-stream',

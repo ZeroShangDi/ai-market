@@ -1,3 +1,4 @@
+import copyText from './resources/server.json';
 import { ModelRequestError } from './llm.js';
 import type { CallHistory } from './dialogue.js';
 import http from 'node:http';
@@ -23,6 +24,7 @@ interface HubOptions {
   port?: number;
   version?: string;
   stopTurn?: (agent: string, id: string, memberId?: string) => Promise<boolean>;
+  voiceGreeting?: (agent?: string) => Promise<string>;
   voiceTurn?: (text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history?: CallHistory) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
@@ -104,7 +106,7 @@ export function createHubServer(options: HubOptions) {
     }
     if (url.pathname === '/api/host/agent-tests' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
-      if (!options.agentTests) return json(res, 503, { error: '控制器未就绪' });
+      if (!options.agentTests) return json(res, 503, { error: copyText.notReady });
       const body = await readBody(req);
       if (typeof body.agentId !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(body.agentId) || typeof body.workspace !== 'string' || !body.workspace || body.workspace.length > 4096) return json(res, 400, { error: 'INVALID_TEST_INPUT' });
       return json(res, 202, options.agentTests.start(body.agentId, body.workspace));
@@ -113,7 +115,7 @@ export function createHubServer(options: HubOptions) {
     if (testMatch && req.method === 'GET') {
       if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
       const report = options.agentTests?.get(testMatch[1]);
-      return report ? json(res, 200, report) : json(res, 404, { error: '测试记录不存在或服务已重启' });
+      return report ? json(res, 200, report) : json(res, 404, { error: copyText.missingTest });
     }
 
     if (url.pathname === '/api/host/agents' && req.method === 'POST') {
@@ -149,6 +151,14 @@ export function createHubServer(options: HubOptions) {
       return json(res, 200, { ok: true, route: options.routeTurn ? await options.routeTurn(text) : null });
     }
 
+    if (url.pathname === '/api/voice/greeting' && req.method === 'POST') {
+      if (!auth(req)) return json(res, 401, {ok:false});
+      if (!options.voiceGreeting) return json(res, 503, {ok:false});
+      try {
+        const body = await readBody(req) as {agent?:string};
+        return json(res, 200, {ok:true,text:await options.voiceGreeting(body.agent)});
+      } catch { return json(res, 503, {ok:false}); }
+    }
     if (url.pathname === '/api/voice/turn' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!options.voiceTurn) return json(res, 503, { ok: false, error: 'VOICE_TURN_UNAVAILABLE' });

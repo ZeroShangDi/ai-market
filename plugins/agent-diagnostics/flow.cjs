@@ -1,3 +1,7 @@
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
+const testSkill = readFileSync(join(__dirname,'roundtrip.md'),'utf8').trim();
+const recallSkill = readFileSync(join(__dirname,'recall.md'),'utf8').trim();
 exports.steps = [
   ['environment', '环境检查'], ['startup', '启动检查'], ['create', '创建独立会话'],
   ['roundtrip', '消息往返'], ['history', '历史读取'], ['continuation', '同一会话续聊']
@@ -24,7 +28,7 @@ exports.run = async ({ control, waitForReply, waitForSession, marker, step, sess
   for (const key of ['create', 'send', 'read']) {
     if (!status.capabilities[key]) { const error = Error(`控制器未支持 ${key} 能力`); error.code = 'UNSUPPORTED'; throw error; }
   }
-  const prompt = `这是连接测试，标记为 ${marker}。请仅回复“测试成功 ${marker}”，不要调用工具或修改文件。`;
+  const prompt = testSkill.replaceAll('{marker}',marker);
   let created; let baseline = ''; let first;
   await step('create', '创建独立会话', async () => {
     created = await control.createSession(`连接测试 ${marker}`, prompt);
@@ -51,7 +55,7 @@ exports.run = async ({ control, waitForReply, waitForSession, marker, step, sess
   await step('continuation', '同一会话续聊', async () => {
     await control.prepareSession(created.id);
     const before = await waitForSession(control, created.id);
-    await control.sendMessage(created.id, '请只复述上一轮连接测试的完整标记，不要调用工具或修改文件。');
+    await control.sendMessage(created.id, recallSkill);
     const view = await waitForReply(control, created.id, before.answer.fingerprint);
     if (!view.answer.text.includes(marker)) throw Error('续聊未能正确复述上一轮标记');
     return '同一会话上下文保留，续聊标记匹配';

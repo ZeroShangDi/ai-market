@@ -40,7 +40,7 @@ class VoiceStates(FrameProcessor):
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
         if isinstance(frame, ErrorFrame):
-            self.connection.send_app_message({"type": "voice", "state": "warning", "message": "这次语音处理失败，可以继续说话或让我再说一次"})
+            self.connection.send_app_message({"type": "voice", "state": "warning", "code": "processingFailed"})
         elif direction == FrameDirection.DOWNSTREAM:
             if type(frame) is AggregatedTextFrame and frame.will_be_spoken and frame.text.strip():
                 self.connection.send_app_message({"type": "transcript", "eventId": str(frame.id), "role": "assistant", "text": frame.text[:6000]})
@@ -153,7 +153,7 @@ class HubDialogue(FrameProcessor):
                 )
                 self.connection.send_app_message({
                     "type": "voice", "state": "warning",
-                    "message": "操作结果待核实，请查看原会话" if stage == "outcome_unknown" else "这次语音回复中断，可以继续说话",
+                    "code": "unknown" if stage == "outcome_unknown" else "interrupted",
                 })
             finally:
                 if self.playback:
@@ -201,7 +201,7 @@ def build_pipeline(connection, identity):
         vad_analyzer=TurnVAD(),
         user_turn_strategies=UserTurnStrategies(stop=[turn_stop_strategy()]),
     ))
-    playback = CallPlayback("你好，我在。" if os.environ.get("VOICE_GREETING", "1") != "0" else "")
+    playback = CallPlayback("")
     hub_url = required("VOICE_HUB_URL")
     hub_token = required("VOICE_HUB_TOKEN")
     worker = PipelineWorker(
@@ -223,6 +223,25 @@ def build_pipeline(connection, identity):
 
     worker.call_playback = playback
 
+    @transport.event_handler("on_client_connected")
+    async def connected(_transport, _client):
+        if os.environ.get("VOICE_GREETING", "1") == "0" or playback.conversation_started:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+                response = await client.post(
+                    f"{hub_url}/api/voice/greeting",
+                    headers={"Authorization": f"Bearer {hub_token}"},
+                    json={"agent": identity.get("agent")},
+                )
+                response.raise_for_status()
+                text = response.json()["text"]
+            if not playback.conversation_started and not playback.pending and isinstance(text, str):
+                playback.greeting = text.strip()
+                playback.changed.set()
+        except Exception:
+            logging.getLogger(__name__).info("voice_greeting_unavailable")
+
     @worker.event_handler("on_pipeline_error")
     async def pipeline_error(_worker, frame):
         logging.getLogger(__name__).warning(
@@ -233,7 +252,7 @@ def build_pipeline(connection, identity):
         connection.send_app_message({
             "type": "voice",
             "state": "error" if frame.fatal else "warning",
-            "message": "语音连接已结束，请重新打开" if frame.fatal else "这次语音处理失败，可以继续说话或让我再说一次",
+            "code": "ended" if frame.fatal else "processingFailed",
         })
 
     @transport.event_handler("on_client_disconnected")

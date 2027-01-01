@@ -38,7 +38,17 @@ test('saved optional LLM takes effect through actual local protocol; clear remov
     const sent = await fetch(`${link.localEndpoint}/api/desktop/messages`, { method: 'POST', headers, body: JSON.stringify({ agent: 'fixture', text: '你好', clientId }) }); assert.equal(sent.status, 200);
     for (let i = 0; i < 100; i++) {
       const page = await (await fetch(`${link.localEndpoint}/api/desktop/messages?after=${status.cursor}&agent=fixture`, { headers })).json();
-      if (page.messages.some(m => m.direction === 'out' && m.text.includes(expected))) return;
+      const incoming = page.messages.find(m => m.direction === 'in');
+      const checkpoint = path.join(root, 'hub', 'agent-link-cursor.json');
+      if (!expected && incoming && fs.existsSync(checkpoint)) {
+        const state = JSON.parse(fs.readFileSync(checkpoint));
+        if (state.cursor >= incoming.seq && !state.inFlight.some(row => row.id === incoming.id)) {
+          const final = await (await fetch(`${link.localEndpoint}/api/desktop/messages?after=${status.cursor}&agent=fixture`, {headers})).json();
+          assert.deepEqual(final.messages.filter(m => m.direction === 'out'), []);
+          return;
+        }
+      }
+      if (expected && page.messages.some(m => m.direction === 'out' && m.text.includes(expected))) return;
       await delay(30);
     }
     assert.fail('local protocol response missing');
@@ -49,6 +59,6 @@ test('saved optional LLM takes effect through actual local protocol; clear remov
   await hub.stop();
   const cleared = saveSettings(settingsFile, { clearModel: true }, saved), count = requests.length;
   assert.equal(cleared.conversationMode, 'agent');
-  await start(cleared); await send('cleared', '桌面 Agent 尚未就绪');
+  await start(cleared); await send('cleared');
   assert.equal(requests.length, count);
 });

@@ -1,0 +1,9 @@
+{
+  "changed": "当前 Agent 已变更或不可用，请重新选择",
+  "unavailable": "成员不可用",
+  "modelRequired": "总控需要可用的对话模型",
+  "noTarget": "总控尚未指定执行成员",
+  "memberUnavailable": "群成员已不可用",
+  "cannotReceive": "当前成员无法接收任务",
+  "linkMissing": "agent-link is not attached"
+}

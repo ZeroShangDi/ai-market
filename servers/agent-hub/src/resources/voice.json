@@ -1,0 +1,6 @@
+{
+  "delivery": "Voice delivery {0}",
+  "asr": "ASR {0}",
+  "empty": "ASR empty text",
+  "tts": "TTS {0}"
+}

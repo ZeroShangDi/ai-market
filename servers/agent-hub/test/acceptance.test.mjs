@@ -65,7 +65,7 @@ test('concurrent plan isolates unrelated work and waits for new material',async(
   assert.deepEqual(steps[0],{agentId:'one',prompt:'拟稿',sessionMode:'new'});
   assert.deepEqual(steps[1].after,['one']);
   await assert.rejects(plan.reviewDependencies([{agentId:'a',prompt:'a'},{agentId:'b',prompt:'b'}],[],
-    async()=>({dependencies:[{producer:'other',consumer:'a'}],independent:[]})),/依赖无效/);
+    async()=>({dependencies:[{producer:'other',consumer:'a'}],independent:[]})),{code:'ROUTE_UNAVAILABLE',planReason:'dependencyInvalid'});
 });
 
 test('plan reports only attachment receipts from the transport',async()=>{

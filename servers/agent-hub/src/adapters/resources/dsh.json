@@ -1,0 +1,4 @@
+{
+  "timeout": "DSH agent timed out",
+  "exited": "DSH agent exited {0}: {1}"
+}

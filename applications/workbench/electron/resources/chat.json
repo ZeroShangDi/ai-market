@@ -1,0 +1,16 @@
+{
+  "offline": "本地消息服务未启动",
+  "unavailable": "该 Agent 尚未就绪，请在 Agent 页面检查连接，或切换到可用 Agent。",
+  "serviceError": "消息服务错误 {0}",
+  "select": "请选择 Agent",
+  "invalidId": "无效消息标识",
+  "tooLong": "消息过长",
+  "invalidReceipt": "无效任务回执",
+  "stopUnknown": "未确认停止",
+  "invalidPending": "无效待办",
+  "invalidAnswer": "无效答复",
+  "invalidFile": "文件为空或超过 25 MB",
+  "invalidType": "无效文件类型",
+  "invalidAttachment": "无效附件",
+  "tooLarge": "附件超过 25 MB"
+}

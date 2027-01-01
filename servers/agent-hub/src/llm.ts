@@ -1,3 +1,4 @@
+import copyText from './resources/llm.json';
 interface LlmOptions {
   url: string;
   apiKey: string;
@@ -21,13 +22,13 @@ export class ModelRequestError extends Error {
 interface ApiError { code?: string; param?: string }
 
 function modelError(status: number, error: ApiError | undefined, tools: boolean) {
-  if (status === 401 || status === 403) return new ModelRequestError(status, '模型鉴权失败或无访问权限，请检查模型配置');
+  if (status === 401 || status === 403) return new ModelRequestError(status, copyText.auth);
   if (tools && (['unsupported_tools','tool_use_not_supported','function_calling_not_supported'].includes(error?.code ?? '') ||
       (['tools','tool_choice'].includes(error?.param ?? '') &&
        ['unsupported_parameter','unsupported_value','not_supported'].includes(error?.code ?? '')))) {
-    return new ModelRequestError(status, '当前模型或接口不支持工具调用，请切换模型或对话模式');
+    return new ModelRequestError(status, copyText.unsupported);
   }
-  return new ModelRequestError(status, '模型服务请求失败（HTTP ' + status + '）');
+  return new ModelRequestError(status, copyText.request + status + '）');
 }
 
 export class LlmClient {
@@ -70,7 +71,7 @@ export class LlmClient {
     const calls = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>();
     const requestSignal = AbortSignal.any([AbortSignal.timeout(this.timeoutMs), ...(signal ? [signal] : [])]);
     const response = await this.post(messages, tools, true, requestSignal);
-    if (!response.body) throw new Error('模型未返回数据');
+    if (!response.body) throw new Error(copyText.empty);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let pending = '', answer = '', finished = false;
@@ -90,7 +91,7 @@ export class LlmClient {
           if (event.error) throw modelError(response.status, event.error, !!tools?.length);
           const choice = event.choices?.[0];
           for (const part of choice?.delta?.tool_calls ?? []) {
-            if (!Number.isInteger(part.index)) throw new Error('Invalid tool index');
+            if (!Number.isInteger(part.index)) throw new Error(copyText.badIndex);
             const call = calls.get(part.index) ?? { id: '', type: '', function: { name: '', arguments: '' } };
             call.id += part.id ?? '';
             call.type += part.type ?? '';
@@ -98,7 +99,7 @@ export class LlmClient {
             call.function.arguments += part.function?.arguments ?? '';
             calls.set(part.index, call);
           }
-          if (calls.size && choice?.finish_reason && choice.finish_reason !== 'tool_calls') throw new Error('llm stream incomplete');
+          if (calls.size && choice?.finish_reason && choice.finish_reason !== 'tool_calls') throw new Error(copyText.streamIncomplete);
           const text = choice?.delta?.content;
           if (typeof text === 'string' && text) { answer += text; await onText(text); }
           if (choice?.finish_reason) { finished = true; break; }
@@ -106,7 +107,7 @@ export class LlmClient {
         if (done) break;
       }
       if (finished && tools && calls.size) return { content: answer, tool_calls: [...calls.values()] };
-      if (!finished || !answer.trim()) throw new Error('llm stream incomplete');
+      if (!finished || !answer.trim()) throw new Error(copyText.streamIncomplete);
       return { content: answer };
     } finally {
       await reader.cancel().catch(() => {});
@@ -117,7 +118,7 @@ export class LlmClient {
   async complete(messages: ChatTurn[], onAccepted?: () => Promise<void>, signal?: AbortSignal): Promise<string> {
     const message = await this.request(messages, undefined, signal, onAccepted);
     const text = message.content?.trim();
-    if (!text) throw new Error('llm returned empty text');
+    if (!text) throw new Error(copyText.emptyText);
     return text;
   }
 
@@ -129,10 +130,10 @@ export class LlmClient {
       try { await onAccepted?.(); } catch { /* Delivery receipt failures cannot replay a model request. */ }
       const body = await response.json() as { choices?: { finish_reason?: string; message?: ModelReply }[] };
       const choice = body.choices?.[0];
-      if (!choice?.message || (tools && choice.finish_reason === 'length')) throw new Error('模型返回不完整');
+      if (!choice?.message || (tools && choice.finish_reason === 'length')) throw new Error(copyText.incomplete);
       return choice.message;
     } catch (error) {
-      if (timeout.aborted && !signal?.aborted) throw new Error('模型请求超时，请稍后重试');
+      if (timeout.aborted && !signal?.aborted) throw new Error(copyText.timeout);
       throw error;
     }
   }

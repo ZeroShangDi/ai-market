@@ -1,0 +1,7 @@
+{
+  "controller": "CMB 控制器未启动",
+  "invalidAgents": "HUB_AGENTS 不是合法 JSON：{0}",
+  "syncFailed": "同步 Agent 列表失败：{0}",
+  "unavailable": "控制器不可用",
+  "agent": "Agent Hub 启动失败"
+}

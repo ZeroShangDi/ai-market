@@ -17,6 +17,7 @@ class CallPlayback(FrameProcessor):
     def __init__(self, greeting):
         super().__init__()
         self.greeting = greeting
+        self.conversation_started = False
         self.pending = OrderedDict()
         self.seen = set()
         self.changed = asyncio.Event()
@@ -68,6 +69,7 @@ class CallPlayback(FrameProcessor):
         now = monotonic()
         if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame)):
             self.greeting = ''
+            self.conversation_started = True
             self.user = True
         elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
             self.user = False
@@ -79,6 +81,7 @@ class CallPlayback(FrameProcessor):
             if not self.bot:
                 self.ready_at = now + 4
         elif isinstance(frame, BotStartedSpeakingFrame):
+            self.conversation_started = True
             self.bot = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self.bot = False

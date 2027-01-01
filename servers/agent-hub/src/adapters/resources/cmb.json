@@ -1,0 +1,7 @@
+{
+  "missingConfig": "CMB baseUrl/cookie/csrf are required",
+  "request": "CMB {0}: {1}",
+  "noSession": "CMB createSession returned no id",
+  "upload": "CMB upload returned no id",
+  "timeout": "CMB reply timeout"
+}

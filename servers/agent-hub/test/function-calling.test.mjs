@@ -1,3 +1,4 @@
+import {withEvents,narrate,narrated,isEvent,reported} from './event-model.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runMessage } from '../dist/routing/index.js';
@@ -9,7 +10,7 @@ import protocol from '../../../plugins/conversation-router/scope.cjs';
 
 // Script independent scope and clarification turns separately from the planner.
 function modelFixture(planner, scope = {}, questions = []) {
-  return async (rows, ...args) => {
+  return withEvents(async (rows, ...args) => {
     if (rows[0].content === protocol.prompt) {
       const input = JSON.parse(rows[1].content);
       assert.ok(Array.isArray(input.directory));
@@ -20,14 +21,14 @@ function modelFixture(planner, scope = {}, questions = []) {
     if (rows[0].content === protocol.questionPrompt)
       return {content:JSON.stringify({waiting:questions.shift() ?? false})};
     return planner(rows,...args);
-  };
+  });
 }
 
 const call = (name, args) => ({ id: 'c1', type: 'function', function: { name, arguments: JSON.stringify(args) } });
 const execute = call('call_agent', { message: '运行检查' });
 function run(text, request, agent, extras = {}) {
   const turn = { text, fromVoice: false, attachments: [], kind: 'text', ...extras };
-  return runMessage({ route: () => assert.fail('unexpected classifier') }, { turn, agent, direct: { name: 'llm', request } });
+  return runMessage({ route: () => assert.fail('unexpected classifier') }, { turn, agent, direct: { name: 'llm', request:withEvents(request) } });
 }
 
 test('ordinary messages and discussion take one completion', async () => {
@@ -61,6 +62,7 @@ test('exact message, separate attachments and voice metadata, correlated report 
     assert.equal(text, '运行检查');
     assert.equal(files, attachments);
     assert.equal(meta.fromVoice, true);
+    assert.equal(meta.delegatedBy, 'llm');
     return '原结果';
   } }, { attachments, fromVoice: true });
   assert.equal(sent, 1);
@@ -74,7 +76,7 @@ test('queries stay passive, unbound and unsupported sessions never start work', 
       assert.equal(key, query);
       return { kind: 'unbound' };
     } };
-    assert.match((await run('查询进度', request, agent)).result.text, /还没有绑定/);
+    assert.equal(narrated((await run('查询进度', request, agent)).result.text).kind,'unbound');
     await assert.rejects(run('查询进度', request, {}), /不支持只读/);
   }
 });
@@ -123,7 +125,8 @@ test('streamed arguments are assembled only after tool completion', async t => {
 test('replacing the target during model selection blocks dispatch to both entries', async () => {
   let sent = 0;
   const agent = { name: 'cmb', reply: async () => { sent++; } };
-  const registry = new AgentRegistry([{ id: 'a', agent, dialogue: { name: 'llm', request: async () => {
+  const registry = new AgentRegistry([{ id: 'a', agent, dialogue: { name: 'llm', request: async rows => {
+    if(rows[0].content===protocol.prompt) return {content:JSON.stringify({operation:'plan',members:[]})};
     registry.replace([{ id: 'a', agent }]);
     return { tool_calls: [execute] };
   } } }]);
@@ -172,8 +175,8 @@ test('task reads are scoped and ambiguous references never fall back to latest',
     await run(text, async (_, tools) => tools ? { tool_calls:[call('call_agent', { message:text })] } : { content:'汇报' }, agent, { tasks, taskId:text });
   }
   const ask = args => run('查询进度', async () => ({ tool_calls:[call('query_agent', { query:'status', ...args })] }), agent, { tasks });
-  assert.match((await ask({taskId:'天气'})).result.text, /天气结果/);
-  assert.match((await ask({})).result.text, /多个任务/);
+  assert.equal(narrated((await ask({taskId:'天气'})).result.text).result,'天气结果');
+  const choices=narrated((await ask({})).result.text); assert.equal(choices.tasks.length,2); assert.doesNotMatch(JSON.stringify(choices),/天气结果/);
   await assert.rejects(ask({taskId:'跨窗口'}), /未知任务/);
 });
 
@@ -240,7 +243,7 @@ test('short confirmation sends a self-contained plain-text delegation and passes
 
 test('direct response and summary cannot promise an unsent follow-up', async () => {
   const direct = await run('你催了吗',async()=>({content:'[总控] [总控] 我现在就让执行方去查。'}),undefined,{fromVoice:true});
-  assert.match(direct.result.text,/没有调用委派工具/);
+  assert.equal(narrated(direct.result.text).kind,'not_dispatched');
   const report = await run('运行检查',async(_,tools)=>tools?{tool_calls:[execute]}:{content:'我继续催它实际执行。'},
     {name:'cmb',reply:async()=> '未执行'});
   assert.equal(report.result.text,'未执行');
@@ -257,10 +260,12 @@ test('broadcast isolates failure and offline members without adding newly online
   })));
   const chat = new ChatService(registry,null,null,'agent');
   chat.attach({send:async (text,files,source,agent)=>sent.push({text,source,agent})});
+  const failures=[]; chat.status.on('unavailable',event=>failures.push(event));
   await chat.handle({agent:'@workgroup',id:'group',direction:'in',mentions:['@all'],recipients:['a','a','b','old'],text:'各自检查'});
   assert.deepEqual(calls.sort(),['a','b']);
   assert.ok(sent.every(row=>row.agent==='@workgroup'));
-  assert.deepEqual(sent.map(row=>[row.source.memberId,row.source.taskStatus]).sort(),
+  assert.deepEqual(sent.map(row=>row.text),['ok']); assert.ok(failures.every(row=>row.origin==='@workgroup'));
+  assert.deepEqual([...sent,...failures].map(row=>[row.source.memberId,row.source.taskStatus]).sort(),
     [['a','completed'],['b','failed'],['old','failed']]);
 });
 
@@ -284,10 +289,10 @@ test('coordinator selects a live target, queries it and cannot borrow a private 
   assert.equal(sent.at(-1).origin,'@workgroup');
   tool='query_agent';args={agentId:'dsh',query:'status',taskId:'one'};
   await send('two','刚才的任务进度');
-  assert.match(sent.at(-1).text,/测试结果/);
+  assert.match(narrated(sent.at(-1).text).result,/测试结果/);
   tool='call_agent';args={agentId:'offline'};
   await send('three','让离线成员执行');
-  assert.match(sent.at(-1).text,/离线/);
+  assert.equal(narrated(sent.at(-1).text).reason.ready,false);
   args={agentId:'dsh'};
   await send('four','检查目录','codex');
   assert.deepEqual(calls,[['dsh','让 DSH 检查目录']]);
@@ -308,7 +313,7 @@ test('chat lookup returns the matching passage, without metadata or other window
   const { searchChat } = await chat.transcript();
   assert.match(await searchChat('编号', 'alpha'), /编号9527/);
   assert.doesNotMatch(await searchChat('编号', 'alpha'), /1234/);
-  assert.match(await searchChat('sender'), /未找到/);
+  assert.equal(await searchChat('sender'),'[]');
 });
 
 test('coordinator resolves one private task and disambiguates across windows before reading', async () => {
@@ -328,14 +333,14 @@ test('coordinator resolves one private task and disambiguates across windows bef
   await send('a','检查目录','dev');
   query = true;
   await send('b','任务进度');
-  assert.match(sent.at(-1),/结果-1/);
+  assert.match(narrated(sent.at(-1)).result,/结果-1/);
   query = false;
   await send('c','检查版本');
   query = true;
   await send('d','任务进度');
-  assert.match(sent.at(-1),/检查目录/);
-  assert.match(sent.at(-1),/检查版本/);
-  assert.doesNotMatch(sent.at(-1),/结果-/);
+  const choice=narrated(sent.at(-1)); assert.equal(choice.kind,'choose_task');
+  assert.deepEqual(choice.tasks.map(t=>t.title).sort(),['检查版本','检查目录']);
+  assert.doesNotMatch(JSON.stringify(choice),/结果-/);
   assert.equal(calls.length,2);
 });
 
@@ -352,7 +357,7 @@ test('optional offers after results do not block, but missing facts survive leng
       ? { tool_calls:[execute] } : { content:JSON.stringify(waiting?{state:'needs_input'}:{state:'reported',text:'已汇报'}) },
     {name:'dev',reply:async()=>raw}, { tasks, taskId:'check' });
     assert.equal(!!result.waiting, waiting, raw.slice(-30));
-    assert.equal(tasks.get('check').status, waiting ? '等待用户补充' : '已返回结果');
+    assert.equal(tasks.get('check').status, waiting ? 'waitingUser' : 'returned');
     if (waiting) {
       assert.equal(result.text,raw);
       assert.ok(tasks.get('check').result.endsWith(raw.slice(-20)));
@@ -368,10 +373,10 @@ test('historical receipts are scoped, never execute, and acknowledgement alone i
   const ask = (extras={}) => run('进度如何',modelFixture(async () => ({
     tool_calls:[call('query_agent', {query:'status',taskId:'old',agentId:'dev'})]
   }), {operation:'status'}),undefined,{coordinator:true,directory:[{id:'dev',ready:false}],chatRecords,...extras});
-  assert.match((await ask()).result.text,/当前进度未知/);
-  assert.doesNotMatch((await ask()).result.text,/正在检查/);
+  assert.deepEqual(narrated((await ask()).result.text),{kind:'archive',state:'processing'});
+  assert.doesNotMatch(JSON.stringify(narrated((await ask()).result.text)),/正在检查/);
   chatRecords.push(receipt(3,'completed','测试通过'),receipt(4,'processing','延迟受理'));
-  assert.match((await ask()).result.text,/测试通过/);
+  assert.deepEqual(narrated((await ask()).result.text),{kind:'archive',state:'completed',result:'测试通过'});
   await assert.rejects(ask({directory:[{id:'other',ready:true,read:true}]}));
   await assert.rejects(ask({chatRecords:[input,{...chatRecords[2],agent:'other'}]}));
 });
@@ -382,10 +387,10 @@ test('named coordinator delegation cannot silently substitute an online member',
   const ask = text => run(text, modelFixture(async (_,tools) => !tools?{content:JSON.stringify({ids:['dsh']})}:({
     tool_calls:[call('call_agent',{agentId:'codex',prompt:'转交给 DSH'})]
   }), {members:['dsh']}),undefined,{coordinator:true,directory});
-  assert.match((await ask('请让 DSH 只读清点用例')).result.text,/离线/);
+  assert.equal(narrated((await ask('请让 DSH 只读清点用例')).result.text).reason.ready,false);
   directory[1].ready = true;
-  assert.match((await ask('安排 DeepSeek Harness 检查 Codex 的输出')).result.text,/未派发/);
-  assert.match((await ask('不要让 Codex 执行')).result.text,/未派发/);
+  assert.equal(narrated((await ask('安排 DeepSeek Harness 检查 Codex 的输出')).result.text).kind,'not_dispatched');
+  assert.equal(narrated((await ask('不要让 Codex 执行')).result.text).kind,'not_dispatched');
 });
 
 test('coordinator respects negation, distinct CLI names and the object of a review', async () => {
@@ -418,7 +423,7 @@ test('coordinator respects negation, distinct CLI names and the object of a revi
   await check('安排 Ｃｏｄｅｘ   CLI 检查',['codex-cli']);
   const multi = await run('请让 Codex 和 DSH 一起清点用例。', modelFixture(async (_,tools) => tools?{tool_calls:[call('call_agent',{agentId:'codex'})]}:{content:JSON.stringify({ids:['codex','dsh']})}, {members:['codex','dsh']}),
     undefined,{coordinator:true,directory});
-  assert.match(multi.result.text,/一次只能委派一位/);
+  assert.equal(narrated(multi.result.text).reason.required,2);
   await check('让 Codex 和 DSH 一起执行可以吗？',[]);
 });
 
@@ -436,7 +441,7 @@ test('long tool results keep the final conclusion for both reporting and task lo
   for (const [value,limit] of [[reported,16000],[tasks.get('long').result,3200]]) {
     assert.ok(value.length <= limit && value.isWellFormed());
     assert.ok(value.startsWith('开始核对。') && value.endsWith('最终失败，缺少配置。'));
-    assert.match(value,/中间内容已省略/);
+    assert.match(value,/\n…\n/);
   }
 });
 
@@ -450,16 +455,17 @@ test('history search includes nearby corrections in order without crossing windo
   const result = await searchChat('晨会编号','alpha');
   assert.match(result,/晨会编号原值[\s\S]*以新值为准/);
   assert.doesNotMatch(result,/其他窗口|无关话题/);
-  assert.match(await searchChat('晨会编号','beta'),/未找到/);
+  assert.equal(await searchChat('晨会编号','beta'),'[]');
 });
 
 test('failed history summarization never posts raw neighboring records to the chat', async () => {
-  const { result } = await run('回查编号', async (_,tools) => {
+  await assert.rejects(run('回查编号', async (_,tools) => {
     if (tools) return {tool_calls:[call('read_chat',{keyword:'编号'})]};
     throw Error('offline');
-  }, undefined, {searchChat:()=> '编号1234，邻近话题不应回传'});
-  assert.match(result.text,/未能整理/);
-  assert.doesNotMatch(result.text,/1234|邻近/);
+  }, undefined, {searchChat:()=> '编号1234，邻近话题不应回传'}),error=>{
+  assert.equal(error.message,'REPORT_UNAVAILABLE');
+  assert.doesNotMatch(String(error),/1234|邻近/); return true;
+  });
 });
 
 test('planner uses shared context but a single execution report cannot borrow unrelated results', async () => {
@@ -486,7 +492,7 @@ test('summary-only follow-up uses both recent results without calling a member a
   const {result} = await run('刚才这两件事都办好了吗？只总结。', async (rows,tools) => {
     assert.ok(tools);
     assert.deepEqual(rows.slice(1,-1),history);
-    return {content:'清点已完成，回归未执行。'};
+    return reported('清点已完成，回归未执行。');
   },undefined,{history});
   assert.equal(result.target,'direct');
 });
@@ -516,10 +522,10 @@ test('group status remains available during broadcast without echoing prompts or
   try {
     await Promise.all([first.promise,accepted.promise]);
     await query('slow');
-    assert.equal(sent.at(-1).text,'对方已经接手，还没发回结果。');
+    assert.deepEqual(narrated(sent.at(-1).text),{kind:'task_status',status:'acceptedPending'});
     assert.equal(sent.at(-1).source.memberId,'slow');
     await query('fast');
-    assert.equal(sent.at(-1).text,'fast 已核对');
+    assert.equal(narrated(sent.at(-1).text).result,'fast 已核对');
   } finally {
     release.resolve();
     await pending;
@@ -542,7 +548,7 @@ test('coordinator can distinguish one execution from multiple reads of its resul
   assert.deepEqual(rows.map(row=>row.reason),records.map(row=>row.source.reason));
   assert.equal(rows.filter(row=>row.reason==='fc-call').length,1);
   assert.match(await searchChat('清点'),/fc-query/);
-  assert.match(await searchChat('fc-query'),/未找到/);
+  assert.equal(await searchChat('fc-query'),'[]');
 });
 
 test('brief replies during a native group prompt never dispatch or substitute for its bound decision', async () => {
@@ -568,7 +574,7 @@ test('brief replies during a native group prompt never dispatch or substitute fo
       for (const text of ['继续','同意','好的。','拒绝']) {
         await send(text);
         assert.equal(calls.length,1);
-        assert.match(sent.at(-1).text,/待办/);
+        assert.equal(narrated(sent.at(-1).text).kind,'pending');
         assert.equal(sent.at(-1).source.target,'direct');
         assert.equal(answers.length,0);
       }
@@ -617,13 +623,13 @@ test('named follow-up respects the member with an open prompt and leaves other m
   try {
     await open.promise;
     await ask('Codex 进度');
-    assert.match(sent.at(-1).text,/等待人工确认/);
+    assert.equal(narrated(sent.at(-1).text).status,'pending');
     await ask('让 Codex CLI 继续');
     assert.deepEqual(calls,['codex','codex-cli']);
     for (const text of ['让 Codex 继续','请让 Codex 继续执行。','Codex，继续吧','同意 Codex 继续']) {
       await ask(text);
       assert.deepEqual(calls,['codex','codex-cli']);
-      assert.match(sent.at(-1).text,/待办/);
+      assert.equal(narrated(sent.at(-1).text).kind,'pending');
     }
   } finally {
     answer.resolve({decision:'decline'});
@@ -638,7 +644,7 @@ test('auto uses one shared assistant with mutually exclusive scope instructions'
       let system;
       await run('你好', modelFixture(async messages => {
         system = messages[0].content;
-        return { content: '你好' };
+        return reported('你好');
       }), undefined, { coordinator, fromVoice });
       assert.match(system, /统一助理/);
       assert.equal(system.includes('## 总控选环境'), coordinator);
@@ -673,7 +679,7 @@ test('FC stops only the live bound task and rejects a forged continuation', asyn
   const tasks = new Map([['live',{status:'执行中',stop:async()=>++stops}],['done',{finished:true}]]);
   const options = {tasks,boundId:'a',binding:{id:'a',ready:true,stop:true,taskSessions:true}};
   const stop = taskId => run('停止任务',async()=>({tool_calls:[call('stop_task',{taskId})]}),{},options);
-  assert.match((await stop('live')).result.text,/送达/);
+  assert.deepEqual(narrated((await stop('live')).result.text),{kind:'stop',delivered:true});
   await assert.rejects(stop('done'),/不可停止/);
   await assert.rejects(run('补充一个要求',async()=>({tool_calls:[call('call_agent',{continueTask:'other'})]}),{},options),/续聊绑定/);
   assert.equal(stops,1);
@@ -720,7 +726,7 @@ test('coordinator validates the complete plan before dispatch, runs independent 
     return {content:'已汇总'};
   });
   const chat = new ChatService(new AgentRegistry(['a','b','c'].map(id=>({
-    id,name:id,dialogue:{name:'llm',request,summarize:async()=> '展示摘要不含证据'},
+    id,name:id,dialogue:{name:'llm',request,summarize:async(input,system)=>isEvent(system)?narrate(input): '展示摘要不含证据'},
     agent:{name:id,reply:async text=>{
       events.push(id);
       await new Promise(resolve=>setImmediate(resolve));
@@ -742,7 +748,7 @@ test('coordinator validates the complete plan before dispatch, runs independent 
   events.length=0;
   await send('3');
   assert.deepEqual(events,[]);
-  assert.match(sent.at(-1),/依赖无效/);
+  assert.equal(narrated(sent.at(-1)).reason,'invalidMember');
 });
 
 test('ordinary question may use a quoted fact once, with exact trace and no approval substitution', async () => {
@@ -902,6 +908,7 @@ test('explicit group recipients can continue their individual native windows', a
   const sent = [];
   const request = async () => ({ tool_calls: [call('select_session', { sessionMode: 'continue', continueTask: 'first' })] });
   await run('再查一次', request, { name: 'native', taskSessions: true, reply: async (_, files, meta) => {
+    assert.equal(meta.delegatedBy, 'llm');
     sent.push(meta.task);
     return '完成';
   } }, { tasks, boundId: 'a', binding: { id: 'a', taskSessions: true }, taskId: 'next', broadcast: true, broadcastIntent:{target:'agent'} });
@@ -940,7 +947,7 @@ test('textual tool protocol is never executed or displayed and may be replanned 
   {history:[{role:'assistant',content}]});
   assert.equal(attempts, 2);
   assert.doesNotMatch(result.result.text, /DSML/);
-  assert.match(result.result.text, /尚未发送/);
+  assert.equal(narrated(result.result.text).kind,'not_dispatched');
 });
 
 test('named member may reason without commands while an explicit tool ban still blocks dispatch', async () => {
@@ -950,7 +957,7 @@ test('named member may reason without commands while an explicit tool ban still 
     await run(text, modelFixture(async (rows, tools) => {
       assert.equal(Boolean(tools?.some(t => t.function.name === 'call_agent')), allowed);
       assert.equal(rows.at(-1).content, text);
-      return {content:'收到'};
+      return reported('收到');
     }, {operation:allowed?'plan':'discussion'}), null, options);
   }
 });
@@ -1022,9 +1029,10 @@ test('model billing failure does not blame local agents or dispatch',async t=>{
   const chat=new ChatService(new AgentRegistry([{id:'one',name:'One',dialogue,
     agent:{name:'One',reply:async()=>assert.fail('no fallback')}}]));
   chat.attach({send:async text=>messages.push(text)});
+  const failures=[]; chat.status.on('unavailable',event=>failures.push(event));
   await chat.handle({id:'billing',agent:'@coordinator',direction:'in',text:'检查当前状态'});
-  assert.match(messages.at(-1),/余额或额度/);
-  assert.doesNotMatch(messages.at(-1),/private|工作台连接/);
+  assert.deepEqual(messages,[]);
+  assert.deepEqual(failures,[{kind:'model_failed',origin:'@coordinator',status:402}]);
 });
 
 test('human assignments keep the final goal after a partial return and an ordinary question',async()=>{
@@ -1079,6 +1087,8 @@ test('two ordinary questions wait independently and reverse answers resume their
   const chat=new ChatService(new AgentRegistry(['a','b'].map(id=>({
     id,name:id,dialogue:{name:'model',request},
     agent:{name:id,taskSessions:true,reply:async(text,files,meta)=>{
+      assert.equal(meta.delegatedBy,'llm');
+      assert.equal(meta.fromVoice,false);
       calls.push({id,text,parent:meta.task.parent});
       if(!meta.task.parent)return id+' 采用哪个方案？';
       if(id==='a')throw Error('not delivered');
@@ -1120,7 +1130,7 @@ test('overlapping desktop requests keep only the newest instruction actionable',
   await run('校对开业信息',async rows=>{
     assert.deepEqual(rows.filter(r=>r.role==='user').map(r=>r.content),['校对开业信息']);
     assert.ok(rows.some(r=>r.role==='assistant'&&r.content.includes('另开窗口写文案')));
-    return {content:'等你提供原稿'};
+    return reported('等你提供原稿');
   },{}, {history});
 });
 
@@ -1147,7 +1157,7 @@ test('spoken assignments resolve configured aliases and subject verbs without lo
       const schema = tools.find(t=>t.function.name==='plan_work').function.parameters;
       assert.deepEqual(schema.properties.steps.items.properties.agentId.enum.sort(),expected.sort());
       assert.ok(!tools.some(t=>t.function.name==='call_agent'));
-      return {content:'尚未派发'};
+      return reported('尚未派发');
     }, {members:expected})},'auto');
   }
 });
@@ -1275,13 +1285,16 @@ test('parallel progress remains readable on model failures without leaking other
     id:String(i),title,agentId:'member',origin:i===2?'other':'room',status:'已接手',finished:false
   }));
   for(const answer of [null,{content:''},{tool_calls:[execute]}]) {
-    const {result}=await run('进度如何了？',modelFixture(async(rows,tools)=>{
+    await assert.rejects(run('进度如何了？',modelFixture(async(rows,tools)=>{
       assert.equal(tools,undefined);
       assert.ok(!rows.at(-1).content.includes('其他窗口'));
       if (!answer) throw Error('network error');
       return answer;
-    }, {operation:'status'}),null,{coordinator:true,origin:'room',directory,index});
-    assert.equal(result.text,'绘图、校对，已接手。');
+    }, {operation:'status'}),null,{coordinator:true,origin:'room',directory,index}),error=>{
+    assert.equal(error.message,'NO_PROGRESS_RESPONSE'); const facts=JSON.stringify(error.snapshot);
+      for(const term of ['绘图','校对','已接手']) assert.ok(facts.includes(term));
+      assert.doesNotMatch(facts,/其他窗口/); return true;
+    });
   }
 });
 
@@ -1302,16 +1315,17 @@ test('local status survives a single remaining task, completion races and a fail
   for (const finished of [false,true]) {
     const latest={...current,finished,status:finished?'已返回结果':'等待人工确认'};
     const requests=[];
-    const {result}=await run('进度如何了？',modelFixture(async(rows,tools)=>{
+    await assert.rejects(run('进度如何了？',modelFixture(async(rows,tools)=>{
       requests.push({tools,body:rows.at(-1).content});
       throw Error('network error');
-    },{operation:'status'}),null,{coordinator:true,origin:'room',directory,index:[current,other],refreshIndex:()=>[latest,other]});
+    },{operation:'status'}),null,{coordinator:true,origin:'room',directory,index:[current,other],refreshIndex:()=>[latest,other]}),error=>{
     assert.equal(requests.length,1);
     assert.equal(requests[0].tools,undefined);
     assert.ok(!requests[0].body.includes(other.title));
-    assert.match(result.text,/排版/);
-    assert.ok(result.text.includes(latest.status));
-    assert.doesNotMatch(result.text,/私聊内容/);
+    assert.equal(error.message,'NO_PROGRESS_RESPONSE'); const facts=JSON.stringify(error.snapshot); assert.match(facts,/排版/);
+    assert.ok(facts.includes(latest.status));
+    assert.doesNotMatch(facts,/私聊内容/); return true;
+    });
   }
 });
 
@@ -1319,7 +1333,7 @@ test('short audio and file captions reach the next window without re-sending att
   const history = [];
   const records = [{id:'file',seq:1,at:Date.now(),direction:'in',agent:'b',type:'file',text:'合同',media:[{name:'doc.pdf'}]},
     {id:'audio',seq:2,at:Date.now(),direction:'in',agent:'a',type:'audio',text:'',attachments:[{id:'one'}]}];
-  const direct = { name:'llm',request:async rows=>{history.push(rows);return {content:'知道了'};} };
+  const direct = { name:'llm',request:async rows=>{history.push(rows);return reported('知道了');} };
   const chat = new ChatService(new AgentRegistry(['a','b'].map(id=>({id,dialogue:direct}))),
     {transcribe:async()=> '代号小鹿'});
   chat.attach({chatRecords: async()=>records, download:async()=>({buffer:Buffer.alloc(1)}),
@@ -1455,12 +1469,14 @@ test('receipt lookup stays scoped in Agent-only mode and cannot read an unrelate
     direct:{name:'unconfigured'},
     agent:{name:'dev',reply:async()=>calls.push('write'),read:async()=>calls.push('read')}
   })).result.text;
-  assert.equal(await ask({id:'second',status:'processing'}),'等待结果');
-  assert.equal(await ask({id:'first',status:'processing'}),'等待确认');
-  assert.match(await ask(),/整理目录 · 等待确认\n2\. 编写报告 · 等待结果/);
+  const check=(query, snapshot)=>assert.rejects(ask(query),{message:'NO_EVENT_MODEL',snapshot});
+  await check({id:'second',status:'processing'},{status:'等待结果'});
+  await check({id:'first',status:'processing'},{status:'等待确认'});
+  await check(undefined,{tasks:[...tasks.values()]});
+  tasks.get('first').result='目录已整理'; assert.equal(await ask({id:'first'}),'目录已整理');
   tasks.clear();
-  assert.match(await ask({id:'first',status:'processing'}),/待核实/);
-  assert.match(await ask({id:'first',status:'completed'}),/已返回结果/);
+  await check({id:'first',status:'processing'},{archived:true,status:'processing'});
+  await check({id:'first',status:'completed'},{archived:true,status:'completed'});
   assert.deepEqual(calls,[]);
 });
 
@@ -1535,7 +1551,7 @@ test('a named assignment cannot be replaced by a direct result or dispatched twi
     const result = await router.plan(turn,{request},'auto');
     assert.equal(attempts,2);
     assert.equal(result.reason,retry === 'call' ? 'fc-call' : 'fc-clarify');
-    if (retry === 'direct') assert.match(result.answer,/还没发/);
+    if (retry === 'direct') assert.equal(narrated(result.answer).kind,'not_dispatched');
     if (retry === 'clarify') assert.equal(result.answer,'要核对哪一份？');
   }
 });
@@ -1549,4 +1565,29 @@ test('clarification states distinguish reported work, questions and invalid outp
     assert.equal(await check('成员原文'), expected);
     assert.equal(requests,1);
   }
+});
+
+test('queued work rejected before acceptance never becomes an accepted or uncertain dispatch',async()=>{
+  const sent=[],dispatches=[],reads=[];
+  let runs=0;
+  const chat=new ChatService(new AgentRegistry([{id:'a',name:'A',
+    dialogue:{name:'llm',request:withEvents(async()=>({tool_calls:[execute]}))},
+    agent:{name:'cmb',reply:async(_,files,meta)=>{
+      runs++;
+      meta.onQueued();
+      await new Promise(resolve=>setImmediate(resolve));
+      throw Error('private');
+    }}}]));
+  chat.attach({
+    send:async(text,files,source)=>sent.push({event:narrated(text),source}),
+    recordDispatch:id=>dispatches.push(id),markRead:async ids=>reads.push(ids)
+  });
+  await chat.handle({direction:'in',agent:'a',id:'queued',text:'运行检查'});
+  assert.equal(runs,1);
+  assert.deepEqual(sent.map(row=>row.event.kind),['queued','not_dispatched']);
+  assert.equal(sent[1].event.accepted,false);
+  assert.equal(sent[1].source.taskStatus,'failed');
+  assert.doesNotMatch(JSON.stringify(sent),/private/);
+  assert.deepEqual(dispatches,[]);
+  assert.deepEqual(reads,[]);
 });
