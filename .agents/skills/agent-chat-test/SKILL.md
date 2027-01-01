@@ -1,11 +1,27 @@
 ---
 name: agent-chat-test
-description: 桌面工作台聊天页改动、Agent 接入回归或发测前逐 Agent 真机检查。以 DeepSeek Harness 为例，生成并核对连接、续聊、附件双向、原生提问审批和异常恢复证据矩阵。
+description: 按需运行手机语音真实模型、多会话并发、WebRTC 和回忆回归，或进行桌面工作台聊天页改动、Agent 接入回归或发测前逐 Agent 真机检查。以 DeepSeek Harness 为例，生成并核对连接、续聊、附件双向、原生提问审批和异常恢复证据矩阵。
 ---
 
 # 桌面 Agent 聊天回归
 
 从仓库根运行。先读对应 Issue 最新决定、现有缺陷和 plugins/cmb-controller/plugin.json。按运行目录核对实际 ID，包括未连接的入口。每个入口单独跑，桌面和 CLI 分开。用户指定单 Agent 时限定报告范围。仅明确豁免才可跳项，记录决定来源。#1 的 D2 语音豁免、Claude 无账号决定不外推到其他任务。
+
+## 手机语音回归
+
+用户要求复测手机语音、编号回忆、多任务并发时，使用此节的隔离流程。测试会消费已配置的模型额度，只发合成内容。使用 #5 对应工作树的源码，在仓库根目录运行。模型配置默认读取本机工作台设置，可用 WORKBENCH_TEST_SETTINGS 指向专用配置。不要打印密钥或复制到仓库。
+
+```sh
+voice_root="${VOICE_ROOT:-$HOME/Project/ai-market/servers/voice}"
+export VOICE_PYTHON="$voice_root/.venv/bin/python"
+export VOICE_ENV_FILE="$voice_root/.env"
+npm --prefix servers/agent-hub run test:voice-live
+```
+
+- 首段走临时 Hub、真实流式模型与隔离执行适配器。随机编号暂记、能力咨询、隔话题回忆应零派发。换通话后用检索找回编号。三个独立会话共用任务编号，未结束时查询应为三，再派第四项，验证每项一次结果及原通话播报。计算题用于可核验地替代实时天气和新闻。检查 failed 与断言退出码，不按固定回复逐字匹配。
+- 第二段用本地 Qwen 合成输入和识别、WebRTC、隔离 Hub 及真实模型核对三轮有声回复。依赖 Python 3.12、本地模型和参考音频。单跑时先构建 Hub，再执行 `node .agents/skills/agent-chat-test/scripts/voice-regression.mjs --live-model`，追加 `--audio` 则只跑音频。停顿与打断另用 servers/voice/scripts/smoke_turns.py，该脚本使用模拟 Hub。
+- 手机侧运行 `npm --prefix applications/call-phone-uni test` 和类型检查。真机另核对安装版本、通话收起、悬浮图标返回、时长连续、挂断只存一条。测试 DSH 原生窗口须在隔离环境核对标题、受理、执行和结果，不能用本节的执行适配器代替真机验收。涉及手机安装或原生界面的项目仅在确有设备证据时记通过。
+- 汇报分列真实模型、合成语音、隔离执行、原生设备四项。保留失败轮次、状态码、次数和耗时，禁止记录实际通话正文；无可用模型或设备如实标注。桌面逐 Agent 回归继续使用下方矩阵。
 
 ## 建立本轮记录
 
