@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { inspectApk } from '../tools/app-update/release.mjs';
 
-const [envFile, baseline, project = 'applications/call-phone-uni'] = process.argv.slice(2);
+const [envFile, baseline, project = 'applications/call-phone-uni', previousManifest] = process.argv.slice(2);
 if (!envFile || !baseline) throw new Error('用法：node scripts/smoke-app-update.mjs client.env 原正式包.apk');
 const settings = Object.fromEntries(readFileSync(envFile, 'utf8').split('\n').filter(line => line.includes('=')).map(line => { const i=line.indexOf('='); return [line.slice(0,i),line.slice(i+1)]; }));
 const root = path.resolve(project);
@@ -40,7 +40,20 @@ function installedMetadata(file) {
   assert.ok(runtime.id && manifests[0].includes('/' + runtime.id + '/'));
   return { ...inspectApk(file), appId: runtime.id };
 }
-const old = installedMetadata(baseline), release = await source.latest({ ...old, platform: 'android', channel: settings.VITE_UPDATE_CHANNEL || 'stable', baseVersionCode: old.versionCode }, new AbortController().signal);
+const old = installedMetadata(baseline);
+if (previousManifest) {
+  // Restore the trust record from an authentic historical receipt, including expired ones.
+  const {payload, signature} = JSON.parse(readFileSync(previousManifest, 'utf8'));
+  assert.ok(verifySignature(payload, signature));
+  const {target, sequence, schemaVersion, release} = JSON.parse(payload);
+  assert.equal(schemaVersion, 2);
+  assert.deepEqual(target, {appId:old.appId, packageName:old.packageName, platform:'android',
+    architecture:old.architecture, channel:settings.VITE_UPDATE_CHANNEL || 'stable'});
+  const key = 'release.trust.' + encodeURIComponent([target.appId,target.packageName,target.platform,target.architecture,target.channel].join('|'));
+  storage.set(key, { sequence, signature, versionCode:release.versionCode });
+  console.log('历史清单序号', sequence);
+}
+const release = await source.latest({ ...old, platform: 'android', channel: settings.VITE_UPDATE_CHANNEL || 'stable', baseVersionCode: old.versionCode }, new AbortController().signal);
 assert.ok(release);
 const temp = mkdtempSync(path.join(os.tmpdir(), 'update-live-'));
 try {
