@@ -237,11 +237,14 @@ test('inline mentions bind distinct IDs, preserve private isolation and reset on
   assert.deepEqual([...sent[3].mentions],['@all']);
 });
 
-test('only real result receipts get @me, jump cycles and trace preserves original text',async t=>{
+for (const scroll of [false,true]) test('result reminders clear individually and preserve text, scroll='+scroll,async t=>{
   const {window:w}=new JSDOM('<main></main>',{runScripts:'outside-only'});
   t.after(()=>w.close());
   const get=selector=>w.document.querySelector(selector);
   const jumps=[];
+  let observe;
+  Object.defineProperty(w.document,'hidden',{value:false});
+  w.IntersectionObserver=class { constructor(fn){observe=fn} observe(){} disconnect(){} unobserve(){} };
   w.HTMLElement.prototype.scrollIntoView=function(){jumps.push(this.dataset.message)};
   const rows=['acknowledgement','fc-call','delegation','group-all','fc-query'].map((reason,i)=>({
     id:String(i),seq:i+1,at:i+1,direction:'out',type:'text',agent:'a',text:'<原文>'+i,
@@ -286,8 +289,14 @@ test('only real result receipts get @me, jump cycles and trace preserves origina
   assert.equal(w.document.querySelectorAll('.chat-result-tag').length,2);
   assert.equal(get('[data-jump-result]').textContent,'@我 · 2');
   get('[data-jump-result]').click();
-  get('[data-jump-result]').click();
-  assert.deepEqual(jumps,['3','1']);
+  assert.equal(get('[data-jump-result]').textContent,'@我 · 1');
+  if (scroll) observe([{target:get('[data-message="1"] .chat-result-tag'),intersectionRatio:1}]);
+  else get('[data-jump-result]').click();
+  assert.equal(get('[data-jump-result]').hidden,true);
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  assert.equal(get('[data-jump-result]').hidden,true);
+  assert.equal(w.document.querySelectorAll('.chat-result-tag').length,2);
+  assert.deepEqual(jumps,scroll ? ['3'] : ['3','1']);
 });
 
 test('task popover keeps live updates separate from results, files, failures and human questions',async t=>{

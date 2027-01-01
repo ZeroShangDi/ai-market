@@ -286,7 +286,53 @@
   }
   const isResult = row => row.direction==='out' && row.source?.taskStatus==='completed' &&
     ['fc-call','group-all','fc-plan'].includes(row.source?.reason) && !!row.text && !row.attachments?.length;
-  const resultCursor = new Map();
+  const viewedResults = new Map();
+  let resultObserver;
+  function bindResults(container, items) {
+    resultObserver?.disconnect();
+    resultObserver = undefined;
+    const jump = root.querySelector('[data-jump-result]');
+    if (!jump) return;
+    const key = 'seen-results.v1:' + selected;
+    if (!viewedResults.has(key)) {
+      let ids = [];
+      try { const stored = JSON.parse(localStorage.getItem(key)); if (Array.isArray(stored)) ids = stored; } catch {}
+      viewedResults.set(key, new Set(ids));
+    }
+    const viewed = viewedResults.get(key);
+    const pending = new Set(items.filter(isResult).map(row => row.id).filter(id => !viewed.has(id)));
+    function update() {
+      jump.hidden = !pending.size;
+      jump.textContent = '@我 · ' + pending.size;
+    }
+    function acknowledge(id) {
+      if (!pending.delete(id)) return;
+      viewed.add(id);
+      try { localStorage.setItem(key, JSON.stringify([...viewed])); } catch {}
+      update();
+    }
+    update();
+    jump.onclick = () => {
+      const id = [...pending].at(-1);
+      if (!id) return;
+      const node = [...container.children].find(item => item.dataset.message === id);
+      if (!node) return;
+      acknowledge(id);
+      node.scrollIntoView?.({block:'center',behavior:'smooth'});
+      node.animate?.([{background:'#cedfff'},{background:'transparent'}],1600);
+    };
+    if (!pending.size || document.hidden || typeof IntersectionObserver === 'undefined') return;
+    const observer = resultObserver = new IntersectionObserver(entries => {
+      if (document.hidden || observer !== resultObserver) return;
+      for (const entry of entries) if (entry.intersectionRatio >= 0.5) {
+        acknowledge(entry.target.closest('[data-message]').dataset.message);
+        observer.unobserve(entry.target);
+      }
+    }, {root:container, threshold:0.5});
+    for (const tag of container.querySelectorAll('.chat-result-tag')) {
+      if (pending.has(tag.closest('[data-message]').dataset.message)) observer.observe(tag);
+    }
+  }
   function inlineText(row) {
     const tokens = (row.mentions || []).map(id=>choices().find(item=>item.id===id))
       .filter(Boolean).map(item=>'@'+item.label).sort((a,b)=>b.length-a.length);
@@ -610,21 +656,6 @@
       card?.scrollIntoView?.({block:'center'});
       showPrompt(row);
     };
-    const jump = root.querySelector('[data-jump-result]');
-    const results = items.filter(isResult);
-    if (jump) {
-      jump.hidden = !results.length;
-      jump.textContent = '@我 · '+results.length;
-      jump.onclick = () => {
-        const previous = results.findIndex(row=>row.id===resultCursor.get(selected));
-        const row = results[previous>0 ? previous-1 : results.length-1];
-        const node = [...container.children].find(item=>item.dataset.message===row.id);
-        if (!node) return;
-        resultCursor.set(selected,row.id);
-        node.scrollIntoView?.({block:'center',behavior:'smooth'});
-        node.animate?.([{background:'#cedfff'},{background:'transparent'}],1600);
-      };
-    }
     seen.set(selected, Math.max(seen.get(selected) || 0, ...items.map(m => m.seq)));
     renderTasks(items);
     const visible = items.filter(row=>!isProcess(row)).map(row => ({
@@ -648,6 +679,7 @@
     });
     if (!visible.length) container.innerHTML = `<div class="chat-empty">${escape(emptyHint(presentation(agent())))}</div>`;
     if (bottom) container.scrollTop = container.scrollHeight;
+    bindResults(container, items);
     for (const row of items) for (const file of row.attachments || []) {
       if (attachmentKind(row, file) !== 'file') void loadMedia(file);
     }
@@ -923,6 +955,9 @@
       root.querySelector('.chat-search').value = query;
       const box = root.querySelector('.chat-messages');
       let follow = true;
+      document.addEventListener('visibilitychange', () => {
+        if (root?.isConnected) bindResults(root.querySelector('.chat-messages'), rows.filter(m => m.agent === selected));
+      });
       root.addEventListener('scroll', event => {
         if (event.target === box) follow = nearEnd(box);
       }, true);
