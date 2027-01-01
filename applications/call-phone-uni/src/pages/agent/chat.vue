@@ -72,6 +72,8 @@
           @question="openQuestion"
           @longpress="onLongPress"
           @preview="previewImage"
+          :replay-state="replayState"
+          @replay="playCall"
           @play-voice="playVoice"
           @play-video="playVideo"
           @open-file="openFile"
@@ -171,6 +173,10 @@ import { reconcileInteractions } from '@/modules/chat-interactions';
 import { agentAvatar } from '@/modules/agent-avatar';
 import { applyReadReceipts } from '@/modules/read-receipts';
 import { chatTime as callEndTime } from '@/components/chat/format';
+import { createReplay } from '@/modules/voice/replay';
+// #ifdef H5
+import { readBrowserClip } from '@/modules/voice/clip-store';
+// #endif
 import { loadCallRecords, callMessages } from '@/modules/call-history';
 import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media';
 import { chatHistory } from '@/modules/chat-history';
@@ -427,6 +433,15 @@ onLoad((options = {}) => {
   messages.value = [{ id: 'system', type: 'system', text: '请从 Agent 列表打开会话', time: Date.now() }];
 });
 
+function refreshCallClips(id: string) {
+  const binding = remote.value;
+  const row = messages.value.find(item => item.id === id && item.type === 'call');
+  if (!binding || !row) return;
+  const stored = loadCallRecords(binding).find(item => item.id === id);
+  if (stored) row.turns = stored.turns;
+}
+uni.$on?.('local-call-clips-ready', refreshCallClips);
+
 onShow(() => {
   if (!remote.value) return;
   mergeCallHistory();
@@ -435,12 +450,15 @@ onShow(() => {
 });
 
 onHide(() => {
+  replay.stop();
   stopRemotePolling();
   stopStatusPolling();
   cancelRecording();
 });
 
 onUnmounted(() => {
+  replay.stop();
+  uni.$off?.('local-call-clips-ready', refreshCallClips);
   disposed = true;
   cleanupPicker?.();
   // An in-flight upload still owns its source until it settles.
@@ -1116,7 +1134,55 @@ function previewImage(message: { src?: string }) {
   if (message.src) uni.previewImage({ urls: [message.src] });
 }
 
+const replay = createReplay(() => {
+  // #ifdef H5
+  const audio = new Audio();
+  let src = '', url = '', disposed = false;
+  let failed = () => {};
+  return {
+    set src(value: string) { src = value; },
+    get src() { return src; },
+    onEnded(fn:()=>void) { audio.onended = fn; },
+    onError(fn:()=>void) { failed = fn; audio.onerror = fn; },
+    play() {
+      void readBrowserClip(src.slice(4)).then(blob=>{
+        if (disposed) return;
+        url = URL.createObjectURL(blob);
+        audio.src = url;
+        return audio.play();
+      }).catch(failed);
+    },
+    destroy() {
+      disposed = true;
+      audio.onended = audio.onerror = null;
+      audio.pause();
+      if (url) URL.revokeObjectURL(url);
+    }
+  };
+  // #endif
+  // #ifndef H5
+  return uni.createInnerAudioContext();
+  // #endif
+}, () => uni.showToast({title:'无法播放本机原声',icon:'none'}));
+const replayState = replay.current;
+function playCall(message: ChatMessageItem, index?: number) {
+  if (message.type !== 'call' || !message.turns) return;
+  audioPlayer?.stop();
+  const clips = message.turns.map(turn => {
+    const src = turn.localClip;
+    if (!src) return;
+    // #ifdef H5
+    return src.startsWith('idb:call-') ? src : undefined;
+    // #endif
+    // #ifndef H5
+    return /^file:\/\/\/[^?#]+\/no_backup\/voice-clips\/[a-f0-9-]+\.wav$/.test(src || '') ? src : undefined;
+    // #endif
+  });
+  replay.toggle(message.id,clips,index);
+}
+
 function playVoice(message: ChatMessageItem) {
+  replay.stop();
   if (!message.src) return;
   audioPlayer?.stop();
   audioPlayer?.destroy();

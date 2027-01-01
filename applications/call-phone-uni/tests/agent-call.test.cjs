@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
-function callPage(permission, lanHost = '', advertisedLanHost = '', h5) {
+function callPage(permission, lanHost = '', advertisedLanHost = '', h5, consent=false) {
   let load, hide, events;
   const records = [], routes = [], listeners = [];
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
@@ -33,7 +33,7 @@ function callPage(permission, lanHost = '', advertisedLanHost = '', h5) {
     }
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
-    { exports, require: id => modules[id], uni: { navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval, ...h5 });
+    { exports, require: id => modules[id], uni: { showModal: opts=>opts.success({confirm:consent}), navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval, ...h5 });
   return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, routes, listeners, actions: exports.callControls };
 }
 
@@ -183,7 +183,9 @@ test('Vue renders one folded call and end time after replay and re-entry', async
     };
     assert.equal(document.querySelector('.call-turns'),null);
     await tap();
-    assert.deepEqual([...document.querySelectorAll('.call-turns .text')].map(x=>x.textContent),['我：问','成员：答']);
+    assert.deepEqual([...document.querySelectorAll('.call-turns .text')].map(x=>x.textContent),['问','答']);
+    assert.deepEqual([...document.querySelectorAll('.call-speaker')].map(x=>x.textContent),['我','成员']);
+    assert.equal(document.querySelector('.call-heading').getAttribute('aria-expanded'),'true');
     await tap();
     assert.equal(document.querySelector('.call-turns'),null);
     await tap();
@@ -215,4 +217,50 @@ test('H5 tolerates brief disconnect and ends once on sustained loss without redi
     assert.equal(page.counters.sessions,1);
   } finally {page.hide();}
   assert.equal(page.records.length,1);
+});
+
+test('recording requires fresh consent, native clip references bind by event, never by matching text',async()=>{
+  for (const consent of [true,false]) {
+    const page=callPage(async()=>{},'','',undefined,consent);
+    await page.load();
+    page.emit('connected');
+    assert.equal(page.controls.some(c=>c.record),consent);
+    if (consent) page.emit('recording');
+    for (const eventId of ['51','52']) page.emit(JSON.stringify({type:'transcript',role:'user',eventId,text:'好'}));
+    const uri='file:///data/user/0/demo/no_backup/voice-clips/a1-b2.wav';
+    page.emit('voice-clip:52:'+uri);
+    page.hide();
+    const turns=page.records[0].turns;
+    assert.equal(turns[0].localClip,undefined);
+    assert.equal(turns[1].localClip,consent?uri:undefined);
+  }
+});
+
+test('sequential playback skips unavailable clips, single playback stops, stale callbacks cannot advance',()=>{
+  const exports={};
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/modules/voice/replay.ts'),'utf8'),
+    {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports,require});
+  const clips=['a',undefined,'b','c'], played=[];
+  let errors=0;
+  const p=exports.createReplay(()=>({onEnded(fn){this.end=fn;},onError(fn){this.error=fn;},play(){played.push(this);},destroy(){this.dead=true;}}),()=>errors++);
+  p.toggle('x',clips);
+  played[0].end();
+  assert.equal(p.current.value.index,2);
+  p.toggle('x',clips,3);
+  assert.ok(played[1].dead);
+  played[1].end();
+  played[2].end();
+  assert.equal(p.current.value,undefined);
+  p.toggle('x',clips,0);
+  played[3].end();
+  assert.equal(p.current.value,undefined);
+  p.toggle('x',clips);
+  p.toggle('x',clips);
+  played[4].end();
+  assert.equal(p.current.value,undefined);
+  assert.deepEqual(played.map(c=>c.src),['a','b','c','a','a']);
+  p.toggle('x',clips);
+  played[5].error();
+  assert.equal(errors,1);
+  assert.equal(p.current.value,undefined);
 });

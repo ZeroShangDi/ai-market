@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript');
 function load(name) {
  const exports = {};
- vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/modules', name + '.ts'), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => load(name.replace('./', '')) });
+ vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/modules', name + '.ts'), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => name === 'vue' ? require(name) : load(name.replace('./', '')) });
  return exports;
 }
 const { createDraftDelivery } = load('chat-draft'), { chatHistory } = load('chat-history');
@@ -46,6 +46,7 @@ function pageHarness({ upload, send, extras = {} } = {}) {
   if (name.endsWith('chat-mentions')) return load('chat-mentions'); if (name === 'vue') return { ...vue, onUnmounted: fn => unmounts.push(fn) };
   if (name === '@dcloudio/uni-app') return { onHide() {}, onLoad() {}, onShow() {} };
   if (name.endsWith('agent-link')) return { AgentLinkError: class extends Error {}, uploadAttachment: upload, sendMessage: send, fileUrl: (_b, id) => '/files/' + id, updateBinding() {}, bindingConnection: () => 'lan' };
+  if (name.endsWith('voice/replay')) return load('voice/replay');
   if (name.endsWith('chat-draft') || name.endsWith('chat-history') || name.endsWith('chat-media')) return modules;
   return {};
  }, ...extras };

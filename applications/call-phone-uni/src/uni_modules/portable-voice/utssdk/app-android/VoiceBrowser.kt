@@ -11,7 +11,8 @@ import org.json.JSONObject
 class VoiceBrowser(context: Context, address: String, desktop: Boolean, lanHost: String? = null, lanPort: Int = 0, private val inline: Boolean = false, private val emit: (String) -> Unit) {
     val view = WebView(context)
     private val main = Handler(Looper.getMainLooper())
-    private var released = false
+    @Volatile private var released = false
+    @Volatile private var recordingAllowed = false
     private val origin = Uri.parse(address)
     private val lan = lanHost?.let { VoiceLanRoute(origin, it, lanPort) }
     private fun allowed(uri: Uri) = uri.scheme == "https" && uri.host == origin.host && uri.port == origin.port && uri.userInfo == null
@@ -25,6 +26,22 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, lanHost:
             setSupportMultipleWindows(false)
         }
         view.addJavascriptInterface(object {
+            @JavascriptInterface fun saveVoiceClip(id: String, data: String): Boolean {
+                if (!recordingAllowed || released || !id.matches(Regex("[0-9]{1,32}")) || data.length > 9000000) return false
+                return try {
+                    val bytes = android.util.Base64.decode(data, android.util.Base64.NO_WRAP)
+                    if (bytes.size < 44 || String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF") return false
+                    val dir = java.io.File(context.noBackupFilesDir, "voice-clips")
+                    dir.mkdirs()
+                    val file = java.io.File(dir, java.util.UUID.randomUUID().toString() + ".wav")
+                    try { file.writeBytes(bytes) } catch (e: Exception) { file.delete(); throw e }
+                    main.post {
+                        if (released) file.delete()
+                        else emit("voice-clip:" + id + ":" + Uri.fromFile(file).toString())
+                    }
+                    true
+                } catch (_: Exception) { false }
+            }
             @JavascriptInterface fun transcript(role: String, text: String) {
                 if (role !in listOf("user", "assistant") || text.length > 6000) return
                 main.post { if (!released) emit(JSONObject().put("type", "transcript").put("role", role).put("text", text).toString()) }
@@ -33,7 +50,7 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, lanHost:
             @JavascriptInterface fun hasLanRoute(): Boolean = lan != null
             @JavascriptInterface fun lanOffer(payload: String): String = lan?.offer(payload) ?: ""
             @JavascriptInterface fun task(payload: String) {
-                if (payload.length > 10000) return
+                if (payload.length > 10000 || payload.startsWith("voice-clip:")) return
                 main.post { if (!released) emit(payload) }
             }
             @JavascriptInterface fun activity(value: String) {
@@ -41,7 +58,7 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, lanHost:
                 main.post { if (!released) emit(JSONObject().put("type", "activity").put("state", value).toString()) }
             }
             @JavascriptInterface fun state(value: String) {
-                if (value !in listOf("connected", "closed", "error", "microphone-error")) return
+                if (value !in listOf("recording", "recording-error", "connected", "closed", "error", "microphone-error")) return
                 main.post { if (!released) emit(if (value == "microphone-error" && !inline) "error" else value) }
             }
         }, "PortableVoice")
@@ -67,6 +84,10 @@ class VoiceBrowser(context: Context, address: String, desktop: Boolean, lanHost:
         view.loadUrl(url)
     }
     fun deliver(payload: String) {
+        if (inline && !released && payload.length <= 10000) {
+            val command = runCatching { JSONObject(payload) }.getOrNull()
+            if (command != null && command.optString("type") == "call-control" && command.has("record")) recordingAllowed = command.optBoolean("record")
+        }
         if (!released && payload.length <= 10000) view.evaluateJavascript("window.portableHost && window.portableHost(" + JSONObject.quote(payload) + ")", null)
     }
     fun close() {

@@ -78,3 +78,33 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
   assert.equal(track.stopped, true);
   assert.deepEqual(states, route === 'web' ? ['connected', 'closed'] : ['connected', 'error', 'closed']);
 });
+
+test('local call capture separates real track samples and assigns the first assistant transcript ID',()=>{
+  const window={}, clips=[], nodes=[], timers=[];
+  class AudioContext {
+    sampleRate=16000;
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(){const node={connect(){},disconnect(){}};nodes.push(node);return node;}
+    async resume(){}
+    async close(){}
+  }
+  vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../src/voice_service/web/recorder.js'),'utf8'),
+    {window,AudioContext,clearTimeout(){},setTimeout:fn=>timers.push(fn)});
+  const r=window.createCallRecorder((id,wav)=>clips.push([id,Buffer.from(wav)]),assert.fail);
+  r.attach('user',{});r.attach('assistant',{});
+  const frame=(i,n)=>nodes[i].onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048).fill(n)}});
+  r.message({type:'voice',event:'user_started'});
+  frame(0,.5);
+  r.message({type:'transcript',role:'user',eventId:'7'});
+  r.message({type:'voice',event:'bot_started'});
+  frame(1,-.5);
+  for(const eventId of ['8','9']) r.message({type:'transcript',role:'assistant',eventId});
+  r.message({type:'voice',event:'bot_stopped'});
+  timers.at(-1)();
+  r.flush();r.close();
+  assert.deepEqual(clips.map(x=>x[0]),['7','8']);
+  assert.equal(clips[0][1].toString('ascii',0,4),'RIFF');
+  assert.equal(clips[0][1].readInt16LE(44),16384);
+  assert.equal(clips[1][1].readInt16LE(44),-16383);
+  assert.equal(nodes[0].onaudioprocess,null);
+});

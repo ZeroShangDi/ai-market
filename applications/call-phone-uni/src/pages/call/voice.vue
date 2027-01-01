@@ -67,6 +67,12 @@ import { AgentLinkError, findBinding, requestVoiceSession, type AgentLinkBinding
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { logger } from '@/services/logger';
 
+import type { CallRecorder } from '@/modules/voice/browser-capture';
+// #ifdef H5
+import { startCapture } from '@/modules/voice/browser-capture';
+import { saveBrowserClip } from '@/modules/voice/clip-store';
+// #endif
+
 const peerName = ref('研究 Agent');
 const incoming = ref(false);
 const connected = ref(false);
@@ -76,6 +82,30 @@ const seconds = ref(0);
 const errorText = ref('');
 const transcript = ref('');
 const turns: import('@/modules/voice/transcript').VoiceTranscript[] = [];
+let consent = false;
+const recording = ref(false);
+let recorder: CallRecorder | undefined;
+let recordingTimer: ReturnType<typeof setTimeout> | undefined;
+const byEvent = new Map<string, typeof turns[number]>();
+const sealed = new WeakSet<typeof turns[number]>();
+const pendingClips = new Set<Promise<void>>();
+function recordingFailed() {
+  if (!consent) return;
+  consent = false;
+  recording.value = false;
+  clearTimeout(recordingTimer);
+  recorder?.close();
+  // #ifndef H5
+  if (!ended) controlVoice({record:false});
+  // #endif
+  uni.showToast({title:'部分原声未保存，通话记录保留转写',icon:'none'});
+}
+function confirmRecording() {
+  return new Promise<boolean>(resolve => {
+    uni.showModal({title:'保存本次通话原声？', content:'双方语音仅保存在这台设备，可在通话记录中回放。请确认双方同意录音。',
+      confirmText:'保存原声',cancelText:'不录音',success:r=>resolve(r.confirm === true),fail:()=>resolve(false)});
+  });
+}
 const transcriptIds = new Set<string>();
 function receiveTranscript(role: unknown, value: unknown, eventId?: unknown) {
   if (ended || typeof value !== 'string' || !value.trim()) return;
@@ -86,8 +116,10 @@ function receiveTranscript(role: unknown, value: unknown, eventId?: unknown) {
   transcript.value = value;
   if (role !== 'user' && role !== 'assistant') return;
   const previous = turns[turns.length - 1];
-  if (role === 'assistant' && previous?.role === role) previous.text += value;
+  if (role === 'assistant' && previous?.role === role && !previous.localClip && !sealed.has(previous)) previous.text += value;
   else turns.push({ role, text: value });
+  if (consent && typeof eventId === 'string') byEvent.set(eventId, turns[turns.length-1]);
+  recorder?.message({type:'transcript',role,eventId});
 }
 const activity = ref('');
 let ended = false;
@@ -107,7 +139,7 @@ let h5audio: HTMLAudioElement | undefined;
 
 const statusLabel = computed(() => {
   if (errorText.value) return errorText.value;
-  if (connected.value) return `${activity.value || '通话中'} · ${clock(seconds.value)}`;
+  if (connected.value) return `${recording.value ? '录音中 · ' : ''}${activity.value || '通话中'} · ${clock(seconds.value)}`;
   return incoming.value ? '邀请你语音通话…' : '正在呼叫…';
 });
 
@@ -130,6 +162,9 @@ onLoad(async (options = {}) => {
   try {
     await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
     if (ended) return;
+    consent = await confirmRecording();
+    if (ended) return;
+    startedAt = Date.now();
     let preferLan = false;
     // #ifndef H5
     preferLan = supportsInlineVoiceLan();
@@ -181,6 +216,15 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
     // #ifndef H5
     const onEvent = (event: string) => {
       if (ended || current !== attempt) return;
+      if (event === 'recording' && consent) { clearTimeout(recordingTimer); recording.value = true; return; }
+      if (event === 'recording-error') { recordingFailed(); return; }
+      if (event.startsWith('voice-clip:')) {
+        const match = /^voice-clip:(\d+):(file:\/\/\/[^?#]+\/no_backup\/voice-clips\/[a-f0-9-]+\.wav)$/.exec(event);
+        const turn = match && byEvent.get(match[1]);
+        if (consent && match && turn) turn.localClip = match[2];
+        else recordingFailed();
+        return;
+      }
       if (event.startsWith('{')) {
         try {
           const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; eventId?: string; state?: string };
@@ -192,7 +236,13 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
           // Fall through to connection events.
         }
       }
-      if (event === 'connected') markConnected();
+      if (event === 'connected') {
+        markConnected();
+        if (consent && !recording.value) {
+          recordingTimer = setTimeout(recordingFailed, 3000);
+          controlVoice({ record:true });
+        }
+      }
       if (event === 'closed') hangup(false);
       if (event === 'error') failed();
       if (event === 'microphone-error') failCall('无法使用手机麦克风，请检查权限');
@@ -239,7 +289,8 @@ async function startH5Call(url: string) {
     h5audio.autoplay = true;
     h5pc.ontrack = (event) => {
       if (h5audio) {
-        h5audio.srcObject = event.streams[0];
+        h5audio.srcObject = event.streams[0] || new MediaStream([event.track]);
+        try { recorder?.attach('assistant', h5audio.srcObject as MediaStream); } catch { recordingFailed(); }
         void h5audio.play().catch(() => {});
       }
     };
@@ -249,6 +300,23 @@ async function startH5Call(url: string) {
         clearTimeout(disconnectTimer);
         disconnectTimer = undefined;
         markConnected();
+        // #ifdef H5
+        if (consent && !recorder) {
+          try {
+            recorder = startCapture((id, wav) => {
+              const turn = byEvent.get(id);
+              if (!turn) return;
+              sealed.add(turn);
+              const saving = saveBrowserClip(callId + '-' + id, wav).then(key=>{ turn.localClip = key; }).catch(recordingFailed);
+              pendingClips.add(saving);
+              void saving.finally(()=>pendingClips.delete(saving));
+            }, recordingFailed);
+            recorder.attach('user',h5stream);
+            recorder.attach('assistant', h5audio?.srcObject as MediaStream);
+            recording.value = true;
+          } catch { recordingFailed(); }
+        }
+        // #endif
       } else if (h5pc.connectionState === 'disconnected' && connectedAt) {
         disconnectTimer ??= setTimeout(() => {
           if (!ended && h5pc && h5pc.connectionState !== 'connected') failCall('语音连接已断开');
@@ -260,6 +328,7 @@ async function startH5Call(url: string) {
       try {
         const envelope = JSON.parse(event.data);
         const data = envelope.type === 'app-message' ? envelope.data : envelope;
+        if (data.type === 'voice') recorder?.message(data);
         if (data.type === 'transcript') receiveTranscript(data.role, data.text, data.eventId);
         if (data.type === 'voice' && data.state === 'warning') activity.value = '本轮未收到完整回复，请先查看原会话';
         if (data.type === 'voice' && data.state === 'error') failCall('电脑语音服务处理失败');
@@ -335,13 +404,25 @@ function reject() {
 }
 
 function hangup(goBack = true) {
+  clearTimeout(recordingTimer);
+  recorder?.flush();
+  recorder?.close();
+  recorder = undefined;
+  if (!callSaved && consent && turns.some(t => !t.localClip && !sealed.has(t))) {
+    uni.showToast({title:'部分发言没有可回放的原声',icon:'none'});
+  }
   if (!callSaved && callBinding && startedAt) {
     callSaved = true;
     const endedAt = Date.now();
     const duration = connectedAt ? Math.max(0, Math.floor((endedAt - connectedAt) / 1000)) : 0;
-    const saved = saveCallRecord({
+    const record: import('@/modules/call-history').CallRecord = {
       ...callBinding, id: callId, turns: turns.slice(), startedAt, connectedAt, endedAt, duration,
       outcome: errorText.value ? 'failed' : connectedAt ? 'completed' : 'cancelled'
+    };
+    const saved = saveCallRecord(record);
+    if (saved && pendingClips.size) void Promise.all(pendingClips).then(() => {
+      if (!saveCallRecord(record)) recordingFailed();
+      else uni.$emit('local-call-clips-ready', record.id);
     });
     if (!saved) uni.showToast({ title: '通话记录保存失败', icon: 'none' });
   }

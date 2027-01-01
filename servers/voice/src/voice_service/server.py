@@ -67,7 +67,8 @@ def create_app():
 
     @app.get("/client.js")
     async def client_script():
-        return FileResponse(Path(__file__).resolve().parent / "web" / "client.js", media_type="application/javascript")
+        web = Path(__file__).resolve().parent / "web"
+        return Response("\n".join((web / name).read_text(encoding="utf-8") for name in ("recorder.js", "client.js")), media_type="application/javascript")
 
     @app.get("/health")
     async def health():
