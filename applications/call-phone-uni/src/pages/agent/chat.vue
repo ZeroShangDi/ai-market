@@ -1,5 +1,8 @@
 <template>
   <view class="chat-page"><PromptHost />
+    <view v-if="activeVoice" class="voice-return" role="button" aria-label="返回语音通话" @tap.stop="back">
+      <ChatIcon name="phone" :size="24" color="#fff" />
+    </view>
     <view class="chat-head">
       <view class="status-space" />
       <view class="head-row">
@@ -59,7 +62,7 @@
       @scroll="onMessagesScroll"
       @scrolltolower="onScrollToLower"
     >
-      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
+      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id, 'unseen-result': unseenIds.has(message.id) }">
         <view v-if="isGroup && message.side === 'other'" class="member-label">
           {{ memberName(message.memberId) }}
           <text v-if="message.side === 'other' && message.memberId && message.origin?.reason === 'acknowledgement' && message.origin.taskId && message.origin.taskStatus === 'processing'"
@@ -157,7 +160,7 @@
 <script setup lang="ts">
 import { mentionParts } from '@/modules/chat-mentions';
 import { isTaskResult } from '@/types/chat';
-import { computed, nextTick, onUnmounted, ref, shallowRef } from 'vue';
+import { computed, getCurrentInstance, watch, nextTick, onUnmounted, ref, shallowRef } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
@@ -190,7 +193,7 @@ import {
   uploadAttachment,
   AgentLinkError,
   fetchMessages,
-  findBinding,
+  findRouteBinding,
   fetchLinkStatus,
   bindingConnection,
   removeDesktopBindings,
@@ -270,16 +273,40 @@ const pendingQuestions = computed(() => messages.value.filter(item => item.quest
 const highlighted = ref('');
 let highlightTimer: ReturnType<typeof setTimeout>;
 
-const results = computed(()=>messages.value.filter(isTaskResult));
-let lastResult='';
+const pageInstance = getCurrentInstance()?.proxy;
+const resultKey = computed(() => 'seen-results.v1:' + JSON.stringify([remote.value?.baseUrl, remote.value?.agentId]));
+const viewed = ref(new Set<string>());
+const pageVisible = ref(false);
+const results = computed(() => messages.value.filter(row => isTaskResult(row) && !viewed.value.has(row.id)));
+const unseenIds = computed(() => new Set(results.value.map(row => row.id)));
+function acknowledge(id: string) {
+  if (!unseenIds.value.has(id)) return;
+  viewed.value.add(id);
+  try { uni.setStorageSync(resultKey.value, [...viewed.value]); } catch { /* Keep in-memory reads. */ }
+}
 function jumpResult() {
-  const rows=results.value;
-  const index=rows.findIndex(row=>row.id===lastResult);
-  const row=rows[index>0 ? index-1 : rows.length-1];
+  const row = results.value[results.value.length - 1];
   if (!row) return;
-  lastResult=row.id;
+  acknowledge(row.id);
   jump(row);
 }
+watch(resultKey, key => {
+  let ids: string[] = [];
+  try { const stored = uni.getStorageSync(key); if (Array.isArray(stored)) ids = stored; } catch {}
+  viewed.value = new Set(ids);
+}, { flush: 'sync' });
+watch([pageVisible, () => JSON.stringify([...unseenIds.value])], (_, __, cleanup) => {
+  if (!pageVisible.value || !results.value.length) return;
+  const observer = uni.createIntersectionObserver(pageInstance, { observeAll: true, thresholds: [0, 0.01, 0.1, 0.5] });
+  let active = true;
+  cleanup(() => { active = false; observer.disconnect(); });
+  observer.relativeTo('.messages').observe('.unseen-result', (entry: any) => {
+    if (active && pageVisible.value && entry.intersectionRatio > 0 &&
+        (entry.intersectionRatio >= 0.5 || entry.intersectionRect.height >= 32)) {
+      acknowledge(entry.id.slice(4));
+    }
+  });
+}, { flush: 'post' });
 function jump(item:ChatMessageItem) {
     clearTimeout(bottomTimer);
     clearTimeout(highlightTimer);
@@ -395,7 +422,15 @@ const routeLabel = computed(() => {
 });
 
 
+const activeVoice = ref(false);
+function voiceFinished() {
+  if (!activeVoice.value) return;
+  activeVoice.value = false;
+  mergeCallHistory();
+}
 onLoad((options = {}) => {
+  activeVoice.value = options.activeVoice === '1' && getCurrentPages().some(page => page.route === 'pages/call/voice');
+  if (activeVoice.value) uni.$on('voice-call-finished', voiceFinished);
   keyboardHandler = (result) => {
     keyboardChanging = true;
     clearTimeout(keyboardTimer);
@@ -410,7 +445,7 @@ onLoad((options = {}) => {
   setTimeout(measureMessagesView, 120);
 
   if (options.remote === '1') {
-    const binding = findBinding(options.agentId || '', options.baseUrl ? decodeURIComponent(options.baseUrl) : undefined);
+    const binding = findRouteBinding(options.agentId || '', options.baseUrl);
     if (!binding) {
       uni.showToast({ title: '配对不存在，请重新扫码', icon: 'none' });
       setTimeout(() => uni.navigateBack(), 600);
@@ -443,6 +478,7 @@ function refreshCallClips(id: string) {
 uni.$on?.('local-call-clips-ready', refreshCallClips);
 
 onShow(() => {
+  pageVisible.value = true;
   if (!remote.value) return;
   mergeCallHistory();
   startRemotePolling();
@@ -450,6 +486,7 @@ onShow(() => {
 });
 
 onHide(() => {
+  pageVisible.value = false;
   replay.stop();
   stopRemotePolling();
   stopStatusPolling();
@@ -457,8 +494,10 @@ onHide(() => {
 });
 
 onUnmounted(() => {
+  pageVisible.value = false;
   replay.stop();
   uni.$off?.('local-call-clips-ready', refreshCallClips);
+  uni.$off?.('voice-call-finished', voiceFinished);
   disposed = true;
   cleanupPicker?.();
   // An in-flight upload still owns its source until it settles.
@@ -792,6 +831,7 @@ function deleteEmoji() {
 }
 
 function startCall() {
+  if (activeVoice.value) return back();
   if (!remote.value) return;
   closePanels();
   uni.navigateTo({ url: `/pages/call/voice?agentId=${encodeURIComponent(remote.value.agentId)}&baseUrl=${encodeURIComponent(remote.value.baseUrl)}&name=${encodeURIComponent(peer.value.name)}` });
@@ -1216,6 +1256,12 @@ function back() {
 </script>
 
 <style scoped lang="scss">
+.voice-return {
+  position: fixed; right: 16px; top: calc(var(--status-bar-height, 0px) + 88px);
+  width: 52px; height: 52px; border-radius: 50%; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+  background: #12885c; border: 2px solid #fff; box-shadow: 0 4px 14px rgba(10,73,49,.25);
+}
 .attachment-draft { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid #e9edf4; }
 .draft-image { width: 42px; height: 42px; border-radius: 6px; flex-shrink: 0; }
 .draft-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: #465268; }

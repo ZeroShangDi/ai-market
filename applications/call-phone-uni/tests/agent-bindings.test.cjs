@@ -144,3 +144,21 @@ test('从群任务回执查进度使用只读路径及原成员',async()=>{
   assert.equal(requests[0].data.receiptId,'specific');
   assert.deepEqual([...requests[0].data.mentions],['a']);
 });
+
+test('App chat and voice routes recover encoded IDs only on the paired desktop', () => {
+  const { api } = client();
+  const runtime = fs.readFileSync(path.join(__dirname,'../node_modules/@dcloudio/uni-app-plus/dist/uni.runtime.esm.js'),'utf8');
+  const encodeRoute = vm.runInNewContext('(' + runtime.match(/function encodeQueryString\(url\) \{[\s\S]*?\n\}/)[0] + ')', {isString: v=>typeof v==='string'});
+  for (const agentId of ['@coordinator','@workgroup','codex']) {
+    for (const host of [first,second]) api.upsertBinding({...host,agentId});
+    const route = encodeRoute('/chat?agentId='+encodeURIComponent(agentId)+'&baseUrl='+encodeURIComponent(second.baseUrl));
+    const query = new URL(route,'https://local.test').searchParams;
+    const id = query.get('agentId'), base = query.get('baseUrl');
+    if (agentId.startsWith('@')) assert.equal(api.findBinding(id,decodeURIComponent(base)),undefined);
+    assert.equal(api.findRouteBinding(id,base).token,'b');
+    assert.equal(api.findRouteBinding(agentId,first.baseUrl).token,'a');
+    assert.equal(api.findRouteBinding(id),undefined);
+    assert.equal(api.findRouteBinding(id,'http://other.test'),undefined);
+    assert.equal(api.findRouteBinding(id,'%zz'),undefined);
+  }
+});

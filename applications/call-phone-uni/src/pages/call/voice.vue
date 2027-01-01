@@ -4,7 +4,7 @@
     <view class="glow glow-b" />
 
     <view class="top">
-      <view class="collapse" role="button" aria-label="收起" @tap="hangup">
+      <view class="collapse" role="button" aria-label="收起" @tap="collapseCall">
         <ChatIcon name="back" :size="20" color="rgba(255,255,255,0.9)" />
       </view>
     </view>
@@ -58,12 +58,12 @@
 
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
-import { onHide, onLoad } from '@dcloudio/uni-app';
+import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
 import { closeVoice, controlVoice, openInlineVoice, openInlineVoiceLan, supportsInlineVoiceLan } from '@/modules/voice/native-agent';
 import { saveCallRecord } from '@/modules/call-history';
-import { AgentLinkError, findBinding, requestVoiceSession, type AgentLinkBinding } from '@/services/agent-link';
+import { AgentLinkError, findRouteBinding, requestVoiceSession, type AgentLinkBinding } from '@/services/agent-link';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { logger } from '@/services/logger';
 
@@ -151,7 +151,7 @@ onLoad(async (options = {}) => {
     errorText.value = '当前版本不支持接听来电';
     return;
   }
-  const binding = options.agentId ? findBinding(options.agentId, options.baseUrl ? decodeURIComponent(options.baseUrl) : undefined) : undefined;
+  const binding = options.agentId ? findRouteBinding(options.agentId, options.baseUrl) : undefined;
   if (!binding) {
     errorText.value = '未找到配对的 Agent';
     return;
@@ -262,7 +262,27 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
   }
 }
 
-onHide(() => hangup(false));
+// Keep this page (and its native media callback) on the stack while showing chat.
+let collapsed = false;
+function collapseCall() {
+  if (!connected.value || !callBinding || ended) return hangup();
+  if (collapsed) return;
+  collapsed = true;
+  const {agentId,baseUrl} = callBinding;
+  uni.navigateTo({
+    url: '/pages/agent/chat?remote=1&activeVoice=1&agentId=' + encodeURIComponent(agentId) + '&baseUrl=' + encodeURIComponent(baseUrl),
+    fail: () => { collapsed = false; }
+  });
+}
+onShow(() => {
+  if (!collapsed) return;
+  collapsed = false;
+  if (ended) uni.navigateBack();
+});
+onHide(() => { if (!collapsed) hangup(false); });
+const background = () => { if (collapsed && !ended) hangup(false); };
+uni.onAppHide?.(background);
+onUnmounted(() => uni.offAppHide?.(background));
 onUnmounted(() => hangup(false));
 
 function markConnected() {
@@ -426,6 +446,7 @@ function hangup(goBack = true) {
     });
     if (!saved) uni.showToast({ title: '通话记录保存失败', icon: 'none' });
   }
+  if (collapsed && !ended) uni.$emit('voice-call-finished', callId);
   ended = true;
   clearTimeout(connectionTimer);
   clearInterval(tickTimer);

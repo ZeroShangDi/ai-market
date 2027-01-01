@@ -5,16 +5,16 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 function callPage(permission, lanHost = '', advertisedLanHost = '', h5, consent=false) {
-  let load, hide, events;
+  let load, hide, show, events, navigation;
   const records = [], routes = [], listeners = [];
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
   let source = fs.readFileSync(path.join(__dirname, '../src/pages/call/voice.vue'), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
   source = h5 ? source.replace(/\/\/ #ifndef H5[\s\S]*?\/\/ #endif/g, '') : source.replace(/\/\/ #ifdef H5[\s\S]*?\/\/ #endif/g, '');
-  source += '\nexports.callControls = { toggleMute, toggleSpeaker };';
+  source += '\nexports.callControls = { toggleMute, toggleSpeaker, collapseCall };';
   const exports = {};
   const modules = {
     vue: { ref: value => { const ref = { value }; refs.push(ref); return ref; }, computed: fn => ({ get value() { return fn(); } }), onUnmounted() {} },
-    '@dcloudio/uni-app': { onLoad: fn => { load = fn; }, onHide: fn => { hide = fn; } },
+    '@dcloudio/uni-app': { onShow: fn => { show = fn; }, onLoad: fn => { load = fn; }, onHide: fn => { hide = fn; } },
     '@/components/chat/ChatIcon.vue': {}, '@/components/chat/format': { clock: String },
     '@/modules/call-history': { saveCallRecord: record => { records.push(record); return true; } },
     '@/modules/device-readiness': { requestRuntimePermissions: permission },
@@ -22,7 +22,7 @@ function callPage(permission, lanHost = '', advertisedLanHost = '', h5, consent=
     '@/services/logger': { logger: { info() {}, warn() {} } },
     '@/services/agent-link': {
       AgentLinkError: class extends Error {},
-      findBinding: id => ({ token: 'test-only', agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }),
+      findRouteBinding: id => ({ token: 'test-only', agentId: id, baseUrl: lanHost ? 'http://' + lanHost : 'http://desktop.test' }),
       requestVoiceSession: async (_binding, preferLan) => {
         counters.sessions++;
         return {
@@ -33,8 +33,8 @@ function callPage(permission, lanHost = '', advertisedLanHost = '', h5, consent=
     }
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
-    { exports, require: id => modules[id], uni: { showModal: opts=>opts.success({confirm:consent}), navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval, ...h5 });
-  return { load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, routes, listeners, actions: exports.callControls };
+    { exports, require: id => modules[id], uni: { navigateTo: options=>{navigation=options;hide();}, $emit(){}, showModal: opts=>opts.success({confirm:consent}), navigateBack() {}, showToast() {} }, setTimeout, clearTimeout, setInterval, clearInterval, ...h5 });
+  return { show:()=>show(), navigation:()=>navigation, load: () => load({ agentId: 'codex' }), hide: () => hide(), emit: value => events(value), refs, controls, counters, records, routes, listeners, actions: exports.callControls };
 }
 
 test('hanging up during microphone permission never requests a ticket or opens audio later', async () => {
@@ -263,4 +263,21 @@ test('sequential playback skips unavailable clips, single playback stops, stale 
   played[5].error();
   assert.equal(errors,1);
   assert.equal(p.current.value,undefined);
+});
+
+test('collapse keeps the connected media session and returning needs no new ticket',async()=>{
+  const page=callPage(async()=>{});
+  await page.load();
+  page.emit('connected');
+  try {
+    page.actions.collapseCall();
+    assert.match(page.navigation().url,/activeVoice=1&agentId=codex/);
+    assert.equal(page.counters.closes,0);
+    assert.equal(page.records.length,0);
+    page.show();
+    assert.equal(page.refs[2].value,true);
+    assert.equal(page.counters.sessions,1);
+    assert.equal(page.counters.opens,1);
+  } finally { page.hide(); }
+  assert.equal(page.records.length,1);
 });

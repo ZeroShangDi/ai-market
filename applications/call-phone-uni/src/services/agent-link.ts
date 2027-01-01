@@ -215,6 +215,16 @@ export function findBinding(agentId: string, baseUrl?: string): AgentLinkBinding
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+// App navigation encodes the already escaped query again. Decode only at the page boundary.
+export function findRouteBinding(agentId: string, baseUrl?: string): AgentLinkBinding | undefined {
+  if (!agentId || baseUrl === '') return undefined;
+  try {
+    return findBinding(decodeURIComponent(agentId), baseUrl ? decodeURIComponent(baseUrl) : undefined);
+  } catch {
+    return undefined;
+  }
+}
+
 export function upsertBinding(binding: AgentLinkBinding) {
   // 同一台桌面可承载多个 Agent：只替换同 Agent 同地址的旧记录，不覆盖其他好友。
   const list = loadBindings().filter(
