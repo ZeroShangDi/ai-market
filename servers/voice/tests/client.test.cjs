@@ -7,7 +7,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../src/voic
 for (const route of ['web', 'LAN bridge']) test(route + ' connects only after media connection, forwards transcripts and mutes capture', async () => {
   const states = [], transcripts = [], activities = [];
   const track = { enabled: true, stop() { this.stopped = true; } };
-  let peer, pagehide, offer;
+  let output, peer, pagehide, offer;
   let webOffers = 0;
   const timers = new Map();
   class Peer {
@@ -34,7 +34,7 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
     window, location: { search: '?ticket=one-use', pathname: '/' }, history: { replaceState() {} }, URLSearchParams,
     document: { getElementById: () => ({}), body: { appendChild() {} } },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } },
-    Audio: class { setAttribute() {} pause() {} remove() {} }, RTCPeerConnection: Peer,
+    Audio: class { constructor(){output=this;} setAttribute() {} pause() {} remove() {} }, RTCPeerConnection: Peer,
     fetch: async () => { webOffers++; return { ok: true, json: async () => ({ type: 'answer', sdp: 'answer' }) }; },
     AbortSignal,
     setTimeout(handler, delay) {
@@ -68,7 +68,14 @@ for (const route of ['web', 'LAN bridge']) test(route + ' connects only after me
   assert.equal(transcripts.length, 3);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: true }));
   assert.equal(track.enabled, false);
+  window.portableHost(JSON.stringify({ type: 'call-control', playbackMuted: true }));
+  assert.equal(output.muted, true);
+  assert.equal(track.enabled, false);
   window.portableHost(JSON.stringify({ type: 'call-control', muted: false }));
+  assert.equal(track.enabled, true);
+  assert.equal(output.muted, true);
+  window.portableHost(JSON.stringify({ type: 'call-control', playbackMuted: false }));
+  assert.equal(output.muted, false);
   assert.equal(track.enabled, true);
   if (route === 'web') pagehide();
   else {

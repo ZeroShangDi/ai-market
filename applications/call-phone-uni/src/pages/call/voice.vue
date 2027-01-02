@@ -1,8 +1,5 @@
 <template>
   <view class="call-page">
-    <view class="glow glow-a" />
-    <view class="glow glow-b" />
-
     <view class="top">
       <view class="collapse" role="button" aria-label="收起" @tap="collapseCall">
         <ChatIcon name="back" :size="20" color="rgba(255,255,255,0.9)" />
@@ -14,26 +11,25 @@
       <text class="status">{{ statusLabel }}</text>
     </view>
 
-    <view class="avatar-area">
-      <view class="ring r1" /><view class="ring r2" /><view class="ring r3" />
-    </view>
-
-    <view v-if="transcript" class="transcript"><text>{{ transcript }}</text></view>
+    <VoiceOrb v-if="visible" :phase="activity" />
+    <scroll-view v-if="transcript" scroll-y class="transcript" :scroll-top="transcript.length * 100">
+      <text>{{ transcript }}</text>
+    </scroll-view>
 
     <view class="bottom">
       <view v-if="!incoming" class="controls">
         <view class="ctrl" @tap="toggleMute">
-          <view class="ctrl-btn" :class="{ on: muted }">
-            <ChatIcon :name="muted ? 'mic' : 'mute'" :size="26" :color="muted ? '#1a1f2e' : '#fff'" />
+          <view class="ctrl-btn" :class="{ off: muted }">
+            <ChatIcon name="mic" :size="26" :color="muted ? '#a2afbe' : '#a5f3ff'" />
           </view>
-          <text class="ctrl-label">{{ muted ? '取消静音' : '静音' }}</text>
+          <text class="ctrl-label">{{ muted ? '麦克风已关' : '麦克风' }}</text>
         </view>
 
         <view class="ctrl" @tap="toggleSpeaker">
-          <view class="ctrl-btn" :class="{ on: speaker }">
-            <ChatIcon name="speaker" :size="26" :color="speaker ? '#1a1f2e' : '#fff'" />
+          <view class="ctrl-btn" :class="{ off: !speaker }">
+            <ChatIcon name="speaker" :size="26" :color="speaker ? '#a5f3ff' : '#a2afbe'" />
           </view>
-          <text class="ctrl-label">免提</text>
+          <text class="ctrl-label">{{ speaker ? '扬声器' : '扬声器已关' }}</text>
         </view>
 
         <view class="ctrl" @tap="hangup">
@@ -59,6 +55,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
+import VoiceOrb from './VoiceOrb.vue';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
 import { closeVoice, controlVoice, openInlineVoice, openInlineVoiceLan, supportsInlineVoiceLan } from '@/modules/voice/native-agent';
@@ -121,7 +118,16 @@ function receiveTranscript(role: unknown, value: unknown, eventId?: unknown) {
   if (consent && typeof eventId === 'string') byEvent.set(eventId, turns[turns.length-1]);
   recorder?.message({type:'transcript',role,eventId});
 }
-const activity = ref('');
+const activity = ref('listening');
+const visible = ref(true);
+const warning = ref(false);
+function updatePhase(state?: string) {
+  if (state === 'warning') { warning.value = true; return; }
+  if (state === 'working') state = 'thinking';
+  if (state !== 'thinking' && state !== 'listening' && state !== 'speaking') return;
+  if (state !== 'listening') warning.value = false;
+  activity.value = state;
+}
 let ended = false;
 let attempt = 0;
 let callBinding: { baseUrl: string; agentId: string } | undefined;
@@ -139,7 +145,7 @@ let h5audio: HTMLAudioElement | undefined;
 
 const statusLabel = computed(() => {
   if (errorText.value) return errorText.value;
-  if (connected.value) return `${recording.value ? '录音中 · ' : ''}${activity.value || '通话中'} · ${clock(seconds.value)}`;
+  if (connected.value) return `${recording.value ? '录音中 · ' : ''}${warning.value ? '⚠ · ' : ''}${clock(seconds.value)}`;
   return incoming.value ? '邀请你语音通话…' : '正在呼叫…';
 });
 
@@ -228,8 +234,7 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
       if (event.startsWith('{')) {
         try {
           const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; eventId?: string; state?: string };
-          if (payload.type === 'voice' && payload.state === 'warning') activity.value = '本轮未收到完整回复，请先查看原会话';
-          if (payload.type === 'activity') activity.value = payload.state === 'speaking' ? '正在回复' : payload.state === 'thinking' ? '正在思考' : '正在聆听';
+          if (payload.type === 'activity' || payload.type === 'voice') updatePhase(payload.state);
           if (payload.type === 'transcript' && payload.text) receiveTranscript(payload.role, payload.text, payload.eventId);
           return;
         } catch {
@@ -275,11 +280,12 @@ function collapseCall() {
   });
 }
 onShow(() => {
+  visible.value = true;
   if (!collapsed) return;
   collapsed = false;
   if (ended) uni.navigateBack();
 });
-onHide(() => { if (!collapsed) hangup(false); });
+onHide(() => { visible.value = false; if (!collapsed) hangup(false); });
 const background = () => { if (collapsed && !ended) hangup(false); };
 uni.onAppHide?.(background);
 onUnmounted(() => uni.offAppHide?.(background));
@@ -307,6 +313,7 @@ async function startH5Call(url: string) {
     h5stream.getTracks().forEach((track) => h5pc!.addTrack(track, h5stream!));
     h5audio = new Audio();
     h5audio.autoplay = true;
+    h5audio.muted = !speaker.value;
     h5pc.ontrack = (event) => {
       if (h5audio) {
         h5audio.srcObject = event.streams[0] || new MediaStream([event.track]);
@@ -350,7 +357,7 @@ async function startH5Call(url: string) {
         const data = envelope.type === 'app-message' ? envelope.data : envelope;
         if (data.type === 'voice') recorder?.message(data);
         if (data.type === 'transcript') receiveTranscript(data.role, data.text, data.eventId);
-        if (data.type === 'voice' && data.state === 'warning') activity.value = '本轮未收到完整回复，请先查看原会话';
+        if (data.type === 'voice' || data.type === 'activity') updatePhase(data.state);
         if (data.type === 'voice' && data.state === 'error') failCall('电脑语音服务处理失败');
       } catch {}
     };
@@ -404,12 +411,9 @@ function toggleMute() {
 }
 
 function toggleSpeaker() {
-  // #ifdef H5
-  uni.showToast({ title: '请使用设备的音频输出设置', icon: 'none' });
-  return;
-  // #endif
-  // #ifndef H5
   speaker.value = !speaker.value;
+  if (h5audio) h5audio.muted = !speaker.value;
+  // #ifndef H5
   controlVoice({ speaker: speaker.value });
   // #endif
 }
@@ -467,32 +471,11 @@ function hangup(goBack = true) {
   display: flex;
   flex-direction: column;
   color: #fff;
-  background: radial-gradient(120% 80% at 50% 0%, #27324a 0%, #171d2b 48%, #0e121b 100%);
-}
-.glow {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(80px);
-  opacity: 0.45;
-  pointer-events: none;
-}
-.glow-a {
-  width: 320px;
-  height: 320px;
-  background: #294fdb;
-  left: -120px;
-  top: 90px;
-}
-.glow-b {
-  width: 280px;
-  height: 280px;
-  background: #7b5cff;
-  right: -120px;
-  bottom: 140px;
+  background: radial-gradient(ellipse 80% 48% at 50% 39%, #103459, #081c34 48%, transparent 95%), linear-gradient(#07111f,#030912);
 }
 .top {
-  position: relative;
-  z-index: 2;
+  position: absolute;
+  z-index: 3;
   padding: calc(env(safe-area-inset-top) + 14px) 16px 0;
 }
 .collapse {
@@ -508,14 +491,15 @@ function hangup(goBack = true) {
 .head {
   position: relative;
   z-index: 2;
-  padding: 46px 20px 0;
+  padding: calc(env(safe-area-inset-top) + 6vh) 50px 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 9px;
 }
 .name {
-  font-size: 23px;
+  font-size: clamp(21px, 3.2vh, 28px);
+  max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   font-weight: 500;
   letter-spacing: 0.5px;
 }
@@ -524,34 +508,11 @@ function hangup(goBack = true) {
   color: rgba(255, 255, 255, 0.62);
   font-variant-numeric: tabular-nums;
 }
-.avatar-area {
-  position: relative;
-  z-index: 2;
-  margin-top: 70px;
-  height: 200px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.ring {
-  position: absolute;
-  width: 118px;
-  height: 118px;
-  border-radius: 50%;
-  border: 1px solid rgba(91, 124, 250, 0.35);
-  animation: pulse 2.6s ease-out infinite;
-}
-.r2 { animation-delay: 0.8s; }
-.r3 { animation-delay: 1.6s; }
-@keyframes pulse {
-  0% { transform: scale(0.9); opacity: 0.8; }
-  100% { transform: scale(2); opacity: 0; }
-}
 .bottom {
   position: relative;
   z-index: 2;
   margin-top: auto;
-  padding: 0 34px calc(env(safe-area-inset-bottom) + 48px);
+  padding: 0 34px calc(env(safe-area-inset-bottom) + 5vh);
 }
 .controls {
   display: flex;
@@ -572,13 +533,22 @@ function hangup(goBack = true) {
   width: 62px;
   height: 62px;
   border-radius: 31px;
-  background: rgba(255, 255, 255, 0.14);
+  position: relative;
+  background: linear-gradient(#16405a,#10263c);
+  box-shadow: inset 0 0 0 1px #80e6ff55;
   display: flex;
   align-items: center;
   justify-content: center;
 }
-.ctrl-btn.on {
-  background: #fff;
+.ctrl-btn.off { background:#1a222e; box-shadow:inset 0 0 0 1px #ffffff1f; }
+.ctrl-btn.off::after {
+  content: '';
+  position: absolute;
+  width: 31px;
+  height: 2px;
+  background: #ffafb3;
+  transform: rotate(45deg);
+  box-shadow: 0 0 0 2px #1a222e;
 }
 .ctrl-btn.hangup {
   width: 66px;
@@ -604,14 +574,21 @@ function hangup(goBack = true) {
   color: rgba(255, 255, 255, 0.72);
 }
 .transcript {
-  position: relative;
-  z-index: 2;
-  margin: -6px 30px 18px;
+  position: absolute;
+  top: 72%;
+  transform: translateY(-50%);
+  left: 9%;
+  width: 82%;
+  max-height: min(14vh, 4.95em);
   text-align: center;
-  color: rgba(255, 255, 255, 0.78);
-  font-size: 14px;
-  line-height: 1.5;
-  max-height: 70px;
-  overflow: hidden;
+  color: #eefaff;
+  font-size: clamp(16px, 2.3vh, 21px);
+  line-height: 1.65;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+@media (max-height: 680px) {
+  .transcript { top: 68%; max-height: 10vh; }
+  .bottom { padding-bottom: calc(env(safe-area-inset-bottom) + 12px); }
 }
 </style>

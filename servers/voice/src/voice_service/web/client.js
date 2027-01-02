@@ -43,6 +43,7 @@
           state('recording');
         } catch { recordingFailed(); }
       }
+      if (audio && typeof control.playbackMuted === 'boolean') audio.muted = control.playbackMuted;
       if (typeof control.muted === 'boolean') stream?.getAudioTracks().forEach(track => { track.enabled = !control.muted; });
     } catch (_) {}
   };

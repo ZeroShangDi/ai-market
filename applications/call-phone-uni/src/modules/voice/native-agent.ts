@@ -23,5 +23,7 @@ export function closeVoice() {
 
 /** Controls the active inline call through the same managed native surface. */
 export function controlVoice(control: { muted?: boolean; speaker?: boolean; record?: boolean }) {
-  native.deliverTask(JSON.stringify({ type: 'call-control', ...control }));
+  // The legacy speaker field switches Android audio routes. Mute only this call.
+  const { speaker, ...rest } = control;
+  native.deliverTask(JSON.stringify({ type: 'call-control', ...rest, playbackMuted: speaker === undefined ? undefined : !speaker }));
 }

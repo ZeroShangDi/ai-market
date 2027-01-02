@@ -10,7 +10,7 @@ function callPage(permission, lanHost = '', advertisedLanHost = '', h5, consent=
   const refs = [], controls = [], counters = { sessions: 0, opens: 0, closes: 0 };
   let source = fs.readFileSync(path.join(__dirname, '../src/pages/call/voice.vue'), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
   source = h5 ? source.replace(/\/\/ #ifndef H5[\s\S]*?\/\/ #endif/g, '') : source.replace(/\/\/ #ifdef H5[\s\S]*?\/\/ #endif/g, '');
-  source += '\nexports.callControls = { toggleMute, toggleSpeaker, collapseCall };';
+  source += '\nexports.callControls = { activity, visible, toggleMute, toggleSpeaker, collapseCall };';
   const exports = {};
   const modules = {
     vue: { ref: value => { const ref = { value }; refs.push(ref); return ref; }, computed: fn => ({ get value() { return fn(); } }), onUnmounted() {} },
@@ -53,6 +53,12 @@ test('native call controls reach the media engine and only connected starts call
   const connected = page.refs[2];
   page.emit('opened'); assert.equal(connected.value, false);
   page.emit('connected'); assert.equal(connected.value, true);
+  assert.equal(page.controls[0].muted, false);
+  assert.equal(page.controls[0].speaker, true);
+  for (const state of ['thinking', 'speaking', 'listening']) {
+    page.emit(JSON.stringify({ type: 'activity', state }));
+    assert.equal(page.actions.activity.value, state);
+  }
   page.actions.toggleMute(); page.actions.toggleSpeaker();
   assert.equal(page.controls[1].muted, true);
   assert.equal(page.controls[2].speaker, false);
@@ -195,9 +201,10 @@ test('Vue renders one folded call and end time after replay and re-entry', async
 
 test('H5 tolerates brief disconnect and ends once on sustained loss without redial',async()=>{
   const timers=new Map();
-  const pc={iceGatheringState:'complete',createDataChannel:()=>({}),createOffer(){},setLocalDescription(){},setRemoteDescription(){},close(){}};
+  const channel={}, output={pause(){}};
+  const pc={iceGatheringState:'complete',createDataChannel:()=>channel,createOffer(){},setLocalDescription(){},setRemoteDescription(){},close(){}};
   const page=callPage(async()=>{},'','',{
-    URL, Audio:class {pause(){}}, RTCPeerConnection:class {constructor(){return pc;}},
+    URL, Audio:class {constructor(){return output;}}, RTCPeerConnection:class {constructor(){return pc;}},
     navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[],getAudioTracks:()=>[]})}},
     fetch:async()=>({ok:true,json:async()=>({})}),
     setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id)
@@ -206,6 +213,15 @@ test('H5 tolerates brief disconnect and ends once on sustained loss without redi
   const change=state=>{pc.connectionState=state;pc.onconnectionstatechange();};
   try {
     change('connected');
+    assert.equal(output.muted,false);
+    page.actions.toggleSpeaker();
+    assert.equal(output.muted,true);
+    page.actions.toggleSpeaker();
+    assert.equal(output.muted,false);
+    for(const state of ['thinking','speaking','listening']){
+      channel.onmessage({data:JSON.stringify({type:'voice',state})});
+      assert.equal(page.actions.activity.value,state);
+    }
     change('disconnected');
     assert.ok(timers.has(12000));
     change('connected');
@@ -280,4 +296,52 @@ test('collapse keeps the connected media session and returning needs no new tick
     assert.equal(page.counters.opens,1);
   } finally { page.hide(); }
   assert.equal(page.records.length,1);
+});
+
+test('native bridge mutes call playback without changing the device audio route', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/modules/voice/native-agent.ts'), 'utf8');
+  const sent = [], exports = {};
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
+    { exports, require: () => ({ deliverTask: message => sent.push(JSON.parse(message)) }) });
+  exports.controlVoice({ speaker: false });
+  exports.controlVoice({ muted: true });
+  exports.controlVoice({ speaker: true });
+  assert.deepEqual(sent, [
+    { type: 'call-control', playbackMuted: true },
+    { type: 'call-control', muted: true },
+    { type: 'call-control', playbackMuted: false }
+  ]);
+});
+
+test('orb draws distinct phases without motion and stops on unmount', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/pages/call/voice-orb.ts'), 'utf8');
+  let frame, paths = 0, bars = 0;
+  const ctx = new Proxy({
+    ellipse() { paths++; },
+    fillRect(x, y, w) { if (w === 2 && ctx.globalAlpha > 0) bars++; },
+    createRadialGradient: () => ({ addColorStop() {} }),
+    createLinearGradient: () => ({ addColorStop() {} })
+  }, { get: (target, key) => target[key] ?? (() => {}) });
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
+    exports, document: { createElement: () => ({ isConnected: true, style: {}, getContext: () => ctx }) },
+    requestAnimationFrame: cb => { frame = cb; return 1; },
+    cancelAnimationFrame: id => { assert.equal(id, 1); frame = null; },
+    matchMedia: () => ({ matches: true })
+  });
+  const orb = exports.orbRenderer, view = { $el: { appendChild() {} } };
+  orb.methods.change.call(view, 'thinking');
+  orb.mounted.call(view);
+  frame(100);
+  assert.ok(paths > 0);
+  paths = 0;
+  orb.methods.change.call(view, 'listening');
+  frame(200);
+  assert.equal(paths, 0);
+  assert.equal(bars, 0);
+  orb.methods.change.call(view, 'speaking');
+  frame(300);
+  assert.ok(bars > 0);
+  orb.beforeUnmount.call(view);
+  assert.equal(frame, null);
 });
