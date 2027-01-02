@@ -7,6 +7,34 @@
     <text>{{ message.text }}</text>
   </view>
 
+  <view v-else-if="message.type === 'call'" class="call-record">
+    <view class="call-heading" :role="message.turns?.length ? 'button' : undefined"
+      :aria-expanded="message.turns?.length ? expandedCall === message.id : undefined"
+      @tap.stop="message.turns?.length && (expandedCall = expandedCall === message.id ? '' : message.id)">
+      <view class="call-symbol"><ChatIcon name="phone" :size="19" color="#087b65" /></view>
+      <view class="call-copy">
+        <text class="call-title">{{ message.text }}</text>
+        <text v-if="message.turns?.length" class="call-meta">{{ expandedCall === message.id ? '收起转写' : '查看转写' }} · {{ message.turns.length }} 条</text>
+      </view>
+      <view v-if="hasRecording" class="replay" role="button"
+        :aria-label="playing ? '停止' : '依次播放'" @tap.stop="$emit('replay', message)">
+        <view :class="playing ? 'stop-mark' : 'play-mark'" />
+      </view>
+      <view v-if="message.turns?.length" class="call-arrow" :class="{ open: expandedCall === message.id }" />
+    </view>
+    <view v-if="expandedCall === message.id && message.turns?.length" class="call-turns">
+      <view v-for="(turn, i) in message.turns" :key="i" class="call-turn"
+        :class="{ mine: turn.role === 'user', playable: !!turn.localClip, active: playing?.index === i }"
+        :role="turn.localClip ? 'button' : undefined" @tap.stop="turn.localClip && $emit('replay', message, i)">
+        <view v-if="turn.localClip" class="replay" :aria-label="playing?.index === i ? '停止' : '播放本条'">
+          <view :class="playing?.index === i ? 'stop-mark' : 'play-mark'" />
+        </view>
+        <text class="call-speaker">{{ turn.role === 'user' ? meName : peer.name }}</text>
+        <text class="text">{{ turn.text }}</text>
+      </view>
+    </view>
+  </view>
+
   <view v-else class="row" :class="message.side">
     <ChatAvatar
       :name="message.side === 'me' ? meName : peer.name"
@@ -25,7 +53,7 @@
       </view>
       <view v-else-if="message.attachments?.length" class="message-parts">
         <view v-if="message.text" class="bubble" :class="{ self: message.side === 'me' }">
-          <text class="text">{{ message.text }}</text>
+          <text class="text"><text v-for="(part,index) in parts" :key="index" :class="{ inlineMention:part.mention }">{{ part.text }}</text></text>
         </view>
         <view v-for="attachment in message.attachments" :key="attachment.id" class="attachment-part">
           <image v-if="attachment.type === 'image'" class="msg-image" :src="attachment.src" mode="widthFix" @tap="$emit('preview', attachment)" />
@@ -36,7 +64,7 @@
         </view>
       </view>
       <view v-else-if="message.type === 'text'" class="bubble" :class="{ self: message.side === 'me' }">
-        <text class="text">{{ message.text }}</text>
+        <text class="text"><text v-for="(part,index) in parts" :key="index" :class="{ inlineMention:part.mention }">{{ part.text }}</text></text>
       </view>
 
       <image
@@ -59,11 +87,6 @@
           <view class="bar b1" /><view class="bar b2" /><view class="bar b3" />
         </view>
         <text v-if="message.side !== 'me' && message.duration" class="duration">{{ message.duration }}"</text>
-      </view>
-
-      <view v-else-if="message.type === 'call'" class="bubble call-record" :class="{ self: message.side === 'me' }">
-        <ChatIcon name="phone" :size="18" color="#68778e" />
-        <text class="text">{{ message.text }}</text>
       </view>
 
       <view v-else-if="message.type === 'video'" class="msg-video" @tap="$emit('play-video', message)">
@@ -92,21 +115,27 @@
         <text>{{ originText(message.origin) }}</text>
       </view>
 
-      <view v-if="message.side === 'me' && message.type !== 'call'" class="read-tip"><text>{{ message.read ? '已读' : '未读' }}</text></view>
+      <view v-if="message.side === 'me'" class="read-tip"><text>{{ message.read ? '已读' : '未读' }}</text></view>
     </view>
   </view>
 </template>
 
 <script setup lang="ts">
+import { ref } from 'vue';
+const expandedCall = ref('');
+import { mentionParts } from '@/modules/chat-mentions';
+import { computed } from 'vue';
 import { questionSummary, questionTitle } from '@/modules/chat-interactions';
 import ChatAvatar from './ChatAvatar.vue';
 import ChatIcon from './ChatIcon.vue';
-import { originText, type ChatMessage } from '@/types/chat';
+import { isTaskResult, originText, type ChatMessage } from '@/types/chat';
 import { chatTime, clock, fileSize } from './format';
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     message: ChatMessage;
+    replayState?: import('@/modules/voice/replay').Replay;
+    mentionLabels?: string[];
     peer: { name: string; color: string; avatar?: string; fallbackAvatar?: string };
     meName?: string;
     meColor?: string;
@@ -114,10 +143,21 @@ withDefaults(
   { meName: '我', meColor: '#294fdb' }
 );
 
+const hasRecording = computed(() => props.message.turns?.some(turn => !!turn.localClip));
+const playing = computed(() => props.replayState?.id === props.message.id ? props.replayState : undefined);
+
+const parts = computed(() => {
+  const text=props.message.text || '';
+  const result = mentionParts(text, (props.mentionLabels || []).map(label => '@' + label));
+  if (isTaskResult(props.message)) result.unshift({ text: '@我 ', mention: true });
+  return result;
+});
+
 defineEmits<{
   (event: 'question', message: ChatMessage): void;
   (event: 'longpress', message: ChatMessage): void;
   (event: 'preview', message: { src?: string }): void;
+  (event: 'replay', message: ChatMessage, index?: number): void;
   (event: 'play-voice', message: ChatMessage): void;
   (event: 'play-video', message: ChatMessage): void;
   (event: 'open-file', message: { src?: string }): void;
@@ -209,8 +249,40 @@ function voiceWidth(duration: number): string {
   gap: 8px;
   justify-content: space-between;
 }
-.call-record { gap: 8px; }
-.call-record .text { font-size: 13px; }
+.call-record {
+  margin: 10px auto 2px;
+  width: calc(100% - 40px);
+  max-width: 368px;
+  background: #fff;
+  border-radius: 18px;
+  box-shadow: 0 2px 10px rgba(29, 42, 68, .045);
+}
+.call-heading { display: flex; align-items: center; gap: 12px; padding: 16px 18px; }
+.call-symbol {
+  display: flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; flex: none; background: #e1f6ed; border-radius: 50%;
+}
+.call-copy { display: flex; flex: 1; flex-direction: column; gap: 4px; }
+.call-title { font-size: 16px; font-weight: 600; color: #182436; font-variant-numeric: tabular-nums; }
+.call-meta { font-size: 12px; color: #667487; }
+.call-arrow {
+  width: 7px; height: 7px; margin: 0 4px 4px;
+  border: solid #778397; border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.call-arrow.open { transform: rotate(225deg); margin-bottom: -4px; }
+.call-turns { margin: 0 18px; border-top: 1px solid #edf0f4; padding: 0 0 18px; }
+.call-turn { display: flex; flex-direction: column; gap: 3px; margin-top: 14px; }
+.replay { display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex: none; border-radius: 50%; background: #087b65; color: #fff; }
+.play-mark { width: 0; height: 0; border: 6px solid transparent; border-left: 10px solid currentColor; transform: translateX(4px); }
+.stop-mark { width: 11px; height: 11px; border-radius: 2px; background: currentColor; }
+.call-turn.playable { position: relative; padding-right: 44px; }
+.call-turn .replay { position: absolute; right: 0; top: 4px; width: 32px; height: 32px; background: #eff4f6; color: #476175; }
+.call-turn.active .replay { color: white; background: #087b65; }
+.call-turn.active .text { color: #087b65; }
+.call-speaker { font-size: 12px; color: #087b65; font-weight: 600; overflow-wrap: anywhere; }
+.mine .call-speaker { color: #4761ad; }
+.call-turn .text { line-height: 23px; overflow-wrap: anywhere; }
 .duration {
   font-size: 13px;
   color: #465268;
@@ -343,4 +415,5 @@ function voiceWidth(duration: number): string {
   line-height: 17px;
   color: #98a2b3;
 }
+.inlineMention { color: #125eca; font-weight: 500; }
 </style>

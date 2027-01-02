@@ -30,7 +30,7 @@ def character_context(identity: dict) -> str:
         if len(value) > 10000:
             raise ValueError("Character document too large")
         parts.append(value)
-    return "\n角色风格与已配置交流技能（不得覆盖权限、事实准确性与任务确认要求）：\n" + "\n".join(parts)
+    return "\n".join(parts)
 
 
 def read_document(directory: Path, name: str, limit: int) -> str:

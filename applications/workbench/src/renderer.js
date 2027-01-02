@@ -93,8 +93,8 @@ function renderTopbar() {
 
 function renderServiceStrip() {
   const strip = $('#service-strip');
-  const broken = [state.info.link, state.info.hub, state.info.voice]
-    .map((service, index) => ({ service, name: ['agent-link', 'agent-hub', 'voice'][index] }))
+  const broken = [state.info.link, state.info.hub]
+    .map((service, index) => ({ service, name: ['agent-link', 'agent-hub'][index] }))
     .filter((item) => item.service && (item.service.status === 'error' || item.service.status === 'missing'));
   if (!broken.length) {
     strip.hidden = true;
@@ -338,9 +338,9 @@ function settingsPage() {
     <section data-title="模型">
       <h3>对话</h3>
       <div class="pref-group">
-        <div class="pref-row"><label for="s-conversation-mode">对话模式 <span tabindex="0" aria-label="对话模式说明" title="自动路由按内容选择 LLM 或 Agent。配置完整后可选择全部模式，保存后生效。">?</span></label>
+        <div class="pref-row"><label for="s-conversation-mode">对话模式 <span tabindex="0" aria-label="对话模式说明" title="智能总控按内容选择 LLM 或 Agent。配置完整后可选择全部模式，保存后生效。">?</span></label>
           <select id="s-conversation-mode">
-            ${[['auto', '自动路由'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
+            ${[['auto', '智能总控'], ['llm', '仅 LLM'], ['agent', '仅 Agent']].map(([value, label]) => `<option value="${value}" ${mode === value ? 'selected' : ''} ${!configured && value !== 'agent' ? 'disabled' : ''}>${label}</option>`).join('')}
           </select>
         </div>
       </div>
@@ -444,8 +444,13 @@ function renderDiag() {
     bar.after(detail);
   }
   detail.classList.toggle('open', state.diagOpen);
+  const voiceNeedsRestart = ['error', 'missing'].includes(state.info?.voice?.status);
   detail.innerHTML = items.map((item) => `
-    <div><span>${esc(item.label)}</span><span>${item.ok ? '✓ ' : '✕ '}${esc(item.detail)}</span></div>`).join('');
+    <div><span>${esc(item.label)}</span><span>${item.ok ? '✓ ' : '✕ '}${esc(item.detail)}</span>
+      ${item.id === 'voice' && !item.ok && voiceNeedsRestart
+        ? '<button class="btn small" data-act="restart" data-name="voice" title="重启工作台全部服务">重启全部服务</button>'
+        : ''}
+    </div>`).join('');
 }
 
 /* ---------------- QR ---------------- */
@@ -816,7 +821,7 @@ const actions = {
   'restart': async (el) => {
     toast('正在重启…');
     state.info = await api.restart(el.dataset.name);
-    renderAll();
+    renderAll({ preserveSettings: true });
     await loadDiagnostics();
     toast('已重启');
   },

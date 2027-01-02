@@ -78,6 +78,7 @@ export function startAgentLink(
   voice?: { url?: string; token?: string; localPort?: number },
   options: {
     stopToken?: string;
+    hubPort?: number;
     dataDir?: string;
     port?: number;
     publicUrl?: string;
@@ -116,6 +117,7 @@ export function startAgentLink(
   const nameArgs = options.desktopName ? ['--desktop-name', options.desktopName] : [];
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
   if (options.stopToken) env.LINK_STOP_TOKEN = options.stopToken;
+  if (options.hubPort) env.LINK_HUB_PORT = String(options.hubPort);
   if (options.agents) { delete env.AGENT_LINK_AGENTS; delete env.HUB_AGENTS; }
   child = spawn(process.execPath, [entry, '--port', String(linkPort), '--host-token', token, ...dataArgs, ...agentArgs, ...publicArgs, ...nameArgs, ...voiceArgs], {
     env,
@@ -369,6 +371,7 @@ export function startHub(
     if (handle.state.status === 'starting') handle.state = { status: 'error', detail: 'agent-hub 启动超时' };
   }, 10000);
   child.stdout?.on('data', (chunk: Buffer) => {
+    if (handle.state.status !== 'starting') return;
     buffer += chunk.toString('utf8');
     const match = buffer.match(/agent-hub listening on (http:\/\/[^\s]+)/);
     if (match) {
@@ -376,12 +379,16 @@ export function startHub(
       handle.state = { status: 'running', endpoint: match[1] };
     }
   });
-  child.stderr?.on('data', (chunk: Buffer) => {
-    const text = firstLine(chunk.toString('utf8'));
-    if (text) handle.state = { status: 'error', detail: text };
+  // A single failed turn also writes diagnostics to stderr. It does not
+  // invalidate the endpoint, and raw diagnostics do not belong in the UI.
+  child.stderr?.resume();
+  child.once('error', () => {
+    clearTimeout(timer);
+    handle.state = { status: 'error', detail: 'agent-hub 进程异常' };
   });
-  child.on('exit', (code) => {
-    if (handle.state.status === 'running') handle.state = { status: 'error', detail: `agent-hub 退出：${code ?? 'signal'}` };
+  child.once('exit', (code) => {
+    clearTimeout(timer);
+    handle.state = { status: 'error', detail: `agent-hub 退出：${code ?? 'signal'}` };
   });
   return handle;
 }

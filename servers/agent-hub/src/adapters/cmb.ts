@@ -1,3 +1,5 @@
+import { formatText } from '../format-text.js';
+import copyText from './resources/cmb.json';
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter } from './types.js';
 
@@ -82,7 +84,7 @@ export class CmbAdapter implements AgentAdapter {
   private readonly timeoutMs: number;
 
   constructor(config: CmbConfig) {
-    if (!config.baseUrl || !config.cookie || !config.csrf) throw new Error('CMB baseUrl/cookie/csrf are required');
+    if (!config.baseUrl || !config.cookie || !config.csrf) throw new Error(copyText.missingConfig);
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
     this.cookie = config.cookie;
     this.csrf = config.csrf;
@@ -109,7 +111,7 @@ export class CmbAdapter implements AgentAdapter {
       });
       if (!response.ok) {
         const body = await response.text();
-        const error = new Error(`CMB ${response.status}: ${body.slice(0, 200)}`) as Error & { status?: number };
+        const error = new Error(formatText(copyText.request, response.status, body.slice(0, 200))) as Error & { status?: number };
         error.status = response.status;
         throw error;
       }
@@ -130,7 +132,7 @@ export class CmbAdapter implements AgentAdapter {
       })
     }, true);
     const id = result?.id || result?.thread?.id || result?.session?.id;
-    if (!id) throw new Error('CMB createSession returned no id');
+    if (!id) throw new Error(copyText.noSession);
     return { id: String(id) };
   }
 
@@ -143,7 +145,7 @@ export class CmbAdapter implements AgentAdapter {
       body: buffer
     }, true);
     const uploaded = result?.id || result?.upload?.id || result?.attachment?.id;
-    if (!uploaded) throw new Error('CMB upload returned no id');
+    if (!uploaded) throw new Error(copyText.upload);
     return String(uploaded);
   }
 
@@ -176,6 +178,6 @@ export class CmbAdapter implements AgentAdapter {
       if (text && text !== afterText) return text;
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
-    throw new Error('CMB reply timeout');
+    throw new Error(copyText.timeout);
   }
 }

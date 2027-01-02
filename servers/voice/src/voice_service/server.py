@@ -67,7 +67,8 @@ def create_app():
 
     @app.get("/client.js")
     async def client_script():
-        return FileResponse(Path(__file__).resolve().parent / "web" / "client.js", media_type="application/javascript")
+        web = Path(__file__).resolve().parent / "web"
+        return Response("\n".join((web / name).read_text(encoding="utf-8") for name in ("recorder.js", "client.js")), media_type="application/javascript")
 
     @app.get("/health")
     async def health():
@@ -93,7 +94,7 @@ def create_app():
         async for chunk in request.stream():
             raw.extend(chunk)
             if len(raw) > 25 * 1024 * 1024:
-                raise HTTPException(413, "音频过大")
+                raise HTTPException(413, "VOICE_TOO_LARGE")
         content_type = request.headers.get("Content-Type", "application/octet-stream")
         audio = bytes(raw)
         if protocol in ("local-whisper", "local-qwen"):
@@ -125,7 +126,7 @@ def create_app():
                 )
                 return {"text": str(result.get("text", "")).strip()}
             except Exception:
-                raise HTTPException(502, "本地语音识别失败") from None
+                raise HTTPException(502, "VOICE_LOCAL_RECOGNITION_FAILED") from None
         converted = None
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
@@ -160,13 +161,13 @@ def create_app():
                         data={"model": model},
                     )
             if response.status_code >= 400:
-                raise HTTPException(502, "ASR 服务失败")
+                raise HTTPException(502, "VOICE_ASR_FAILED")
             body = response.json()
             return {"text": str(body.get("text", "")).strip()}
         except HTTPException:
             raise
         except Exception:
-            raise HTTPException(502, "ASR 服务不可用") from None
+            raise HTTPException(502, "VOICE_RECOGNITION_UNAVAILABLE") from None
         finally:
             if converted:
                 try:
@@ -222,12 +223,18 @@ def create_app():
             raise HTTPException(400, "invalid noticeId")
         if (cancel and not key) or (not cancel and not text):
             raise HTTPException(400, "missing speech or noticeId")
+        context_text = body.get("contextText")
+        if context_text is not None and (
+            request.url.path != "/speak/session" or not key or cancel or not body.get("callId")
+            or not isinstance(context_text, str) or not context_text.strip()
+        ):
+            raise HTTPException(400, "invalid context update")
         for worker, nonce in list(active_workers.items()):
             if request.url.path == "/speak/session" and body.get("callId") != nonce:
                 continue
             if cancel:
                 worker.call_playback.withdraw(key)
-            elif not worker.call_playback.enqueue(text[:1000], key):
+            elif not worker.call_playback.enqueue(text[:1000], key, context_text[:1500] if context_text else None):
                 raise HTTPException(429, "playback queue full")
             return {"ok": True, "workers": len(active_workers)}
         raise HTTPException(409, "no active call")
@@ -260,7 +267,7 @@ def create_app():
         try:
             identity = verify_ticket(request.headers.get("Authorization", "").removeprefix("Bearer "), secret, used)
         except ValueError:
-            raise HTTPException(401, "语音会话凭据已失效，请重新打开") from None
+            raise HTTPException(401, "VOICE_EXPIRED") from None
         async with lock:
             if len(sessions) >= MAX_SESSIONS:
                 for stale_id, (stale_connection, stale_task) in list(sessions.items()):
@@ -272,18 +279,18 @@ def create_app():
                             pass
                         sessions.pop(stale_id, None)
                 if len(sessions) >= MAX_SESSIONS:
-                    raise HTTPException(429, "语音会话较多，请稍后重试")
+                    raise HTTPException(429, "VOICE_BUSY")
             raw = bytearray()
             async for chunk in request.stream():
                 raw.extend(chunk)
                 if len(raw) > 64000:
-                    raise HTTPException(413, "请求过大")
+                    raise HTTPException(413, "VOICE_REQUEST_TOO_LARGE")
             try:
                 data = json.loads(raw)
                 if data.get("type") != "offer" or not isinstance(data.get("sdp"), str):
                     raise ValueError("Invalid offer")
             except (ValueError, AttributeError):
-                raise HTTPException(400, "会话请求格式不正确") from None
+                raise HTTPException(400, "VOICE_MALFORMED") from None
 
             # Lazy imports keep health/session/tests independent of the media stack.
             from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
@@ -295,14 +302,14 @@ def create_app():
                 await asyncio.wait_for(connection.initialize(sdp=data["sdp"], type="offer"), 15)
             except Exception:
                 await connection.disconnect()
-                raise HTTPException(503, "语音连接初始化失败，请稍后重试") from None
+                raise HTTPException(503, "VOICE_INITIALIZATION_FAILED") from None
             try:
                 worker = build_pipeline(connection, identity)
                 active_workers[worker] = identity["nonce"]
             except Exception as error:
                 logging.getLogger(__name__).warning("voice_pipeline_unavailable error_type=%s", type(error).__name__)
                 await connection.disconnect()
-                raise HTTPException(503, "语音识别或播报服务未就绪") from None
+                raise HTTPException(503, "VOICE_UNAVAILABLE") from None
 
             loop = asyncio.get_running_loop()
             started = loop.time()
@@ -318,7 +325,7 @@ def create_app():
                     logging.getLogger("uvicorn.error").warning(
                         "voice_worker_failed exception=%s", type(error).__name__,
                     )
-                    connection.send_app_message({"type": "voice", "state": "error", "message": "语音连接已结束，请重新打开"})
+                    connection.send_app_message({"type": "voice", "state": "error", "code": "ended"})
                 finally:
                     active_workers.pop(worker, None)
                     logging.getLogger("uvicorn.error").info(

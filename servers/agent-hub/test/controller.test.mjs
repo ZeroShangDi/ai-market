@@ -184,7 +184,7 @@ test('stop targets only the active turn and waits for the provider response', as
     if (request.action === 'session.stop') {
       assert.equal(request.sessionId, 's1');
       stopped = true;
-      return {};
+      return { status: 'accepted' };
     }
     running();
     return { answer: { fingerprint: 'one', complete: false, failed: stopped } };
@@ -222,4 +222,221 @@ test('closed native request reports failed delivery instead of confirming an ans
     answers: { q: ['A'] }, confirm: async ok => { receipts.push(ok); }
   })), /closed/);
   assert.deepEqual(receipts, [false]);
+});
+
+test('task sessions isolate roots and resolve chained continuations after restart', async () => {
+  let created = 0;
+  const sent = [];
+  await fixture(async config => {
+    const first = new ControllerDialogue(config);
+    const send = (backend,id,parent) => backend.reply(id,[],{task:{id,parent,sessionMode:parent?'continue':'new'}});
+    await send(first,'a');
+    await send(first,'b');
+    await send(first,'c','a');
+    const restored = new ControllerDialogue(config);
+    await send(restored,'d','c');
+    await assert.rejects(send(restored,'d','b'), /重复/);
+    await assert.rejects(send(restored,'e','missing'));
+    assert.equal(created,2);
+    assert.deepEqual(sent,['s1','s2','s1','s1']);
+  }, req => {
+    if (req.action === 'session.create') return {id:'s'+ ++created};
+    if (req.action === 'session.prepare') return {prepared:true};
+    if (req.action === 'session.send') { sent.push(req.sessionId); return {status:'ok'}; }
+    return {messages:[], waitingForInput:false, answer:{text:'ok',fingerprint:String(sent.length),complete:true,failed:false}};
+  });
+});
+
+test('six independent Codex task windows can all be accepted before any completes', {timeout: 10000}, async () => {
+  const messages = new Map();
+  const tasks = Array.from({length: 6}, (_, i) => 'task-' + i);
+  await fixture(async config => {
+    const dialogue = new ControllerDialogue({...config, provider: 'codex'});
+    const ready = Promise.withResolvers(), gate = Promise.withResolvers();
+    const accepted = new Set();
+    const pending = tasks.map(id => dialogue.reply(id, [], {
+      task: {id, sessionMode: 'new'},
+      onQueued: () => ready.resolve(false),
+      onAccepted: async () => {
+        accepted.add(id);
+        if (accepted.size === tasks.length) ready.resolve(true);
+        await gate.promise;
+      }
+    }));
+    const allAccepted = await ready.promise;
+    gate.resolve();
+    const replies = await Promise.all(pending);
+    assert.equal(allAccepted, true);
+    assert.equal(messages.size, tasks.length);
+    assert.deepEqual(replies, tasks.map(id => 'done ' + id));
+  }, request => {
+    if (request.action === 'session.create') {
+      const id = 'session-' + messages.size;
+      messages.set(id, undefined);
+      return {id};
+    }
+    if (request.action === 'session.prepare') return {prepared: true};
+    if (request.action === 'session.send') {
+      messages.set(request.sessionId, request.body.text);
+      return {status: 'ok'};
+    }
+    const text = messages.get(request.sessionId);
+    return {messages: [], waitingForInput: false, answer: {text: 'done ' + text, fingerprint: text || 'empty', complete: true}};
+  });
+});
+
+test('rechecks transient terminal status without accepting a different turn', async()=>{
+  for(const fingerprint of ['same','other']){
+    let reads=0;
+    const control={readSession:async()=>({answer:++reads===1
+      ? {fingerprint:'same',failed:true}
+      : {fingerprint,complete:true,text:'ok'}})};
+    const result=waitForReply(control,'session','before');
+    if(fingerprint==='same') assert.equal((await result).answer.text,'ok');
+    else await assert.rejects(result,e=>e.code==='OUTCOME_UNKNOWN');
+    assert.equal(reads,2);
+  }
+});
+
+test('a native job can finish within its original unfinished turn', async () => {
+  let reads = 0;
+  const control = { readSession: async () => {
+    const running = ++reads === 1;
+    return {
+      messages: [{ role: 'user', id: 'u' }],
+      tasks: [{ id: 'job:1', status: running ? 'running' : 'idle' }],
+      answer: { fingerprint: 'same', complete: !running, text: running ? '' : 'report' }
+    };
+  } };
+  const result = await waitForReply(control, 'session', '', AbortSignal.timeout(4000));
+  assert.equal(result.answer.text, 'report');
+  assert.equal(reads, 2);
+});
+
+test('running task continuation queues before native acceptance and reuses one window', {timeout:10000}, async()=>{
+  const sent=[], accepted=[], gate=Promise.withResolvers(), ready=Promise.withResolvers();
+  let created=0, queued=0;
+  await fixture(async config=>{
+    const backend=new ControllerDialogue(config);
+    const first=backend.reply('原任务',[],{task:{id:'a',sessionMode:'new'},
+      onAccepted:async()=>{accepted.push('a');ready.resolve();await gate.promise;}});
+    await ready.promise;
+    const next=backend.reply('补充',[],{task:{id:'b',sessionMode:'continue',parent:'a'},
+      onQueued:()=>queued++,onAccepted:async()=>{accepted.push('b');}});
+    try {
+      assert.equal(queued,1);
+      assert.deepEqual(accepted,['a']);
+      assert.deepEqual(sent,['s1']);
+    } finally {gate.resolve();}
+    await Promise.all([first,next]);
+    assert.deepEqual(accepted,['a','b']);
+    assert.deepEqual(sent,['s1','s1']);
+    assert.equal(created,1);
+  },req=>{
+    if(req.action==='session.create') return {id:'s'+ ++created};
+    if(req.action==='session.prepare') return {prepared:true};
+    if(req.action==='session.send'){sent.push(req.sessionId);return {status:'ok'};}
+    return {messages:[],waitingForInput:false,answer:{text:'ok',fingerprint:String(sent.length),complete:true,failed:false}};
+  });
+});
+
+test('after confirmed stop and failed original turn, resume sends only to the bound task window', {timeout:10000}, async()=>{
+  const ready=Promise.withResolvers(), writes=[];
+  let stopped=false, resumed=false;
+  await fixture(async config=>{
+    const backend=new ControllerDialogue(config);
+    const signal=new AbortController().signal;
+    const first=backend.reply('run',[],{signal,task:{id:'a',sessionMode:'new'},onAccepted:async()=>ready.resolve()});
+    await ready.promise;
+    assert.equal(await backend.stopTurn(signal),true);
+    await assert.rejects(first,/未完成/);
+    assert.equal(await backend.stopTurn(signal),false);
+    const result=await backend.reply('resume',[],{task:{id:'b',sessionMode:'continue',parent:'a'}});
+    assert.equal(result,'done');
+    assert.deepEqual(writes,['create','stop:s1','send:s1']);
+  },req=>{
+    if(req.action==='session.create'){writes.push('create');return {id:'s1',initialMessageSent:true};}
+    if(req.action==='session.stop'){writes.push('stop:'+req.sessionId);stopped=true;return {status:'accepted'};}
+    if(req.action==='session.prepare') return {prepared:true};
+    if(req.action==='session.send'){writes.push('send:'+req.sessionId);resumed=true;return {status:'ok'};}
+    return {messages:[],waitingForInput:false,answer:resumed
+      ? {text:'done',fingerprint:'two',complete:true,failed:false}
+      : {fingerprint:'one',complete:false,failed:stopped}};
+  });
+});
+
+test('LLM origin is a per-message native header, including initial sends, tool follow-ups and voice continuation', async () => {
+  const { loadConversationPlugin } = await import('../dist/conversation-plugin.js');
+  const { questionPrompt } = (await import('../../../plugins/conversation-router/scope.cjs')).default;
+  const plugin = loadConversationPlugin();
+  const writes = [], trace = [];
+  let created = 0;
+  await fixture(async config => {
+    const agent = new ControllerDialogue(config);
+    const direct = {name:'llm', request:async rows => {
+      if (rows[0].content === questionPrompt)
+        return {content:JSON.stringify({waiting:rows[1].content === '请提供颜色？'})};
+      return {content:JSON.stringify({kind:'fact',answer:'蓝色'})};
+    }};
+    const delegate = (taskId, text, fromVoice, parentTask) => plugin.run({
+      agent, direct, mode:'auto',
+      turn:{taskId, text, fromVoice, attachments:[], trace:async (kind,value) => trace.push([kind,value])},
+      route:{target:'agent',reason:'fc-call',sessionMode:parentTask?'continue':'new',parentTask}
+    });
+    await delegate('first','按蓝色制作\n保留原格式',false);
+    await delegate('next','增加日期',true,'first');
+    await delegate('another','只读检查',true);
+    await plugin.run({agent,direct,mode:'agent',turn:{text:'直接输入',fromVoice:true,attachments:[]},
+      route:{target:'agent',reason:'agent'}});
+    assert.deepEqual(trace.filter(([kind])=>kind==='delegation').map(([,text])=>text),
+      ['按蓝色制作\n保留原格式','增加日期','只读检查']);
+    const supplement = writes[1][2].match(/^\[Workbench:LLM mid=([a-f0-9-]{36})\]\n蓝色$/);
+    assert.ok(supplement);
+    assert.equal(new Set(['first', 'next', 'another', supplement[1]]).size, 4);
+    assert.deepEqual(writes,[
+      ['create','s1','[Workbench:LLM mid=first]\n按蓝色制作\n保留原格式'],
+      ['send','s1',`[Workbench:LLM mid=${supplement[1]}]\n蓝色`],
+      ['send','s1','[Workbench:LLM:Voice mid=next]\n增加日期'],
+      ['create','s2','[Workbench:LLM:Voice mid=another]\n只读检查'],
+      ['send','s2','[Workbench:LLM:Voice mid=another]\n只读检查'],
+      ['create','s3','直接输入'],
+      ['send','s3','直接输入']
+    ]);
+  }, req => {
+    if (req.action === 'session.create') {
+      const id='s'+ ++created;
+      writes.push(['create',id,req.body.firstMessage]);
+      return {id, initialMessageSent:created===1};
+    }
+    if (req.action === 'session.prepare') return {prepared:true};
+    if (req.action === 'session.send') {
+      writes.push(['send',req.sessionId,req.body.text]);
+      return {status:'ok'};
+    }
+    return {messages:[],waitingForInput:false,answer:{text:writes.length===1?'请提供颜色？':'完成',fingerprint:String(writes.length),complete:true,failed:false}};
+  });
+});
+
+test('native window titles share daily numbering across agents, groups and restarts',async()=>{
+  const titles=[];
+  await fixture(async config=>{
+    const send=(provider,id,group,parent)=>new ControllerDialogue({...config,provider,
+      sessionFile:path.join(config.workspace,provider+'.json')}).reply('body',[],{
+      task:{id,sessionMode:parent?'continue':'new',parent},sessionSubject:id,taskGroup:group});
+    await send('one','alpha');
+    await send('one','beta','g1');
+    await send('two','gamma','g1');
+    await send('one','delta','g2');
+    await send('one','again',undefined,'alpha');
+    await send('two','more','g1');
+    assert.deepEqual(titles,['S1 · alpha','T1 · S2 · beta','T1 · S3 · gamma','T2 · S4 · delta','T1 · S5 · more']);
+    const {sessionTitle}=await import('../dist/session-title.js');
+    const tomorrow=new Date(); tomorrow.setDate(tomorrow.getDate()+1);
+    assert.equal(sessionTitle('next','g',config.workspace,tomorrow),'T1 · S1 · next');
+  },req=>{
+    if(req.action==='session.create'){titles.push(req.body.title);return {id:'s'+titles.length};}
+    if(req.action==='session.prepare')return {prepared:true};
+    if(req.action==='session.send')return {status:'ok'};
+    return {messages:[],waitingForInput:false,answer:{text:'ok',fingerprint:crypto.randomUUID(),complete:true,failed:false}};
+  });
 });

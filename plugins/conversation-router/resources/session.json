@@ -1,0 +1,6 @@
+{
+  "invalidBinding": "工具参数包含无效续聊绑定",
+  "pending": "请先在原会话处理待办",
+  "ambiguous": "请明确要继续的任务，或说明新开窗口",
+  "missingMode": "工具参数缺少会话选择"
+}

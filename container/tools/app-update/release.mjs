@@ -119,7 +119,11 @@ export function prepareRelease({ apk, baselineApk, keyFile, baseUrl, outDir, cha
   };
   let metadata = { release };
   if (schema === 2) {
-    const sequence = (oldMetadata?.schemaVersion === 2 ? oldMetadata.sequence : 0) + 1;
+    // Fresh staging directories have no counter. Use issuance time as a floor,
+    // retaining strict ordering for renewals in the same millisecond or clock drift.
+    const previous = oldMetadata?.schemaVersion === 2 ? oldMetadata.sequence : 0;
+    if (!Number.isSafeInteger(previous) || previous < 0) throw new Error('历史清单序号无效。');
+    const sequence = Math.max(now.getTime(), previous + 1);
     if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error('清单序号无效。');
     metadata = { schemaVersion: 2, sequence, issuedAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + 30 * 86400000).toISOString(),

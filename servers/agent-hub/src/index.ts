@@ -1,3 +1,6 @@
+import copyText from './resources/index.json';
+import { formatText } from './format-text.js';
+import { ContextSession } from './context-session.js';
 import { loadConversationPlugin } from './conversation-plugin.js';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -80,8 +83,13 @@ export function buildConfiguredEntry(config: AgentConfig): AgentEntry {
     case 'cmb-controller': {
       const endpoint = process.env.CMB_CONTROLLER_URL || '';
       const token = process.env.CMB_CONTROLLER_TOKEN || '';
-      if (!endpoint || !token) throw new Error('CMB 控制器未启动');
-      const dialogue = new ControllerDialogue({ endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage, workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`) });
+      if (!endpoint || !token) throw new Error(copyText.controller);
+      const capacity = process.env.HUB_AGENT_CONCURRENCY?.trim();
+      const dialogue = new ControllerDialogue({
+        concurrency: capacity ? Number(capacity) : undefined,
+        endpoint, token, provider: String(config.entry || id), createRequiresMessage: config.createRequiresMessage,
+        workspace: config.workspace, sessionFile: path.join(dataDir, `cmb-${id}-session.json`)
+      });
       return { ...base, controllerProvider: String(config.entry || id), state: 'stopped', dialogue: llmDialogue() || new UnconfiguredDialogue(), agent: dialogue };
     }
     case 'cmb': {
@@ -135,7 +143,7 @@ function buildRegistry(configuredAgents?: AgentConfig[]): AgentRegistry {
         return new AgentRegistry(entries);
       }
     } catch (error) {
-      console.warn(`HUB_AGENTS 不是合法 JSON：${(error as Error).message}`);
+      console.warn(formatText(copyText.invalidAgents, (error as Error).message));
     }
   }
   return new AgentRegistry([legacyEntry()]);
@@ -150,17 +158,19 @@ async function main() {
   const transcriber = voiceUrl && voiceToken ? createVoiceTranscriber(voiceUrl, voiceToken) : null;
   const config = llmConfig();
   const mode = loadConversationPlugin().normalizeMode(process.env.HUB_CONVERSATION_MODE, Boolean(config));
-  const chat = new ChatService(registry, transcriber, configuredRouter(config), mode);
+  const chat = new ChatService(registry, transcriber, configuredRouter(config), mode,
+    new ContextSession(path.join(dataDir, 'context-session.json')));
   const managed = Boolean(process.env.CMB_CONTROLLER_URL);
   let refreshingController = false;
   let link: AgentLinkClient | null = null;
   const hub = createHubServer({
-    stopTurn: (agent, id) => chat.stopTurn(agent, id),
+    stopTurn: (agent, id, memberId) => chat.stopTurn(agent, id, memberId),
     agentTests: process.env.CMB_CONTROLLER_URL && process.env.CMB_CONTROLLER_TOKEN ? new AgentTestManager({ endpoint: process.env.CMB_CONTROLLER_URL, token: process.env.CMB_CONTROLLER_TOKEN }) : undefined,
     dataDir,
     hostToken,
     host,
     port,
+    voiceGreeting: agent => chat.describeEvent('call_connected',agent,true),
     voiceTurn: (text, agentId, onText, signal, callId, history) => chat.voiceTurn(text, agentId, onText, signal, callId, history),
     routeTurn: (text) => chat.routeText(text),
     agents: () => registry.list(),
@@ -192,6 +202,7 @@ async function main() {
       baseUrl: linkUrl,
       hostToken: linkToken,
       cursorFile: path.join(dataDir, 'agent-link-cursor.json'),
+      recoveryNotice: agent => chat.describeEvent('restart_outcome_unknown', agent),
       onMessage: (message) => chat.handle(message)
     });
     chat.attach(link);
@@ -199,7 +210,7 @@ async function main() {
     try {
       await link.setAgents(registry.list(), managed);
     } catch (error) {
-      console.warn(`同步 Agent 列表失败：${(error as Error).message}`);
+      console.warn(formatText(copyText.syncFailed, (error as Error).message));
     }
     console.log(`agent-link: ${linkUrl} (${desktopName})`);
   } else {
@@ -215,7 +226,7 @@ async function main() {
         body: JSON.stringify({ action: 'clients' }), signal: AbortSignal.timeout(10000)
       });
       const value = await response.json() as any;
-      if (!response.ok) throw new Error('控制器不可用');
+      if (!response.ok) throw new Error(copyText.unavailable);
       for (const entry of registry.list().filter(item => item.kind === 'cmb-controller')) {
         const provider = registry.get(entry.id).controllerProvider || entry.id;
         const client = (value.clients || []).find((item: any) => item.id === provider);
@@ -252,6 +263,6 @@ async function main() {
 }
 
 if (require.main === module) void main().catch(error => {
-  console.error(error instanceof Error ? error.message : 'Agent Hub 启动失败');
+  console.error(error instanceof Error ? error.message : copyText.agent);
   process.exitCode = 1;
 });

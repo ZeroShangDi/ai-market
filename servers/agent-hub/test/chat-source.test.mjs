@@ -1,3 +1,4 @@
+import {narrate,narrated} from './event-model.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ChatService } from '../dist/chat.js';
@@ -9,8 +10,8 @@ function message(text, id = text, agent = 'dsh') {
 
 function setup({ withAgent = true } = {}) {
   const sent = [];
-  const direct = { name: 'llm', reply: async () => '直连回答' };
-  const agent = { name: 'dsh', reply: async () => '桌面回答' };
+  const direct = { name: 'llm', summarize:narrate, reply: async () => '直连回答' };
+  const agent = { name: 'dsh', reply: async (_,files,meta) => { await meta.onAccepted(); return '桌面回答'; } };
   const router = {
     route: async (turn) => ({
       target: turn.text.includes('天气') ? 'agent' : 'direct',
@@ -49,7 +50,7 @@ test('routing to an unavailable agent does not fabricate tool results using the 
   const { chat, sent } = setup({ withAgent: false });
   await chat.handle(message('查一下天气', 'm3'));
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /桌面 Agent 尚未就绪/);
+  const event=narrated(sent[0].text); assert.equal(event.kind,'not_dispatched'); assert.equal(event.agentAvailable,false);
   assert.equal(sent[0].source, undefined);
 });
 

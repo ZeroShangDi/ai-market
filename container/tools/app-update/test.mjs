@@ -101,12 +101,20 @@ test('v2 publication preserves the legacy release, advances renewal sequence and
   const envelope=JSON.parse(readFileSync(upgraded.manifest)),v2=JSON.parse(envelope.payload);
   assert(verify('RSA-SHA256',Buffer.from(envelope.payload),createPublicKey(readFileSync(f.options.keyFile)),Buffer.from(envelope.signature,'base64')));
   assert.deepEqual(v2.release,legacy);
-  assert.equal(v2.schemaVersion,2);assert.equal(v2.sequence,1);
+  assert.equal(v2.schemaVersion,2);assert.equal(v2.sequence,Date.parse(v2.issuedAt));
   assert.equal(v2.target.packageName,f.metadata.packageName);
   assert.equal(Date.parse(v2.expiresAt)-Date.parse(v2.issuedAt),30*86400000);
   prepareRelease(f.options);
   const renewed=JSON.parse(JSON.parse(readFileSync(upgraded.manifest)).payload);
-  assert.equal(renewed.schemaVersion,2);assert.equal(renewed.sequence,2);
+  assert.equal(renewed.schemaVersion,2);assert.equal(renewed.sequence, Math.max(v2.sequence + 1, Date.parse(renewed.issuedAt)));
   assert.deepEqual(renewed.release,legacy);
   assert.throws(()=>prepareRelease({...f.options,schemaVersion:1}),/降级/);
+});
+
+test('a fresh v2 staging directory does not restart the historical counter', t => {
+  const f = fixture(t);
+  const stage = prepareRelease({...f.options, schemaVersion:2, outDir:path.join(f.root,'new-stage')});
+  const record = JSON.parse(JSON.parse(readFileSync(stage.manifest)).payload);
+  assert.ok(record.sequence > 5);
+  assert.equal(record.sequence, Date.parse(record.issuedAt));
 });

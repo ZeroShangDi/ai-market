@@ -73,3 +73,58 @@ class SessionSpeechTests(unittest.IsolatedAsyncioTestCase):
         for i in range(10):
             self.assertTrue(playback.enqueue("通知", str(i)))
         self.assertFalse(playback.enqueue("额外通知", "overflow"))
+
+    async def test_result_visible_before_speech_and_not_reappended(self):
+        worker = AsyncMock()
+        playback = worker.call_playback = CallPlayback('')
+        token = 's' * 32
+        with patch.dict(os.environ, VOICE_HOST_TOKEN=token, VOICE_TICKET_SECRET=token):
+            app = create_app()
+        with patch.dict(active_workers, {worker: 'a'}, clear=True):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                         headers={'Authorization': 'Bearer ' + token}) as client:
+                data = dict(callId='a', noticeId='one', text='短句', contextText='完整回执')
+                self.assertEqual((await client.post('/speak', json=data)).status_code, 400)
+                self.assertEqual((await client.post('/speak/session', json={**data, 'callId':'b'})).status_code, 409)
+                playback.user = True
+                for _ in range(2):
+                    self.assertEqual((await client.post('/speak/session', json=data)).status_code, 200)
+                self.assertIsNone(playback.next_speech())
+                self.assertEqual(playback.take_context(), [{'role':'assistant', 'content':'完整回执'}])
+                playback.user = False
+                playback.ready_at = 0
+                frame = playback.next_speech()
+                self.assertFalse(frame.append_to_context)
+                self.assertEqual(frame.text, '短句')
+                await client.post('/speak/session', json=data)
+                self.assertFalse(playback.take_context())
+                self.assertFalse(playback.pending)
+
+    async def test_delivery_wakes_on_state_change_without_polling(self):
+        import asyncio
+        playback = CallPlayback('')
+        playback.waiting = True
+        playback.ready_at = 0
+        delivered = asyncio.Event()
+        frames = []
+
+        async def capture(frame):
+            frames.append(frame.text)
+            delivered.set()
+
+        playback.push_frame = capture
+        worker = asyncio.create_task(playback.drain())
+        try:
+            playback.enqueue('结果', 'notice', '结果')
+            await asyncio.sleep(0)
+            self.assertFalse(frames)
+            playback.waiting = False
+            await asyncio.wait_for(delivered.wait(), 1)
+            for i in range(150):
+                playback.withdraw(str(i))
+            playback.enqueue('结果', 'notice', '结果')
+            self.assertFalse(playback.pending)
+            self.assertEqual(frames, ['结果'])
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)

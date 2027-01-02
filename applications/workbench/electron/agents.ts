@@ -7,6 +7,7 @@ export interface AgentCatalogItem {
   id: string; name: string; icon: string; vendor: string; surface: string; createRequiresMessage: boolean; autoConnect?: boolean;
 }
 // Supported agents are declared by the controller plugin; discovery belongs to it.
+const { installGuidance } = require(path.resolve(__dirname, '../../../plugins/cmb-controller/workspace-guidance.cjs'));
 const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins/cmb-controller/plugin.json'), 'utf8'));
 export const AGENT_CATALOG: AgentCatalogItem[] = manifest.agents;
 let clients: ControllerClient[] = [];
@@ -47,6 +48,9 @@ export function hubAgentConfig(settings: WorkbenchSettings) {
 }
 export function ensureWorkspaces(settings: WorkbenchSettings): void {
   for (const agent of installedAgents(settings)) {
-    try { fs.mkdirSync(agent.workspace, { recursive: true }); } catch { /* Shown by the controller when opening a session. */ }
+    try {
+      fs.mkdirSync(agent.workspace, { recursive: true });
+      installGuidance(settings.workspaceRoot, agent.id, agent.workspace, { name: agent.name, permission: settings.permission });
+    } catch { console.warn('workspace_setup_failed', agent.id); }
   }
 }

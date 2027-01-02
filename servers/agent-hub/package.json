@@ -8,6 +8,7 @@
   "type": "commonjs",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test:voice-live": "npm run build && node ../../.agents/skills/agent-chat-test/scripts/voice-regression.mjs --live-model && node ../../.agents/skills/agent-chat-test/scripts/voice-regression.mjs --live-model --audio",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "npm run build && node dist/index.js"
   },

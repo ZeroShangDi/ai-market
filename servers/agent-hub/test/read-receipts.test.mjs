@@ -1,3 +1,4 @@
+import {narrate,narrated} from './event-model.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -38,12 +39,12 @@ test('fast backend confirms read only after a successful HTTP response; rejected
 
 test('classification and acknowledgement do not mark read; uncertain or unconfigured backend stays unread', async () => {
   const router = new TurnRouter(new LlmTextIntentRouter({ complete: async () => '{"target":"agent","needsSearch":false,"needsTask":true,"reason":"task"}' }), {complete: async () => JSON.stringify({notify:true,text:"模型提示"})});
-  const { chat, reads, sent } = setup({ name: 'llm', reply: async () => 'unused' }, { name: 'cmb', reply: async () => { throw new Error('unknown'); } }, router);
+  const { chat, reads, sent } = setup({ name: 'llm', summarize:narrate, reply: async () => 'unused' }, { name: 'cmb', reply: async () => { throw new Error('unknown'); } }, router);
   await chat.handle(incoming);
-  assert.equal(sent[0].source.reason, 'acknowledgement'); assert.deepEqual(reads, []);
-  assert.equal(sent[0].source.taskStatus, 'processing');
-  assert.equal(sent[1].source.taskId, incoming.id);
-  assert.equal(sent[1].source.taskStatus, 'failed');
+  assert.deepEqual(reads, []);
+  assert.equal(sent.length,1);
+  assert.equal(narrated(sent[0].text).kind,'not_dispatched'); assert.equal(narrated(sent[0].text).accepted,false);
+  assert.notEqual(sent[0].source?.taskStatus,'processing');
   const missing = setup(new UnconfiguredDialogue(), null);
   await missing.chat.handle(incoming); assert.deepEqual(missing.reads, []);
 });
@@ -57,5 +58,5 @@ test('confirmed read survives a later answer failure; old adapters confirm only 
 
 test('successful read-only status query confirms the input without sending an Agent message', async () => {
   const { chat, reads } = setup(new UnconfiguredDialogue(), { name: 'cmb', read: async () => ({ kind: 'unbound', query: 'status' }), reply: async () => { throw new Error('must not send'); } });
-  await chat.handle({ ...incoming, text: '查询任务进度' }); assert.deepEqual(reads, [['in-1']]);
+  await chat.handle({ ...incoming, query:'status', text: '查询任务进度' }); assert.deepEqual(reads, [['in-1']]);
 });

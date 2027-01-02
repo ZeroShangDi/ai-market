@@ -27,7 +27,7 @@ export interface MessageOrigin {
   backend?: string;
   reason?: string;
   taskId?: string;
-  taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted';
+  taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted';
 }
 
 export interface ChatAttachment {
@@ -39,12 +39,15 @@ export interface ChatAttachment {
 }
 
 export interface ChatMessage {
+  memberId?: string;
+  mentions?: string[];
   id: string;
   type: ChatMessageType;
   side?: 'me' | 'other';
   time: number;
   text?: string;
   src?: string;
+  turns?: import('../modules/voice/transcript').VoiceTranscript[];
   duration?: number;
   name?: string;
   size?: number;
@@ -64,11 +67,20 @@ export function statusText(status: AgentStatus): string {
   return '离线';
 }
 
+export function isTaskResult(message:ChatMessage) {
+  return message.side==='other' && message.origin?.taskStatus==='completed' && !!message.text &&
+    ['fc-call','group-all','fc-plan'].includes(message.origin.reason || '');
+}
+
 export function originText(origin?: MessageOrigin): string {
   if (!origin) return '';
+  if (origin.reason === 'delegation') return '委派原文';
+  if (origin.reason === 'member-question') return '成员提问';
+  if (origin.reason === 'coordinator-answer') return '总控答复';
+  if (origin.reason === 'queued') return '排队记录';
   if (origin.reason === 'acknowledgement') {
     if (!origin.taskStatus) return '已交接';
-    return { processing: '处理中', completed: '已完成', failed: '处理失败', interrupted: '已中断' }[origin.taskStatus];
+    return { processing: '处理中', waiting: '待补充', completed: '已返回结果', failed: '处理失败', interrupted: '已中断' }[origin.taskStatus];
   }
   if (origin.target === 'agent') return '桌面 Agent';
   return '直连 LLM';

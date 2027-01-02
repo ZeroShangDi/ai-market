@@ -1,3 +1,4 @@
+import copyText from './resources/agents.json';
 import type { DialogueBackend } from './dialogue.js';
 
 /** 一个桌面可接入的 Agent；一条链路里可以有多条。 */
@@ -36,7 +37,7 @@ export class AgentRegistry {
   get(id?: string): AgentEntry {
     const key = id || this.order[0];
     const entry = this.entries.get(key);
-    if (!entry) throw new Error('Agent 已停用或不存在');
+    if (!entry) throw new Error(copyText.unavailable);
     return entry;
   }
 

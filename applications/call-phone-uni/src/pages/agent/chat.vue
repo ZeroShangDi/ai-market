@@ -1,5 +1,8 @@
 <template>
   <view class="chat-page"><PromptHost />
+    <view v-if="activeVoice" class="voice-return" role="button" aria-label="返回语音通话" @tap.stop="back">
+      <ChatIcon name="phone" :size="24" color="#fff" />
+    </view>
     <view class="chat-head">
       <view class="status-space" />
       <view class="head-row">
@@ -28,16 +31,21 @@
 
         <view class="actions">
           <view v-if="runningTurn || queuedTurn" class="action" role="button" :aria-label="runningTurn ? '停止当前任务' : '取消首条排队消息'" @tap="stopTurn">■</view>
-          <view v-if="remote" class="action" role="button" aria-label="语音通话" @tap="startCall">
+          <view v-if="remote && !isGroup" class="action" role="button" aria-label="语音通话" @tap="startCall">
             <ChatIcon name="phone" :size="20" color="#1a1f2e" />
           </view>
-          <view class="action" role="button" aria-label="更多" @tap="openMenu">
+          <view v-if="!isGroup" class="action" role="button" aria-label="更多" @tap="openMenu">
             <ChatIcon name="more" :size="20" color="#1a1f2e" />
           </view>
         </view>
       </view>
     </view>
 
+    <view v-if="results.length" class="todo-strip" role="button" @tap="jumpResult">
+      <text class="todo-count">@我 · {{ results.length }}</text>
+      <text class="todo-title">{{ results[results.length-1].text }}</text>
+      <AppIcon name="chevron-right" :size="15" color="#3156bf" />
+    </view>
     <view v-if="pendingQuestions.length" class="todo-strip" role="button" @tap="jumpQuestion">
       <text class="todo-count">待回答 {{ pendingQuestions.length }}</text>
       <text class="todo-title">{{ pendingQuestions[0].text }}</text>
@@ -54,13 +62,21 @@
       @scroll="onMessagesScroll"
       @scrolltolower="onScrollToLower"
     >
-      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id }">
+      <view v-for="message in messages" :key="message.id" :id="`msg-${message.id}`" :class="{ highlighted: highlighted === message.id, 'unseen-result': unseenIds.has(message.id) }">
+        <view v-if="isGroup && message.side === 'other'" class="member-label">
+          {{ memberName(message.memberId) }}
+          <text v-if="message.side === 'other' && message.memberId && message.origin?.reason === 'acknowledgement' && message.origin.taskId && message.origin.taskStatus === 'processing'"
+            role="button" class="stop-member-task" @tap="confirmGroupStop(message.id)">停止任务</text>
+        </view>
         <ChatMessage
           :message="message"
+          :mention-labels="message.mentions?.map(memberName)"
           :peer="peer"
           @question="openQuestion"
           @longpress="onLongPress"
           @preview="previewImage"
+          :replay-state="replayState"
+          @replay="playCall"
           @play-voice="playVoice"
           @play-video="playVideo"
           @open-file="openFile"
@@ -76,6 +92,9 @@
         <text class="draft-name">{{ attachmentDraft.name }}</text>
         <view class="draft-remove" role="button" aria-label="移除附件" :aria-disabled="sending" @tap="removeAttachment">×</view>
       </view>
+      <scroll-view v-if="isGroup && mentionAt >= 0" scroll-y class="mention-list">
+        <view v-for="id in mentionOptions" :key="id" role="button" @tap="insertMember(id)">@{{ memberName(id) }}</view>
+      </scroll-view>
       <view class="input-bar">
         <view class="bar-btn" role="button" :aria-label="voiceMode ? '切换键盘' : '切换语音'" @tap="toggleVoice">
           <ChatIcon :name="voiceMode ? 'keyboard' : 'mic'" :size="24" color="#1a1f2e" />
@@ -85,6 +104,8 @@
           <textarea
             v-if="!voiceMode"
             v-model="draft"
+            :cursor="draftCursor"
+            @input="onDraftInput"
             class="input"
             :maxlength="4000"
             :disabled="sending"
@@ -126,7 +147,7 @@
 
     <view v-if="menuVisible" class="menu-mask" @tap="closeMenu">
       <view class="menu-sheet" @tap.stop>
-        <view class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
+        <view v-if="!isGroup" class="menu-danger" role="button" aria-label="解绑设备" @tap="unbindRemote">
           <AppIcon name="unbind" :size="20" color="#d92d20" />
           <text>解绑设备</text>
         </view>
@@ -137,7 +158,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, shallowRef } from 'vue';
+import { mentionParts } from '@/modules/chat-mentions';
+import { isTaskResult } from '@/types/chat';
+import { computed, getCurrentInstance, watch, nextTick, onUnmounted, ref, shallowRef } from 'vue';
 import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
 import AppIcon from '@/components/AppIcon.vue';
 import ChatAvatar from '@/components/chat/ChatAvatar.vue';
@@ -152,7 +175,12 @@ import { promptState } from '@/services/prompt-store';
 import { reconcileInteractions } from '@/modules/chat-interactions';
 import { agentAvatar } from '@/modules/agent-avatar';
 import { applyReadReceipts } from '@/modules/read-receipts';
-import { loadCallRecords, callRecordText } from '@/modules/call-history';
+import { chatTime as callEndTime } from '@/components/chat/format';
+import { createReplay } from '@/modules/voice/replay';
+// #ifdef H5
+import { readBrowserClip } from '@/modules/voice/clip-store';
+// #endif
+import { loadCallRecords, callMessages } from '@/modules/call-history';
 import { audioSeconds, recordingSeconds, isThinking } from '@/modules/chat-media';
 import { chatHistory } from '@/modules/chat-history';
 import { createDraftDelivery, MAX_ATTACHMENT_SIZE, type DraftAttachment } from '@/modules/chat-draft';
@@ -165,11 +193,12 @@ import {
   uploadAttachment,
   AgentLinkError,
   fetchMessages,
-  findBinding,
+  findRouteBinding,
   fetchLinkStatus,
   bindingConnection,
   removeDesktopBindings,
   sendMessage,
+  stopGroupTask,
   unbindAgent,
   updateBinding,
   waitMessages,
@@ -188,6 +217,46 @@ const peer = ref({
 });
 
 const remote = ref<AgentLinkBinding | null>(null);
+const isGroup = computed(() => remote.value?.agentId === '@workgroup');
+const members = ref<Array<{ id: string; name: string }>>([]);
+const mentionAt = ref(-1);
+const draftCursor = ref(-1);
+const mentioned = new Map<string,string>();
+const mentionOptions = computed(()=>['@coordinator','@all',...members.value.map(item=>item.id)]);
+function memberName(id?: string) {
+  if (!id || id === '@coordinator') return '总控';
+  if (id === '@all') return '全体';
+  const row = members.value.find(item => item.id === id);
+  if (!row) return id;
+  return members.value.some(item => item.id !== id && item.name === row.name) || ['总控','全体'].includes(row.name) ? row.name + '(' + id + ')' : row.name;
+}
+function onDraftInput(event: Event) {
+  if (!isGroup.value) return;
+  const {value,cursor}=(event as CustomEvent<{value:string;cursor:number}>).detail;
+  draftCursor.value=-1;
+  mentionAt.value=value[cursor-1]==='@' ? cursor-1 : -1;
+  const active = new Set(mentionParts(value, mentioned.keys()).filter(part => part.mention).map(part => part.text));
+  for (const token of mentioned.keys()) if (!active.has(token)) mentioned.delete(token);
+}
+function insertMember(id:string) {
+  const start=mentionAt.value;
+  if (draft.value[start]!=='@') return;
+  const token='@'+memberName(id);
+  draft.value=draft.value.slice(0,start)+token+' '+draft.value.slice(start+1);
+  mentioned.set(token,id);
+  draftCursor.value=start+token.length+1;
+  mentionAt.value=-1;
+}
+function draftTargets() {
+  const tokens = mentionParts(draft.value, mentioned.keys()).filter(part => part.mention);
+  const ids = [...new Set(tokens.map(part => mentioned.get(part.text)!))];
+  if (ids.some(id=>!mentionOptions.value.includes(id)) ||
+      (ids.length>1 && ids.some(id=>id==='@all'||id==='@coordinator'))) {
+    uni.showToast({title:'请检查提及成员，全体或总控需单独提及',icon:'none'});
+    return;
+  }
+  return ids;
+}
 const messages = ref<ChatMessageItem[]>([]);
 const draft = ref('');
 const attachmentDraft = shallowRef<DraftAttachment>();
@@ -204,9 +273,41 @@ const pendingQuestions = computed(() => messages.value.filter(item => item.quest
 const highlighted = ref('');
 let highlightTimer: ReturnType<typeof setTimeout>;
 
-function jumpQuestion() {
-  const pending = pendingQuestions.value;
-  const jump = (item: ChatMessageItem) => {
+const pageInstance = getCurrentInstance()?.proxy;
+const resultKey = computed(() => 'seen-results.v1:' + JSON.stringify([remote.value?.baseUrl, remote.value?.agentId]));
+const viewed = ref(new Set<string>());
+const pageVisible = ref(false);
+const results = computed(() => messages.value.filter(row => isTaskResult(row) && !viewed.value.has(row.id)));
+const unseenIds = computed(() => new Set(results.value.map(row => row.id)));
+function acknowledge(id: string) {
+  if (!unseenIds.value.has(id)) return;
+  viewed.value.add(id);
+  try { uni.setStorageSync(resultKey.value, [...viewed.value]); } catch { /* Keep in-memory reads. */ }
+}
+function jumpResult() {
+  const row = results.value[results.value.length - 1];
+  if (!row) return;
+  acknowledge(row.id);
+  jump(row);
+}
+watch(resultKey, key => {
+  let ids: string[] = [];
+  try { const stored = uni.getStorageSync(key); if (Array.isArray(stored)) ids = stored; } catch {}
+  viewed.value = new Set(ids);
+}, { flush: 'sync' });
+watch([pageVisible, () => JSON.stringify([...unseenIds.value])], (_, __, cleanup) => {
+  if (!pageVisible.value || !results.value.length) return;
+  const observer = uni.createIntersectionObserver(pageInstance, { observeAll: true, thresholds: [0, 0.01, 0.1, 0.5] });
+  let active = true;
+  cleanup(() => { active = false; observer.disconnect(); });
+  observer.relativeTo('.messages').observe('.unseen-result', (entry: any) => {
+    if (active && pageVisible.value && entry.intersectionRatio > 0 &&
+        (entry.intersectionRatio >= 0.5 || entry.intersectionRect.height >= 32)) {
+      acknowledge(entry.id.slice(4));
+    }
+  });
+}, { flush: 'post' });
+function jump(item:ChatMessageItem) {
     clearTimeout(bottomTimer);
     clearTimeout(highlightTimer);
     stickToBottom = false;
@@ -214,7 +315,9 @@ function jumpQuestion() {
     highlighted.value = item.id;
     nextTick(() => { anchor.value = 'msg-' + item.id; });
     highlightTimer = setTimeout(() => { highlighted.value = ''; }, 1800);
-  };
+}
+function jumpQuestion() {
+  const pending = pendingQuestions.value;
   if (pending.length === 1) jump(pending[0]);
   else if (pending.length) uni.showActionSheet({
     itemList: pending.map(item => (item.text || '待回答').slice(0, 30)),
@@ -241,6 +344,22 @@ const holding = ref(false);
 const menuVisible = ref(false);
 const runningTurn = ref('');
 const queuedTurn = ref('');
+function confirmGroupStop(receiptId: string) {
+  const binding = remote.value;
+  if (!binding || !isGroup.value) return;
+  uni.showModal({
+    title:'停止这条回执对应的任务？',confirmText:'请求停止',
+    success:async choice=>{
+      if (!choice.confirm || disposed || remote.value !== binding) return;
+      try {
+        await stopGroupTask(binding,receiptId);
+        if (!disposed) uni.showToast({title:'已请求停止',icon:'none'});
+      } catch {
+        if (!disposed) uni.showToast({title:'未确认停止，请核对原会话',icon:'none'});
+      }
+    }
+  });
+}
 async function stopTurn() {
   const target = runningTurn.value || queuedTurn.value;
   if (!remote.value || !target) return;
@@ -299,11 +418,19 @@ const latestOrigin = computed<MessageOrigin | undefined>(() => {
 
 const routeLabel = computed(() => {
   const origin = latestOrigin.value;
-  return origin ? originText(origin) : '自动路由';
+  return origin ? originText(origin) : '智能总控';
 });
 
 
+const activeVoice = ref(false);
+function voiceFinished() {
+  if (!activeVoice.value) return;
+  activeVoice.value = false;
+  mergeCallHistory();
+}
 onLoad((options = {}) => {
+  activeVoice.value = options.activeVoice === '1' && getCurrentPages().some(page => page.route === 'pages/call/voice');
+  if (activeVoice.value) uni.$on('voice-call-finished', voiceFinished);
   keyboardHandler = (result) => {
     keyboardChanging = true;
     clearTimeout(keyboardTimer);
@@ -318,7 +445,7 @@ onLoad((options = {}) => {
   setTimeout(measureMessagesView, 120);
 
   if (options.remote === '1') {
-    const binding = findBinding(options.agentId || '', options.baseUrl ? decodeURIComponent(options.baseUrl) : undefined);
+    const binding = findRouteBinding(options.agentId || '', options.baseUrl);
     if (!binding) {
       uni.showToast({ title: '配对不存在，请重新扫码', icon: 'none' });
       setTimeout(() => uni.navigateBack(), 600);
@@ -329,7 +456,7 @@ onLoad((options = {}) => {
       id: binding.agentId,
       name: binding.name,
       color: binding.icon === 'dsh' ? '#e8eeff' : '#294fdb',
-      typeLabel: '本地 Agent',
+      typeLabel: binding.agentId === '@coordinator' ? '总控' : isGroup.value ? '工作群' : '本地 Agent',
       status: 'checking',
       avatar: agentAvatar(binding, false),
       fallbackAvatar: agentAvatar(binding, false)
@@ -341,7 +468,17 @@ onLoad((options = {}) => {
   messages.value = [{ id: 'system', type: 'system', text: '请从 Agent 列表打开会话', time: Date.now() }];
 });
 
+function refreshCallClips(id: string) {
+  const binding = remote.value;
+  const row = messages.value.find(item => item.id === id && item.type === 'call');
+  if (!binding || !row) return;
+  const stored = loadCallRecords(binding).find(item => item.id === id);
+  if (stored) row.turns = stored.turns;
+}
+uni.$on?.('local-call-clips-ready', refreshCallClips);
+
 onShow(() => {
+  pageVisible.value = true;
   if (!remote.value) return;
   mergeCallHistory();
   startRemotePolling();
@@ -349,12 +486,18 @@ onShow(() => {
 });
 
 onHide(() => {
+  pageVisible.value = false;
+  replay.stop();
   stopRemotePolling();
   stopStatusPolling();
   cancelRecording();
 });
 
 onUnmounted(() => {
+  pageVisible.value = false;
+  replay.stop();
+  uni.$off?.('local-call-clips-ready', refreshCallClips);
+  uni.$off?.('voice-call-finished', voiceFinished);
   disposed = true;
   cleanupPicker?.();
   // An in-flight upload still owns its source until it settles.
@@ -396,7 +539,8 @@ async function refreshStatus() {
     queuedTurn.value = status.channel?.queuedId || '';
     if (!remoteReady) void loadRemote();
     const agent = status.agents?.find(item => item.id === binding.agentId);
-    const available = !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
+    if (isGroup.value && !sending.value) members.value = (status.agents || []).filter(item => !item.state || item.state === 'ready');
+    const available = binding.agentId === '@coordinator' ? !!status.coordinator : isGroup.value ? !!status.workgroup && !!members.value.length : !Array.isArray(status.agents) || Boolean(agent && (!agent.state || agent.state === 'ready'));
     peer.value.status = available ? bindingConnection(binding) : 'offline';
     if (messages.value.some(item => item.side === 'me' && item.read === false && item.type !== 'call')) {
       const page = await fetchMessages(binding, 0);
@@ -471,7 +615,11 @@ function mergeCallHistory() {
   if (!binding) return;
   const known = new Set(messages.value.map(item => item.id));
   for (const record of loadCallRecords(binding)) {
-    if (!known.has(record.id)) messages.value.push({ id: record.id, type: 'call', side: 'me', text: callRecordText(record), time: record.startedAt, duration: record.duration });
+    for (const item of callMessages(record, callEndTime)) {
+      if (known.has(item.id)) continue;
+      known.add(item.id);
+      messages.value.push(item);
+    }
   }
   messages.value.sort((a, b) => a.time - b.time);
 }
@@ -613,23 +761,27 @@ async function sendText() {
     panel.value = '';
     return;
   }
+  const mentions = draftTargets();
+  if (!mentions) return;
   sending.value = true;
   panel.value = '';
   try {
-    const sent = await delivery.send(`${binding.baseUrl}#${binding.agentId}`, text, selected,
+    const sent = await delivery.send(JSON.stringify([binding.baseUrl, binding.agentId, mentions]), text, selected,
       () => uploadAttachment(binding, selected!.path, selected!.name, selected!.mime),
       (body, clientId, attachment) => sendMessage(binding, body, clientId, {
-        type: selected?.type || 'text', attachments: attachment ? [attachment] : []
+        mentions, type: selected?.type || 'text', attachments: attachment ? [attachment] : []
       }));
     if (!sent) return;
     const { result, uploaded } = sent;
     if (!disposed) {
       const known = messages.value.find(item => item.id === result.id);
       if (!known) messages.value.push(...chatHistory([{
-        id: result.id, seq: result.seq, direction: 'in', at: Date.now(), text, read: false,
+        id: result.id, seq: result.seq, mentions, direction: 'in', at: Date.now(), text, read: false,
         type: selected?.type || 'text', attachments: uploaded ? [uploaded] : []
       }], id => fileUrl(binding, id)));
       draft.value = '';
+      mentioned.clear();
+      mentionAt.value=-1;
       clearAttachment();
       activityTimer = setTimeout(() => void refreshStatus(), 400);
       peer.value.status = bindingConnection(binding);
@@ -679,6 +831,7 @@ function deleteEmoji() {
 }
 
 function startCall() {
+  if (activeVoice.value) return back();
   if (!remote.value) return;
   closePanels();
   uni.navigateTo({ url: `/pages/call/voice?agentId=${encodeURIComponent(remote.value.agentId)}&baseUrl=${encodeURIComponent(remote.value.baseUrl)}&name=${encodeURIComponent(peer.value.name)}` });
@@ -932,15 +1085,22 @@ async function pickFile() {
 }
 
 async function sendVoice(path: string, duration: number, mime = 'audio/mpeg') {
-  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false });
+  const destinations = draftTargets();
+  if (!destinations) return;
+  const local = pushMessage({ type: 'voice', side: 'me', duration, src: path, read: false, memberId: destinations[0], mentions: destinations });
   const binding = remote.value;
   if (!binding) return;
   try {
     const attachment = await uploadAttachment(binding, path, mime === 'audio/webm' ? 'voice.webm' : 'voice.mp3', mime);
     local.src = fileUrl(binding, attachment.id);
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const result = await sendMessage(binding, '', clientId, { attachments: [attachment], type: 'audio', duration });
+    const result = await sendMessage(binding, '', clientId, { mentions: destinations, attachments: [attachment], type: 'audio', duration });
     local.id = result.id;
+    if (destinations.length) {
+      draft.value = mentionParts(draft.value, mentioned.keys()).filter(part => !part.mention).map(part => part.text).join('');
+      draft.value=draft.value.trim();
+      mentioned.clear();
+    }
     activityTimer = setTimeout(() => void refreshStatus(), 400);
     updateBinding(binding.agentId, { lastMessage: '[语音]', lastAt: Date.now() }, binding.baseUrl);
   } catch {
@@ -1014,7 +1174,55 @@ function previewImage(message: { src?: string }) {
   if (message.src) uni.previewImage({ urls: [message.src] });
 }
 
+const replay = createReplay(() => {
+  // #ifdef H5
+  const audio = new Audio();
+  let src = '', url = '', disposed = false;
+  let failed = () => {};
+  return {
+    set src(value: string) { src = value; },
+    get src() { return src; },
+    onEnded(fn:()=>void) { audio.onended = fn; },
+    onError(fn:()=>void) { failed = fn; audio.onerror = fn; },
+    play() {
+      void readBrowserClip(src.slice(4)).then(blob=>{
+        if (disposed) return;
+        url = URL.createObjectURL(blob);
+        audio.src = url;
+        return audio.play();
+      }).catch(failed);
+    },
+    destroy() {
+      disposed = true;
+      audio.onended = audio.onerror = null;
+      audio.pause();
+      if (url) URL.revokeObjectURL(url);
+    }
+  };
+  // #endif
+  // #ifndef H5
+  return uni.createInnerAudioContext();
+  // #endif
+}, () => uni.showToast({title:'无法播放本机原声',icon:'none'}));
+const replayState = replay.current;
+function playCall(message: ChatMessageItem, index?: number) {
+  if (message.type !== 'call' || !message.turns) return;
+  audioPlayer?.stop();
+  const clips = message.turns.map(turn => {
+    const src = turn.localClip;
+    if (!src) return;
+    // #ifdef H5
+    return src.startsWith('idb:call-') ? src : undefined;
+    // #endif
+    // #ifndef H5
+    return /^file:\/\/\/[^?#]+\/no_backup\/voice-clips\/[a-f0-9-]+\.wav$/.test(src || '') ? src : undefined;
+    // #endif
+  });
+  replay.toggle(message.id,clips,index);
+}
+
 function playVoice(message: ChatMessageItem) {
+  replay.stop();
   if (!message.src) return;
   audioPlayer?.stop();
   audioPlayer?.destroy();
@@ -1048,6 +1256,12 @@ function back() {
 </script>
 
 <style scoped lang="scss">
+.voice-return {
+  position: fixed; right: 16px; top: calc(var(--status-bar-height, 0px) + 88px);
+  width: 52px; height: 52px; border-radius: 50%; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+  background: #12885c; border: 2px solid #fff; box-shadow: 0 4px 14px rgba(10,73,49,.25);
+}
 .attachment-draft { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid #e9edf4; }
 .draft-image { width: 42px; height: 42px; border-radius: 6px; flex-shrink: 0; }
 .draft-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: #465268; }
@@ -1179,6 +1393,11 @@ function back() {
   border-top: 1px solid #e9edf4;
   padding-bottom: env(safe-area-inset-bottom);
 }
+.member-label { font-size: 12px; margin: 8px 48px 0; color: #506483; }
+.stop-member-task { color: #ad3838; padding: 8px 12px; }
+.member-label.mine { text-align: right; }
+.mention-list { max-height: 190px; background: white; color: #165fc6; }
+.mention-list view { padding: 10px 16px; font-size: 15px; }
 .input-bar {
   display: flex;
   align-items: flex-end;

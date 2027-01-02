@@ -40,10 +40,10 @@ class VoiceStates(FrameProcessor):
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
         if isinstance(frame, ErrorFrame):
-            self.connection.send_app_message({"type": "voice", "state": "warning", "message": "这次语音处理失败，可以继续说话或让我再说一次"})
+            self.connection.send_app_message({"type": "voice", "state": "warning", "code": "processingFailed"})
         elif direction == FrameDirection.DOWNSTREAM:
             if type(frame) is AggregatedTextFrame and frame.will_be_spoken and frame.text.strip():
-                self.connection.send_app_message({"type": "transcript", "role": "assistant", "text": frame.text[:6000]})
+                self.connection.send_app_message({"type": "transcript", "eventId": str(frame.id), "role": "assistant", "text": frame.text[:6000]})
             elif isinstance(frame, VADUserStartedSpeakingFrame):
                 self.connection.send_app_message({"type": "voice", "state": "listening", "event": "user_started"})
             elif isinstance(frame, BotStartedSpeakingFrame):
@@ -65,6 +65,25 @@ class HubDialogue(FrameProcessor):
         self.hub_token = hub_token
         self.agent = agent
 
+    @staticmethod
+    def history(messages):
+        # Bound the transport without losing the opening user turn on overflow.
+        rows = [{"role": m["role"], "content": m["content"][:1500]}
+                for m in messages if m.get("role") in ("user", "assistant")
+                and isinstance(m.get("content"), str) and m["content"].strip()]
+        first = next((i for i, row in enumerate(rows) if row["role"] == "user"), 0)
+        rows = rows[first:]
+        if not rows:
+            return []
+        budget = 24000 - len(rows[0]["content"])
+        tail = []
+        for row in reversed(rows[1:]):
+            budget -= len(row["content"])
+            if budget < 0 or len(tail) >= 255:
+                break
+            tail.append(row)
+        return [rows[0], *reversed(tail)]
+
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM and isinstance(frame, LLMContextFrame):
@@ -74,15 +93,15 @@ class HubDialogue(FrameProcessor):
             text = messages[-1]["content"].strip()
             if not text:
                 return
-            history = [{"role": item["role"], "content": item["content"][:1500]}
-                       for item in messages[-12:-1] if item.get("role") in ("user", "assistant")
-                       and isinstance(item.get("content"), str)]
+            updates = self.playback.take_context() if self.playback else []
+            history = self.history([*messages[:-1], *updates])
             frame.context.set_messages(history + [{"role": "user", "content": text}])
-            self.connection.send_app_message({"type": "transcript", "role": "user", "text": text[:6000]})
+            self.connection.send_app_message({"type": "transcript", "eventId": str(frame.id), "role": "user", "text": text[:6000]})
             self.connection.send_app_message({"type": "voice", "state": "thinking"})
             if self.playback:
                 self.playback.waiting = True
             started = False
+            stage = "request"
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=90), trust_env=False) as client:
                     async with client.stream(
@@ -91,6 +110,7 @@ class HubDialogue(FrameProcessor):
                         json={"text": text, "history": history, "agent": self.agent, "stream": True, "callId": self.call_id},
                     ) as response:
                         response.raise_for_status()
+                        stage = "decode"
                         complete = False
                         if response.headers.get("content-type", "").startswith("application/x-ndjson"):
                             async for line in response.aiter_lines():
@@ -98,6 +118,11 @@ class HubDialogue(FrameProcessor):
                                     continue
                                 event = json.loads(line)
                                 if event.get("type") == "error":
+                                    stage = {
+                                        "VOICE_MODEL_FAILED": "hub_model",
+                                        "VOICE_ROUTE_FAILED": "hub_route",
+                                        "VOICE_OUTCOME_UNKNOWN": "outcome_unknown",
+                                    }.get(event.get("error"), "hub_error")
                                     raise RuntimeError("hub stream failed")
                                 text = str(event.get("text", ""))
                                 if event.get("type") == "done":
@@ -112,6 +137,7 @@ class HubDialogue(FrameProcessor):
                                         started = True
                                     await self.push_frame(TextFrame(text=text), direction)
                             if not complete:
+                                stage = "missing_done"
                                 raise RuntimeError("hub stream incomplete")
                         else:
                             # Older hubs can still return the complete JSON reply.
@@ -122,11 +148,12 @@ class HubDialogue(FrameProcessor):
                                 await self.push_frame(TextFrame(text=answer), direction)
             except Exception as error:
                 logging.getLogger("uvicorn.error").warning(
-                    "voice_turn_failed exception=%s status=%s",
-                    type(error).__name__, getattr(getattr(error, "response", None), "status_code", None),
+                    "voice_turn_failed exception=%s status=%s stage=%s started=%s",
+                    type(error).__name__, getattr(getattr(error, "response", None), "status_code", None), stage, started,
                 )
                 self.connection.send_app_message({
-                    "type": "voice", "state": "warning", "message": "这次语音回复中断，可以继续说话",
+                    "type": "voice", "state": "warning",
+                    "code": "unknown" if stage == "outcome_unknown" else "interrupted",
                 })
             finally:
                 if self.playback:
@@ -160,16 +187,21 @@ def build_transport_only(connection):
     return worker
 
 
+def turn_stop_strategy():
+    return SpeechTimeoutUserTurnStopStrategy(
+        user_speech_timeout=0.6,
+        wait_for_transcript=True,
+    )
+
+
 def build_pipeline(connection, identity):
     transport = SmallWebRTCTransport(connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True, audio_in_sample_rate=16000, audio_out_sample_rate=24000))
     stt, tts = create_stt(), StreamingPCMService(voice=identity.get("character") or None)
     turns = LLMContextAggregatorPair(LLMContext(messages=[]), user_params=LLMUserAggregatorParams(
         vad_analyzer=TurnVAD(),
-        user_turn_strategies=UserTurnStrategies(stop=[
-            SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.5)
-        ]),
+        user_turn_strategies=UserTurnStrategies(stop=[turn_stop_strategy()]),
     ))
-    playback = CallPlayback("你好，我在。" if os.environ.get("VOICE_GREETING", "1") != "0" else "")
+    playback = CallPlayback("")
     hub_url = required("VOICE_HUB_URL")
     hub_token = required("VOICE_HUB_TOKEN")
     worker = PipelineWorker(
@@ -191,6 +223,25 @@ def build_pipeline(connection, identity):
 
     worker.call_playback = playback
 
+    @transport.event_handler("on_client_connected")
+    async def connected(_transport, _client):
+        if os.environ.get("VOICE_GREETING", "1") == "0" or playback.conversation_started:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+                response = await client.post(
+                    f"{hub_url}/api/voice/greeting",
+                    headers={"Authorization": f"Bearer {hub_token}"},
+                    json={"agent": identity.get("agent")},
+                )
+                response.raise_for_status()
+                text = response.json()["text"]
+            if not playback.conversation_started and not playback.pending and isinstance(text, str):
+                playback.greeting = text.strip()
+                playback.changed.set()
+        except Exception:
+            logging.getLogger(__name__).info("voice_greeting_unavailable")
+
     @worker.event_handler("on_pipeline_error")
     async def pipeline_error(_worker, frame):
         logging.getLogger(__name__).warning(
@@ -201,7 +252,7 @@ def build_pipeline(connection, identity):
         connection.send_app_message({
             "type": "voice",
             "state": "error" if frame.fatal else "warning",
-            "message": "语音连接已结束，请重新打开" if frame.fatal else "这次语音处理失败，可以继续说话或让我再说一次",
+            "code": "ended" if frame.fatal else "processingFailed",
         })
 
     @transport.event_handler("on_client_disconnected")

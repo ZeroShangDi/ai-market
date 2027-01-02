@@ -1,0 +1,22 @@
+{
+  "writeUnknown": "操作结果待核对，请检查原会话；不会自动重发",
+  "readFailed": "读取控制器失败，请检查连接",
+  "writeUnverified": "返回结果无法核对，请检查原会话；不会自动重发",
+  "badResult": "控制器返回了无效结果",
+  "invalidReceipt": "控制器回执无效",
+  "unavailable": "控制器不可用",
+  "unknown": "操作结果待核对",
+  "mismatch": "回执与当前会话不匹配，请核对原会话",
+  "rejected": "控制器未受理本次操作",
+  "missingSession": "未返回有效会话标识，创建结果待核对",
+  "stopUnknown": "未收到可核验的停止回执，请检查原会话",
+  "missingFile": "控制器未返回附件标识",
+  "resultMissing": "无法核实已提交任务的结果，请检查原会话",
+  "pending": "Agent 等待人工回答或权限确认，请在原会话处理",
+  "loading": "会话仍在加载，尚未提交消息",
+  "previousUnknown": "原执行回合结果待核实",
+  "failed": "Agent 本轮执行未完成",
+  "backgroundUnknown": "检测到后台任务，尚不能核实最终结果，请查看原会话",
+  "finalUnknown": "后台任务的最终结果待核实，请查看原会话",
+  "noReply": "Agent 已结束这一轮，没有返回可转发的回复"
+}

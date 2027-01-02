@@ -1,3 +1,4 @@
+import { PhoneStore } from '../src/store.js';
 import { expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +20,7 @@ it('inbox delivery is unread until an authenticated host acceptance receipt pers
     expect(link.messagesAfter(0)[0].read).toBe(false);
     expect((await fetch(`${info.baseUrl}/api/host/read`, { method: 'POST', headers: host, body: JSON.stringify({ ids: [sent.id] }) })).status).toBe(200);
     expect(link.messagesAfter(0)[0].read).toBe(true);
-    const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'phone-link.json'), 'utf8'));
-    expect(stored.messages[0].read).toBe(true);
+    const restored = new PhoneStore(path.join(dataDir, 'phone-link.json')).load();
+    try { expect(restored.after(0)[0].read).toBe(true); } finally { restored.close(); }
   } finally { await link.stop(); fs.rmSync(dataDir, { recursive: true, force: true }); }
 });

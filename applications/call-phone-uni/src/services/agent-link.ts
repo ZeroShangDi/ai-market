@@ -72,6 +72,7 @@ export interface AgentAttachment {
 }
 
 export interface RemoteMessage {
+  mentions?: string[];
   clientId?: string;
   id: string;
   seq: number;
@@ -90,7 +91,7 @@ export interface RemoteMessage {
   answers?: PromptAnswer[];
   attachments?: AgentAttachment[];
   /** 宿主回复的路由来源，旧服务端没有该字段 */
-  source?: { target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'completed' | 'failed' | 'interrupted' };
+  source?: { memberId?: string; target?: 'direct' | 'agent'; backend?: string; reason?: string; taskId?: string; taskStatus?: 'processing' | 'waiting' | 'completed' | 'failed' | 'interrupted' };
 }
 
 interface MessagePage {
@@ -212,6 +213,16 @@ export function bindingKey(binding: Pick<AgentLinkBinding, 'baseUrl' | 'agentId'
 export function findBinding(agentId: string, baseUrl?: string): AgentLinkBinding | undefined {
   const matches = loadBindings().filter(item => item.agentId === agentId && (!baseUrl || normalizeBase(item.baseUrl) === normalizeBase(baseUrl)));
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+// App navigation encodes the already escaped query again. Decode only at the page boundary.
+export function findRouteBinding(agentId: string, baseUrl?: string): AgentLinkBinding | undefined {
+  if (!agentId || baseUrl === '') return undefined;
+  try {
+    return findBinding(decodeURIComponent(agentId), baseUrl ? decodeURIComponent(baseUrl) : undefined);
+  } catch {
+    return undefined;
+  }
 }
 
 export function upsertBinding(binding: AgentLinkBinding) {
@@ -475,7 +486,8 @@ function chatPacket(path: string, data: any): Record<string, unknown> | undefine
 
 async function chatRequest<T>(binding: AgentLinkBinding, base: string, path: string,
   options: { method?: 'GET' | 'POST'; data?: unknown; timeout?: number }): Promise<T> {
-  const packet = chatPacket(path, options.data);
+  // Group addressing is carried by the paired HTTP API, not the per-agent WS queue.
+  const packet = ['@workgroup','@coordinator'].includes(binding.agentId) ? undefined : chatPacket(path, options.data);
   if (packet && typeof uni.connectSocket === 'function') {
     try {
       const pipe = socketFor(binding, base);
@@ -549,6 +561,8 @@ async function bindingRequest<T>(
 }
 
 export interface LinkStatus {
+  workgroup?: boolean;
+  coordinator?: boolean;
   channel?: { queuedId?: string; online: boolean; pending: number; running: string | null };
   agents?: PairAgent[];
   altBaseUrl?: string;
@@ -596,20 +610,32 @@ export async function waitMessages(
   });
 }
 
+export async function stopGroupTask(binding: AgentLinkBinding, receiptId: string) {
+  const base = bindingBases(currentLinkBinding(binding) || binding)[0];
+  if (!base || binding.agentId !== '@workgroup') throw new AgentLinkError('INVALID_AGENT');
+  // Do not retry this write against an alternate address on uncertain delivery.
+  const result = await chatRequest<{ok:boolean}>(binding,base,'/api/group/stop',{
+    method:'POST',data:{receiptId},timeout:15000
+  });
+  if (result?.ok !== true) throw new AgentLinkError('STOP_UNCONFIRMED');
+}
+
 export async function sendMessage(
   binding: AgentLinkBinding,
   text: string,
   clientId: string,
-  options: { attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
+  options: { query?: 'status'|'history'; receiptId?: string; mentions?: string[]; attachments?: AgentAttachment[]; type?: 'text' | 'image' | 'audio' | 'file'; duration?: number } = {}
 ): Promise<{ id: string; seq: number }> {
   const data = {
-    agent: binding.agentId, text, clientId,
+    agent: binding.agentId, text, clientId, ...(options.query ? {query:options.query,receiptId:options.receiptId} : {}),
+    ...(binding.agentId === '@workgroup' ? { mentions: options.mentions?.length ? options.mentions : ['@coordinator'] } : {}),
     type: options.type || (options.attachments?.length ? 'file' : 'text'),
     attachments: options.attachments || [],
     ...(options.duration ? { duration: options.duration } : {})
   };
+  if (options.query) return bindingRequest(binding, '/api/query', {method:'POST',data});
   const current = currentChat(binding);
-  if (!current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
+  if (['@workgroup','@coordinator'].includes(binding.agentId) || !current?.wsChat) return bindingRequest(binding, '/api/messages', { method: 'POST', data });
   // Never switch a potentially delivered write to a legacy transport. Repeat only with the original ID.
   const pending = current.pending || [];
   if (pending.length >= 100) throw new AgentLinkError('QUEUE_FULL');

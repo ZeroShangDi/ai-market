@@ -1,3 +1,6 @@
+import {sessionTitle} from '../session-title.js';
+import copyText from './resources/dsh-connector.json';
+import { formatText } from '../format-text.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,7 +50,7 @@ export class DshConnectorAdapter {
   private credentials(): ConnectorCredentials {
     const config = JSON.parse(fs.readFileSync(path.join(this.directory, 'connection.json'), 'utf8')) as { token?: string };
     const endpoint = JSON.parse(fs.readFileSync(path.join(this.directory, 'endpoint.json'), 'utf8')) as { port?: number };
-    if (!config.token || !endpoint.port) throw new Error('DSH connector is not ready');
+    if (!config.token || !endpoint.port) throw new Error(copyText.notReady);
     return { token: config.token, port: endpoint.port };
   }
 
@@ -59,7 +62,7 @@ export class DshConnectorAdapter {
       body: JSON.stringify({ action, sid, body })
     });
     const value = await response.json() as any;
-    if (!response.ok || value?.error) throw new Error(value?.error || `DSH connector ${response.status}`);
+    if (!response.ok || value?.error) throw new Error(value?.error || formatText(copyText.connection, response.status));
     return value;
   }
 
@@ -69,7 +72,7 @@ export class DshConnectorAdapter {
     fs.writeFileSync(this.sessionFile, JSON.stringify({ id: this.sessionId, workspace: this.workspace }, null, 2), { mode: 0o600 });
   }
 
-  private async ensureSession(): Promise<string> {
+  private async ensureSession(subject:string): Promise<string> {
     if (this.sessionId) {
       try {
         const detail = await this.call('detail', this.sessionId, { historyLimit: 80 });
@@ -85,11 +88,11 @@ export class DshConnectorAdapter {
     const st = fs.statSync(cwd);
     const created = await this.call('create', null, {
       projectDirectory: { cwd, device: st.dev, inode: st.ino },
-      title: '手机陪伴',
+      title: sessionTitle(subject,undefined,path.dirname(this.sessionFile)),
       id: randomUUID()
     });
     const id = created?.result?.id;
-    if (!id) throw new Error('DSH did not create a session');
+    if (!id) throw new Error(copyText.noSession);
     this.sessionId = String(id);
     this.lastAssistantSeq = 0;
     this.saveSession();
@@ -116,7 +119,7 @@ export class DshConnectorAdapter {
       }
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
-    throw new Error('DSH reply timed out');
+    throw new Error(copyText.timeout);
   }
 
   async reply(text: string, attachments: DshAttachment[] = []): Promise<string> {
@@ -125,7 +128,7 @@ export class DshConnectorAdapter {
     this.lock = new Promise<void>((resolve) => { release = resolve; });
     await previous.catch(() => {});
     try {
-      const sessionId = await this.ensureSession();
+      const sessionId = await this.ensureSession(text);
       const images: Array<{ url: string; name: string }> = [];
       const files: string[] = [];
       for (const attachment of attachments) {
@@ -139,7 +142,7 @@ export class DshConnectorAdapter {
         }
       }
       let prompt = text.trim();
-      if (files.length) prompt += `\n\n用户附件（本地文件）：\n${files.map((file) => `- ${file}`).join('\n')}`;
+      if (files.length) prompt += '\n'+JSON.stringify({attachments:files});
       await this.call('send', sessionId, {
         text: prompt,
         id: randomUUID(),

@@ -1,10 +1,7 @@
 <template>
   <view class="call-page">
-    <view class="glow glow-a" />
-    <view class="glow glow-b" />
-
     <view class="top">
-      <view class="collapse" role="button" aria-label="收起" @tap="hangup">
+      <view class="collapse" role="button" aria-label="收起" @tap="collapseCall">
         <ChatIcon name="back" :size="20" color="rgba(255,255,255,0.9)" />
       </view>
     </view>
@@ -14,26 +11,25 @@
       <text class="status">{{ statusLabel }}</text>
     </view>
 
-    <view class="avatar-area">
-      <view class="ring r1" /><view class="ring r2" /><view class="ring r3" />
-    </view>
-
-    <view v-if="transcript" class="transcript"><text>{{ transcript }}</text></view>
+    <VoiceOrb v-if="visible" :phase="activity" />
+    <scroll-view v-if="transcript" scroll-y class="transcript" :scroll-top="transcript.length * 100">
+      <text>{{ transcript }}</text>
+    </scroll-view>
 
     <view class="bottom">
       <view v-if="!incoming" class="controls">
         <view class="ctrl" @tap="toggleMute">
-          <view class="ctrl-btn" :class="{ on: muted }">
-            <ChatIcon :name="muted ? 'mic' : 'mute'" :size="26" :color="muted ? '#1a1f2e' : '#fff'" />
+          <view class="ctrl-btn" :class="{ off: muted }">
+            <ChatIcon name="mic" :size="26" :color="muted ? '#a2afbe' : '#a5f3ff'" />
           </view>
-          <text class="ctrl-label">{{ muted ? '取消静音' : '静音' }}</text>
+          <text class="ctrl-label">{{ muted ? '麦克风已关' : '麦克风' }}</text>
         </view>
 
         <view class="ctrl" @tap="toggleSpeaker">
-          <view class="ctrl-btn" :class="{ on: speaker }">
-            <ChatIcon name="speaker" :size="26" :color="speaker ? '#1a1f2e' : '#fff'" />
+          <view class="ctrl-btn" :class="{ off: !speaker }">
+            <ChatIcon name="speaker" :size="26" :color="speaker ? '#a5f3ff' : '#a2afbe'" />
           </view>
-          <text class="ctrl-label">免提</text>
+          <text class="ctrl-label">{{ speaker ? '扬声器' : '扬声器已关' }}</text>
         </view>
 
         <view class="ctrl" @tap="hangup">
@@ -58,14 +54,21 @@
 
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
-import { onHide, onLoad } from '@dcloudio/uni-app';
+import { onHide, onLoad, onShow } from '@dcloudio/uni-app';
+import VoiceOrb from './VoiceOrb.vue';
 import ChatIcon from '@/components/chat/ChatIcon.vue';
 import { clock } from '@/components/chat/format';
 import { closeVoice, controlVoice, openInlineVoice, openInlineVoiceLan, supportsInlineVoiceLan } from '@/modules/voice/native-agent';
 import { saveCallRecord } from '@/modules/call-history';
-import { AgentLinkError, findBinding, requestVoiceSession, type AgentLinkBinding } from '@/services/agent-link';
+import { AgentLinkError, findRouteBinding, requestVoiceSession, type AgentLinkBinding } from '@/services/agent-link';
 import { requestRuntimePermissions } from '@/modules/device-readiness';
 import { logger } from '@/services/logger';
+
+import type { CallRecorder } from '@/modules/voice/browser-capture';
+// #ifdef H5
+import { startCapture } from '@/modules/voice/browser-capture';
+import { saveBrowserClip } from '@/modules/voice/clip-store';
+// #endif
 
 const peerName = ref('研究 Agent');
 const incoming = ref(false);
@@ -75,7 +78,56 @@ const speaker = ref(true);
 const seconds = ref(0);
 const errorText = ref('');
 const transcript = ref('');
-const activity = ref('');
+const turns: import('@/modules/voice/transcript').VoiceTranscript[] = [];
+let consent = false;
+const recording = ref(false);
+let recorder: CallRecorder | undefined;
+let recordingTimer: ReturnType<typeof setTimeout> | undefined;
+const byEvent = new Map<string, typeof turns[number]>();
+const sealed = new WeakSet<typeof turns[number]>();
+const pendingClips = new Set<Promise<void>>();
+function recordingFailed() {
+  if (!consent) return;
+  consent = false;
+  recording.value = false;
+  clearTimeout(recordingTimer);
+  recorder?.close();
+  // #ifndef H5
+  if (!ended) controlVoice({record:false});
+  // #endif
+  uni.showToast({title:'部分原声未保存，通话记录保留转写',icon:'none'});
+}
+function confirmRecording() {
+  return new Promise<boolean>(resolve => {
+    uni.showModal({title:'保存本次通话原声？', content:'双方语音仅保存在这台设备，可在通话记录中回放。请确认双方同意录音。',
+      confirmText:'保存原声',cancelText:'不录音',success:r=>resolve(r.confirm === true),fail:()=>resolve(false)});
+  });
+}
+const transcriptIds = new Set<string>();
+function receiveTranscript(role: unknown, value: unknown, eventId?: unknown) {
+  if (ended || typeof value !== 'string' || !value.trim()) return;
+  if (typeof eventId === 'string' && eventId) {
+    if (transcriptIds.has(eventId)) return;
+    transcriptIds.add(eventId);
+  }
+  transcript.value = value;
+  if (role !== 'user' && role !== 'assistant') return;
+  const previous = turns[turns.length - 1];
+  if (role === 'assistant' && previous?.role === role && !previous.localClip && !sealed.has(previous)) previous.text += value;
+  else turns.push({ role, text: value });
+  if (consent && typeof eventId === 'string') byEvent.set(eventId, turns[turns.length-1]);
+  recorder?.message({type:'transcript',role,eventId});
+}
+const activity = ref('listening');
+const visible = ref(true);
+const warning = ref(false);
+function updatePhase(state?: string) {
+  if (state === 'warning') { warning.value = true; return; }
+  if (state === 'working') state = 'thinking';
+  if (state !== 'thinking' && state !== 'listening' && state !== 'speaking') return;
+  if (state !== 'listening') warning.value = false;
+  activity.value = state;
+}
 let ended = false;
 let attempt = 0;
 let callBinding: { baseUrl: string; agentId: string } | undefined;
@@ -86,13 +138,14 @@ let callId = '';
 let connectionTimer: ReturnType<typeof setTimeout> | undefined;
 
 let tickTimer: ReturnType<typeof setInterval> | undefined;
+let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let h5pc: RTCPeerConnection | undefined;
 let h5stream: MediaStream | undefined;
 let h5audio: HTMLAudioElement | undefined;
 
 const statusLabel = computed(() => {
   if (errorText.value) return errorText.value;
-  if (connected.value) return `${activity.value || '通话中'} · ${clock(seconds.value)}`;
+  if (connected.value) return `${recording.value ? '录音中 · ' : ''}${warning.value ? '⚠ · ' : ''}${clock(seconds.value)}`;
   return incoming.value ? '邀请你语音通话…' : '正在呼叫…';
 });
 
@@ -104,17 +157,20 @@ onLoad(async (options = {}) => {
     errorText.value = '当前版本不支持接听来电';
     return;
   }
-  const binding = options.agentId ? findBinding(options.agentId, options.baseUrl ? decodeURIComponent(options.baseUrl) : undefined) : undefined;
+  const binding = options.agentId ? findRouteBinding(options.agentId, options.baseUrl) : undefined;
   if (!binding) {
     errorText.value = '未找到配对的 Agent';
     return;
   }
-  callBinding = binding;
+  callBinding = { baseUrl: binding.baseUrl, agentId: binding.agentId };
   startedAt = Date.now();
   callId = `call-${startedAt}-${Math.random().toString(36).slice(2, 10)}`;
   try {
     await requestRuntimePermissions(['android.permission.RECORD_AUDIO']);
     if (ended) return;
+    consent = await confirmRecording();
+    if (ended) return;
+    startedAt = Date.now();
     let preferLan = false;
     // #ifndef H5
     preferLan = supportsInlineVoiceLan();
@@ -166,18 +222,32 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
     // #ifndef H5
     const onEvent = (event: string) => {
       if (ended || current !== attempt) return;
+      if (event === 'recording' && consent) { clearTimeout(recordingTimer); recording.value = true; return; }
+      if (event === 'recording-error') { recordingFailed(); return; }
+      if (event.startsWith('voice-clip:')) {
+        const match = /^voice-clip:(\d+):(file:\/\/\/[^?#]+\/no_backup\/voice-clips\/[a-f0-9-]+\.wav)$/.exec(event);
+        const turn = match && byEvent.get(match[1]);
+        if (consent && match && turn) turn.localClip = match[2];
+        else recordingFailed();
+        return;
+      }
       if (event.startsWith('{')) {
         try {
-          const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; state?: string };
-          if (payload.type === 'voice' && payload.state === 'warning') activity.value = '这次未能处理，请再说一次';
-          if (payload.type === 'activity') activity.value = payload.state === 'speaking' ? '正在回复' : payload.state === 'thinking' ? '正在思考' : '正在聆听';
-          if (payload.type === 'transcript' && payload.text) transcript.value = payload.text;
+          const payload = JSON.parse(event) as { type?: string; text?: string; role?: string; eventId?: string; state?: string };
+          if (payload.type === 'activity' || payload.type === 'voice') updatePhase(payload.state);
+          if (payload.type === 'transcript' && payload.text) receiveTranscript(payload.role, payload.text, payload.eventId);
           return;
         } catch {
           // Fall through to connection events.
         }
       }
-      if (event === 'connected') markConnected();
+      if (event === 'connected') {
+        markConnected();
+        if (consent && !recording.value) {
+          recordingTimer = setTimeout(recordingFailed, 3000);
+          controlVoice({ record:true });
+        }
+      }
       if (event === 'closed') hangup(false);
       if (event === 'error') failed();
       if (event === 'microphone-error') failCall('无法使用手机麦克风，请检查权限');
@@ -197,7 +267,28 @@ async function dial(binding: AgentLinkBinding, preferLan: boolean) {
   }
 }
 
-onHide(() => hangup(false));
+// Keep this page (and its native media callback) on the stack while showing chat.
+let collapsed = false;
+function collapseCall() {
+  if (!connected.value || !callBinding || ended) return hangup();
+  if (collapsed) return;
+  collapsed = true;
+  const {agentId,baseUrl} = callBinding;
+  uni.navigateTo({
+    url: '/pages/agent/chat?remote=1&activeVoice=1&agentId=' + encodeURIComponent(agentId) + '&baseUrl=' + encodeURIComponent(baseUrl),
+    fail: () => { collapsed = false; }
+  });
+}
+onShow(() => {
+  visible.value = true;
+  if (!collapsed) return;
+  collapsed = false;
+  if (ended) uni.navigateBack();
+});
+onHide(() => { visible.value = false; if (!collapsed) hangup(false); });
+const background = () => { if (collapsed && !ended) hangup(false); };
+uni.onAppHide?.(background);
+onUnmounted(() => uni.offAppHide?.(background));
 onUnmounted(() => hangup(false));
 
 function markConnected() {
@@ -222,24 +313,51 @@ async function startH5Call(url: string) {
     h5stream.getTracks().forEach((track) => h5pc!.addTrack(track, h5stream!));
     h5audio = new Audio();
     h5audio.autoplay = true;
+    h5audio.muted = !speaker.value;
     h5pc.ontrack = (event) => {
       if (h5audio) {
-        h5audio.srcObject = event.streams[0];
+        h5audio.srcObject = event.streams[0] || new MediaStream([event.track]);
+        try { recorder?.attach('assistant', h5audio.srcObject as MediaStream); } catch { recordingFailed(); }
         void h5audio.play().catch(() => {});
       }
     };
     h5pc.onconnectionstatechange = () => {
       if (ended || !h5pc) return;
-      if (h5pc.connectionState === 'connected') markConnected();
-      else if (['failed', 'closed', 'disconnected'].includes(h5pc.connectionState)) failCall('语音连接已断开');
+      if (h5pc.connectionState === 'connected') {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = undefined;
+        markConnected();
+        // #ifdef H5
+        if (consent && !recorder) {
+          try {
+            recorder = startCapture((id, wav) => {
+              const turn = byEvent.get(id);
+              if (!turn) return;
+              sealed.add(turn);
+              const saving = saveBrowserClip(callId + '-' + id, wav).then(key=>{ turn.localClip = key; }).catch(recordingFailed);
+              pendingClips.add(saving);
+              void saving.finally(()=>pendingClips.delete(saving));
+            }, recordingFailed);
+            recorder.attach('user',h5stream);
+            recorder.attach('assistant', h5audio?.srcObject as MediaStream);
+            recording.value = true;
+          } catch { recordingFailed(); }
+        }
+        // #endif
+      } else if (h5pc.connectionState === 'disconnected' && connectedAt) {
+        disconnectTimer ??= setTimeout(() => {
+          if (!ended && h5pc && h5pc.connectionState !== 'connected') failCall('语音连接已断开');
+        }, 12000);
+      } else if (['failed', 'closed', 'disconnected'].includes(h5pc.connectionState)) failCall('语音连接已断开');
     };
     const channel = h5pc.createDataChannel('chat');
     channel.onmessage = event => {
       try {
         const envelope = JSON.parse(event.data);
         const data = envelope.type === 'app-message' ? envelope.data : envelope;
-        if (data.type === 'transcript') transcript.value = data.text || '';
-        if (data.type === 'voice' && data.state === 'warning') activity.value = '这次未能处理，请再说一次';
+        if (data.type === 'voice') recorder?.message(data);
+        if (data.type === 'transcript') receiveTranscript(data.role, data.text, data.eventId);
+        if (data.type === 'voice' || data.type === 'activity') updatePhase(data.state);
         if (data.type === 'voice' && data.state === 'error') failCall('电脑语音服务处理失败');
       } catch {}
     };
@@ -268,6 +386,8 @@ async function startH5Call(url: string) {
 }
 
 function closeH5Call() {
+  clearTimeout(disconnectTimer);
+  disconnectTimer = undefined;
   h5stream?.getTracks().forEach((track) => track.stop());
   h5stream = undefined;
   h5pc?.close();
@@ -291,12 +411,9 @@ function toggleMute() {
 }
 
 function toggleSpeaker() {
-  // #ifdef H5
-  uni.showToast({ title: '请使用设备的音频输出设置', icon: 'none' });
-  return;
-  // #endif
-  // #ifndef H5
   speaker.value = !speaker.value;
+  if (h5audio) h5audio.muted = !speaker.value;
+  // #ifndef H5
   controlVoice({ speaker: speaker.value });
   // #endif
 }
@@ -311,16 +428,29 @@ function reject() {
 }
 
 function hangup(goBack = true) {
+  clearTimeout(recordingTimer);
+  recorder?.flush();
+  recorder?.close();
+  recorder = undefined;
+  if (!callSaved && consent && turns.some(t => !t.localClip && !sealed.has(t))) {
+    uni.showToast({title:'部分发言没有可回放的原声',icon:'none'});
+  }
   if (!callSaved && callBinding && startedAt) {
     callSaved = true;
     const endedAt = Date.now();
     const duration = connectedAt ? Math.max(0, Math.floor((endedAt - connectedAt) / 1000)) : 0;
-    const saved = saveCallRecord({
-      ...callBinding, id: callId, startedAt, connectedAt, endedAt, duration,
+    const record: import('@/modules/call-history').CallRecord = {
+      ...callBinding, id: callId, turns: turns.slice(), startedAt, connectedAt, endedAt, duration,
       outcome: errorText.value ? 'failed' : connectedAt ? 'completed' : 'cancelled'
+    };
+    const saved = saveCallRecord(record);
+    if (saved && pendingClips.size) void Promise.all(pendingClips).then(() => {
+      if (!saveCallRecord(record)) recordingFailed();
+      else uni.$emit('local-call-clips-ready', record.id);
     });
     if (!saved) uni.showToast({ title: '通话记录保存失败', icon: 'none' });
   }
+  if (collapsed && !ended) uni.$emit('voice-call-finished', callId);
   ended = true;
   clearTimeout(connectionTimer);
   clearInterval(tickTimer);
@@ -341,32 +471,11 @@ function hangup(goBack = true) {
   display: flex;
   flex-direction: column;
   color: #fff;
-  background: radial-gradient(120% 80% at 50% 0%, #27324a 0%, #171d2b 48%, #0e121b 100%);
-}
-.glow {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(80px);
-  opacity: 0.45;
-  pointer-events: none;
-}
-.glow-a {
-  width: 320px;
-  height: 320px;
-  background: #294fdb;
-  left: -120px;
-  top: 90px;
-}
-.glow-b {
-  width: 280px;
-  height: 280px;
-  background: #7b5cff;
-  right: -120px;
-  bottom: 140px;
+  background: radial-gradient(ellipse 80% 48% at 50% 39%, #103459, #081c34 48%, transparent 95%), linear-gradient(#07111f,#030912);
 }
 .top {
-  position: relative;
-  z-index: 2;
+  position: absolute;
+  z-index: 3;
   padding: calc(env(safe-area-inset-top) + 14px) 16px 0;
 }
 .collapse {
@@ -382,14 +491,15 @@ function hangup(goBack = true) {
 .head {
   position: relative;
   z-index: 2;
-  padding: 46px 20px 0;
+  padding: calc(env(safe-area-inset-top) + 6vh) 50px 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 9px;
 }
 .name {
-  font-size: 23px;
+  font-size: clamp(21px, 3.2vh, 28px);
+  max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   font-weight: 500;
   letter-spacing: 0.5px;
 }
@@ -398,34 +508,11 @@ function hangup(goBack = true) {
   color: rgba(255, 255, 255, 0.62);
   font-variant-numeric: tabular-nums;
 }
-.avatar-area {
-  position: relative;
-  z-index: 2;
-  margin-top: 70px;
-  height: 200px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.ring {
-  position: absolute;
-  width: 118px;
-  height: 118px;
-  border-radius: 50%;
-  border: 1px solid rgba(91, 124, 250, 0.35);
-  animation: pulse 2.6s ease-out infinite;
-}
-.r2 { animation-delay: 0.8s; }
-.r3 { animation-delay: 1.6s; }
-@keyframes pulse {
-  0% { transform: scale(0.9); opacity: 0.8; }
-  100% { transform: scale(2); opacity: 0; }
-}
 .bottom {
   position: relative;
   z-index: 2;
   margin-top: auto;
-  padding: 0 34px calc(env(safe-area-inset-bottom) + 48px);
+  padding: 0 34px calc(env(safe-area-inset-bottom) + 5vh);
 }
 .controls {
   display: flex;
@@ -446,13 +533,22 @@ function hangup(goBack = true) {
   width: 62px;
   height: 62px;
   border-radius: 31px;
-  background: rgba(255, 255, 255, 0.14);
+  position: relative;
+  background: linear-gradient(#16405a,#10263c);
+  box-shadow: inset 0 0 0 1px #80e6ff55;
   display: flex;
   align-items: center;
   justify-content: center;
 }
-.ctrl-btn.on {
-  background: #fff;
+.ctrl-btn.off { background:#1a222e; box-shadow:inset 0 0 0 1px #ffffff1f; }
+.ctrl-btn.off::after {
+  content: '';
+  position: absolute;
+  width: 31px;
+  height: 2px;
+  background: #ffafb3;
+  transform: rotate(45deg);
+  box-shadow: 0 0 0 2px #1a222e;
 }
 .ctrl-btn.hangup {
   width: 66px;
@@ -478,14 +574,21 @@ function hangup(goBack = true) {
   color: rgba(255, 255, 255, 0.72);
 }
 .transcript {
-  position: relative;
-  z-index: 2;
-  margin: -6px 30px 18px;
+  position: absolute;
+  top: 72%;
+  transform: translateY(-50%);
+  left: 9%;
+  width: 82%;
+  max-height: min(14vh, 4.95em);
   text-align: center;
-  color: rgba(255, 255, 255, 0.78);
-  font-size: 14px;
-  line-height: 1.5;
-  max-height: 70px;
-  overflow: hidden;
+  color: #eefaff;
+  font-size: clamp(16px, 2.3vh, 21px);
+  line-height: 1.65;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+@media (max-height: 680px) {
+  .transcript { top: 68%; max-height: 10vh; }
+  .bottom { padding-bottom: calc(env(safe-area-inset-bottom) + 12px); }
 }
 </style>

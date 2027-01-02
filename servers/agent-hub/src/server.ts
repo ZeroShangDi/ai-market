@@ -1,9 +1,19 @@
+import copyText from './resources/server.json';
+import { ModelRequestError } from './llm.js';
 import type { CallHistory } from './dialogue.js';
 import http from 'node:http';
 import { URL } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { TaskStore } from './store.js';
 import type { CreateTaskInput, TaskPatch } from './types.js';
+
+function voiceFailure(error: unknown) {
+  if (error instanceof ModelRequestError) return 'VOICE_MODEL_FAILED';
+  const code = (error as {code?: unknown} | null)?.code;
+  if (code === 'INVALID_TOOL_ARGUMENTS' || code === 'ROUTE_UNAVAILABLE') return 'VOICE_ROUTE_FAILED';
+  if (code === 'OUTCOME_UNKNOWN') return 'VOICE_OUTCOME_UNKNOWN';
+  return 'VOICE_TURN_FAILED';
+}
 
 const MAX_BODY = 256 * 1024;
 
@@ -13,7 +23,8 @@ interface HubOptions {
   host?: string;
   port?: number;
   version?: string;
-  stopTurn?: (agent: string, id: string) => Promise<boolean>;
+  stopTurn?: (agent: string, id: string, memberId?: string) => Promise<boolean>;
+  voiceGreeting?: (agent?: string) => Promise<string>;
   voiceTurn?: (text: string, agentId?: string, onText?: (text: string) => Promise<void>, signal?: AbortSignal, callId?: string, history?: CallHistory) => Promise<string>;
   routeTurn?: (text: string) => Promise<unknown>;
   /** 当前可接入的 Agent 列表，供 Workbench 读取 */
@@ -90,12 +101,12 @@ export function createHubServer(options: HubOptions) {
       const token = process.env.LINK_STOP_TOKEN;
       if (!token || !safeEqual(req.headers.authorization || '', 'Bearer ' + token)) return json(res, 401, { ok: false });
       const body = await readBody(req);
-      const ok = await options.stopTurn?.(body.agent, body.id);
+      const ok = await options.stopTurn?.(body.agent, body.id, body.memberId);
       return json(res, ok ? 200 : 409, { ok: Boolean(ok) });
     }
     if (url.pathname === '/api/host/agent-tests' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
-      if (!options.agentTests) return json(res, 503, { error: '控制器未就绪' });
+      if (!options.agentTests) return json(res, 503, { error: copyText.notReady });
       const body = await readBody(req);
       if (typeof body.agentId !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(body.agentId) || typeof body.workspace !== 'string' || !body.workspace || body.workspace.length > 4096) return json(res, 400, { error: 'INVALID_TEST_INPUT' });
       return json(res, 202, options.agentTests.start(body.agentId, body.workspace));
@@ -104,7 +115,7 @@ export function createHubServer(options: HubOptions) {
     if (testMatch && req.method === 'GET') {
       if (!auth(req)) return json(res, 401, { error: 'UNAUTHORIZED' });
       const report = options.agentTests?.get(testMatch[1]);
-      return report ? json(res, 200, report) : json(res, 404, { error: '测试记录不存在或服务已重启' });
+      return report ? json(res, 200, report) : json(res, 404, { error: copyText.missingTest });
     }
 
     if (url.pathname === '/api/host/agents' && req.method === 'POST') {
@@ -140,6 +151,14 @@ export function createHubServer(options: HubOptions) {
       return json(res, 200, { ok: true, route: options.routeTurn ? await options.routeTurn(text) : null });
     }
 
+    if (url.pathname === '/api/voice/greeting' && req.method === 'POST') {
+      if (!auth(req)) return json(res, 401, {ok:false});
+      if (!options.voiceGreeting) return json(res, 503, {ok:false});
+      try {
+        const body = await readBody(req) as {agent?:string};
+        return json(res, 200, {ok:true,text:await options.voiceGreeting(body.agent)});
+      } catch { return json(res, 503, {ok:false}); }
+    }
     if (url.pathname === '/api/voice/turn' && req.method === 'POST') {
       if (!auth(req)) return json(res, 401, { ok: false, error: 'UNAUTHORIZED' });
       if (!options.voiceTurn) return json(res, 503, { ok: false, error: 'VOICE_TURN_UNAVAILABLE' });
@@ -149,9 +168,13 @@ export function createHubServer(options: HubOptions) {
         if (!text) return json(res, 400, { ok: false, error: 'EMPTY_TEXT' });
         const history: CallHistory = [];
         if (typeof body.callId === 'string' && body.callId && Array.isArray(body.history)) {
-          for (const row of body.history.slice(-11)) {
+          let remaining = 24000;
+          for (const row of body.history.slice(0, 256)) {
             if ((row?.role === 'user' || row?.role === 'assistant') && typeof row.content === 'string') {
-              history.push({ role: row.role, content: row.content.slice(0, 1500) });
+              const content = Array.from(row.content as string).slice(0, 1500);
+              remaining -= content.length;
+              if (remaining < 0) break;
+              history.push({ role: row.role, content: content.join('') });
             }
           }
         }
@@ -167,14 +190,14 @@ export function createHubServer(options: HubOptions) {
           try {
             const answer = await options.voiceTurn(text, body.agent, chunk => write({ type: 'delta', text: chunk }), controller.signal, body.callId, history);
             await write({ type: 'done', text: answer });
-          } catch {
-            if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error: 'VOICE_TURN_FAILED' }) + '\n');
+          } catch (error) {
+            if (!res.destroyed) res.write(JSON.stringify({ type: 'error', error: voiceFailure(error) }) + '\n');
           } finally { res.end(); }
           return;
         }
         return json(res, 200, { ok: true, text: await options.voiceTurn(text, body.agent, undefined, undefined, body.callId, history) });
       } catch (error: any) {
-        return json(res, 502, { ok: false, error: error.message || 'VOICE_TURN_FAILED' });
+        return json(res, 502, { ok: false, error: voiceFailure(error) });
       }
     }
 

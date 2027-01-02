@@ -19,6 +19,8 @@ async function run() {
   ipcMain.handle('workbench:chat:send', (_e, input) => { sent.push(input); return append({ ...input, direction: 'in' }); });
   ipcMain.handle('workbench:chat:upload', (_e, input) => { uploads.push(input); return { file: { id: '00000000-0000-0000-0000-' + String(uploads.length).padStart(12, '0'), name: input.name, mime: input.mime, size: input.bytes.length } }; });
   ipcMain.handle('workbench:chat:file', (_e, id) => { mediaReads++; if (id.startsWith('00000000')) { const wav = Buffer.alloc(16044); wav.write('RIFF'); wav.writeUInt32LE(16036,4); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22); wav.writeUInt32LE(8000,24); wav.writeUInt32LE(16000,28); wav.writeUInt16LE(2,32); wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(16000,40); return {bytes:new Uint8Array(wav),mime:'audio/wav'}; } return { bytes: new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6rS8AAAAASUVORK5CYII=', 'base64')), mime: 'image/png' }; });
+  const saves = [];
+  ipcMain.handle('workbench:chat:save-file', (_, file) => { saves.push(file); return false; });
   ipcMain.handle('workbench:chat:prompt', (_e, input) => { promptAnswers.push(input); append({ agent: input.agent, direction: 'out', type: input.kind + '-result', ...(input.kind === 'approval' ? { approvalId: input.id } : { requestId: input.id }), status: input.kind === 'approval' ? 'denied' : 'answered' }); return { ok: true }; });
   ipcMain.handle('workbench:chat:voice', () => { if (!voiceConfigured) throw new Error('VOICE_NOT_CONFIGURED'); return { url: 'https://voice.test/?ticket=short-lived' }; });
   win = new BrowserWindow({ width: 1180, height: 780, show: false, webPreferences: { preload: path.join(root, 'dist/preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
@@ -50,6 +52,12 @@ async function run() {
   append({ agent: 'codex', direction: 'out', type: 'image', attachments: [{ id: '12345678-1234-1234-1234-123456789abc', name: 'a.png' }] });
   await wait("document.querySelector('.chat-image')?.complete");
   assert.equal(mediaReads, 1);
+  await js("document.querySelector('[data-chat-preview]').click()");
+  await wait("document.querySelector('.chat-preview').open");
+  await js("document.querySelector('[data-preview-save]').click()");
+  await wait("document.querySelector('.chat-preview').open");
+  assert.deepEqual(saves, [{ id: '12345678-1234-1234-1234-123456789abc', name: 'a.png' }]);
+  await js("document.querySelector('.chat-preview').close()");
   append({ agent: 'codex', direction: 'out', type: 'approval', status: 'pending', title: '确认写入', reason: '测试待办', approvalId: '12345678-1234-1234-1234-123456789abd' });
   await wait("document.querySelector('.chat-prompt').open");
   await js("document.querySelector('[data-decision=deny]').click()");
@@ -57,9 +65,9 @@ async function run() {
   assert.equal(promptAnswers[0].agent, 'codex'); assert.equal(promptAnswers[0].decision, 'deny');
   await wait("!document.querySelector('[data-chat-prompt]')");
   append({ agent: 'codex', direction: 'out', type: 'question', status: 'pending', title: '选择方案', requestId: '12345678-1234-1234-1234-123456789abe', questions: [{ id: 'q1', question: '选择哪些？', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }] });
-  await wait("document.querySelector('.chat-prompt').open && document.querySelectorAll('fieldset input').length === 2");
+  await wait("!document.querySelector('.chat-prompt').open && document.querySelectorAll('fieldset input').length === 2");
   await js("document.querySelectorAll('fieldset input').forEach(n=>n.click()); document.querySelector('fieldset textarea').value='补充'; document.querySelector('[data-answer=submit]').click()");
-  await wait("!document.querySelector('.chat-prompt').open");
+  await wait("!document.querySelector('.chat-question')");
   assert.deepEqual(promptAnswers[1].answers, [{ id: 'q1', selected: ['A','B'], custom: '补充' }]);
   await js(`window.stoppedTracks=0;
     navigator.mediaDevices.getUserMedia = async () => ({ getTracks:()=>[{stop(){window.stoppedTracks++}}], getAudioTracks:()=>[{enabled:true}] });

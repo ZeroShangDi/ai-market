@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript');
 function load(name) {
  const exports = {};
- vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/modules', name + '.ts'), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => load(name.replace('./', '')) });
+ vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/modules', name + '.ts'), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => name === 'vue' ? require(name) : load(name.replace('./', '')) });
  return exports;
 }
 const { createDraftDelivery } = load('chat-draft'), { chatHistory } = load('chat-history');
@@ -41,11 +41,13 @@ function pageHarness({ upload, send, extras = {} } = {}) {
  const vue = require('vue'), unmounts = [], toasts = [];
  const modules = { ...load('chat-draft'), ...load('chat-history'), ...load('chat-media') };
  let script = fs.readFileSync(path.join(__dirname, '../src/pages/agent/chat.vue'), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
- script += '\nglobalThis.page = { draft, attachmentDraft, sending, remote, messages, setAttachment, removeAttachment, sendText, canSend, pickH5Attachment };';
+ script += '\nglobalThis.page = { results, jumpResult, pageVisible, draft, attachmentDraft, sending, remote, messages, setAttachment, removeAttachment, sendText, canSend, pickH5Attachment };';
  const context = { exports: {}, setTimeout: () => 1, clearTimeout() {}, clearInterval() {}, setInterval: () => 1, uni: { showToast: item => toasts.push(item) }, require(name) {
-  if (name === 'vue') return { ...vue, onUnmounted: fn => unmounts.push(fn) };
+  if (name === '@/types/chat') return load('../types/chat');
+  if (name.endsWith('chat-mentions')) return load('chat-mentions'); if (name === 'vue') return { ...vue, onUnmounted: fn => unmounts.push(fn) };
   if (name === '@dcloudio/uni-app') return { onHide() {}, onLoad() {}, onShow() {} };
   if (name.endsWith('agent-link')) return { AgentLinkError: class extends Error {}, uploadAttachment: upload, sendMessage: send, fileUrl: (_b, id) => '/files/' + id, updateBinding() {}, bindingConnection: () => 'lan' };
+  if (name.endsWith('voice/replay')) return load('voice/replay');
   if (name.endsWith('chat-draft') || name.endsWith('chat-history') || name.endsWith('chat-media')) return modules;
   return {};
  }, ...extras };
@@ -113,4 +115,43 @@ test('history preserves interactive questions and task status alongside attachme
  assert.equal(card.text, '选择格式');
  assert.equal(card.origin.taskStatus, 'processing');
  assert.equal(file.attachments[0].id, uploaded.id);
+});
+
+test('mentions preserve prose and do not dispatch to a shorter name after edits', () => {
+  const { mentionParts } = load('chat-mentions');
+  const text = '请 @Dev Ops，@Dev。保留 @Developer @Dev-2 @未选择';
+  const parts = mentionParts(text, ['@Dev', '@Dev Ops']);
+  assert.equal(parts.map(part => part.text).join(''), text);
+  assert.deepEqual(Array.from(parts.filter(part => part.mention), part => part.text), ['@Dev Ops', '@Dev']);
+});
+
+test('result reminders dismiss individually, ignore hidden pages and persist across reentry', async () => {
+ const storage = new Map();
+ let notify;
+ const uni = {
+  getStorageSync: key => storage.get(key), setStorageSync: (key,val) => storage.set(key,val),
+  createIntersectionObserver: () => ({ relativeTo(){return this}, observe(_,fn){ notify=fn }, disconnect(){} })
+ };
+ const rows = ['a','b'].map(id=>({id,side:'other',text:id,origin:{reason:'fc-call',taskStatus:'completed'}}));
+ const page=pageHarness({extras:{uni}});
+ page.messages.value=rows;
+ page.pageVisible.value=true;
+ await require('vue').nextTick();
+ assert.equal(page.results.value.length,2);
+ page.jumpResult();
+ assert.equal(page.results.value.length,1);
+ assert.equal(page.results.value[0].id,'a');
+ page.pageVisible.value=false;
+ const entry={id:'msg-a',intersectionRatio:1};
+ notify(entry);
+ assert.equal(page.results.value.length,1);
+ const again=pageHarness({extras:{uni}});
+ again.messages.value=rows;
+ again.pageVisible.value=true;
+ await require('vue').nextTick();
+ assert.equal(again.results.value.length,1);
+ notify(entry);
+ assert.equal(again.results.value.length,0);
+ again.remote.value={baseUrl:'http://two',agentId:'agent'};
+ assert.equal(again.results.value.length,2);
 });

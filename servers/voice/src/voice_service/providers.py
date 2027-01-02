@@ -75,7 +75,7 @@ class LocalWhisperSTT(SegmentedSTTService):
                 yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), finalized=True)
         except Exception as error:
             logging.getLogger(__name__).warning("local_asr_failed error_type=%s", type(error).__name__)
-            yield ErrorFrame("语音识别失败，请再说一次")
+            yield ErrorFrame("VOICE_RECOGNITION_FAILED")
 
 
 def compact_quiet_pcm(samples: np.ndarray) -> np.ndarray:
@@ -122,7 +122,7 @@ class LocalQwenASR(SegmentedSTTService):
                 yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), finalized=True)
         except Exception as error:
             logging.getLogger(__name__).warning("local_asr_failed error_type=%s", type(error).__name__)
-            yield ErrorFrame("语音识别失败，请再说一次")
+            yield ErrorFrame("VOICE_RECOGNITION_FAILED")
 
 
 def create_stt():
@@ -163,7 +163,7 @@ class MlxASRService(SegmentedSTTService):
         except (httpx.HTTPError,ValueError,KeyError) as error:
             logging.getLogger(__name__).warning('asr_failed error_type=%s status=%s',
                 type(error).__name__, error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None)
-            yield ErrorFrame('语音识别失败，请再说一次')
+            yield ErrorFrame("VOICE_RECOGNITION_FAILED")
 
 
 def speech_segments(text: str):
@@ -255,7 +255,7 @@ class StreamingPCMService(TTSService):
                         self.synthesis_pool.submit(chunks.close)
             except Exception as error:
                 logging.getLogger(__name__).warning("local_tts_failed error_type=%s", type(error).__name__)
-                yield ErrorFrame("语音合成失败，可以继续对话")
+                yield ErrorFrame("VOICE_SYNTHESIS_FAILED")
             # Closing or cancelling a generator must not enqueue a stale stop frame.
             yield TTSStoppedFrame(context_id=context_id)
             return
@@ -294,7 +294,7 @@ class StreamingPCMService(TTSService):
         except (httpx.HTTPError, ValueError, TimeoutError) as error:
             status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
             logging.getLogger(__name__).warning('tts_failed error_type=%s status=%s', type(error).__name__, status)
-            yield ErrorFrame("语音合成失败，可以继续对话")
+            yield ErrorFrame("VOICE_SYNTHESIS_FAILED")
         # Closing or cancelling a generator must not enqueue a stale stop frame.
         yield TTSStoppedFrame(context_id=context_id)
 

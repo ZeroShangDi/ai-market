@@ -1,4 +1,4 @@
-export type VoiceTranscript = { role: 'user' | 'assistant'; text: string };
+export type VoiceTranscript = { role: 'user' | 'assistant'; text: string; localClip?: string };
 /** Pet text is transient, bounded and never written to diagnostics/storage. */
 export function voiceBubble(value: VoiceTranscript): string {
   const text = value.text.replace(/\s+/g, ' ').trim();
